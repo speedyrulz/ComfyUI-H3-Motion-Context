@@ -156,7 +156,8 @@ class Project:
 
 
 P = Project()
-module("mvnode_pkg.mv_project", Conflict=Conflict, **{
+module("mvnode_pkg.mv_project", Conflict=Conflict, LOCKED=(
+    "width", "height", "context_length", "geiru_drop"), **{
     n: getattr(P, n) for n in (
         "load", "load_progress", "save", "set_error", "set_running",
         "set_approved", "create", "listing", "delete", "file_hash")})
@@ -526,6 +527,21 @@ def item(pid, kind, prompt_id="q1"):
                                          "request_id": "r9"}, pid)}}}, {}, [])
 
 
+def lock_checks():
+    """Size and overlap are fixed from the first shot on, also while that
+    shot is still being made."""
+    import mvnode_pkg.routes_mv as R
+    fits = {"id": "p-000001", "patch": {"settings": {"steps": 7}}}
+    size = {"id": "p-000001", "patch": {"settings": {"width": 1280}}}
+    P.plans["p-000001"].setdefault("settings", {})["width"] = 864
+    R._still_fits("save", fits)
+    R._still_fits("save", {"id": "p-000001", "patch": {
+        "settings": {"width": 864}}})
+    check("the size cannot change while the first shot is rendered",
+          isinstance(raises(lambda: R._still_fits("save", size), R.Busy),
+                     R.Busy))
+
+
 async def route_checks():
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -721,6 +737,7 @@ async def route_checks():
 if __name__ == "__main__":
     try:
         node_checks()
+        lock_checks()
         asyncio.run(route_checks())
     finally:
         shutil.rmtree(WORK, ignore_errors=True)

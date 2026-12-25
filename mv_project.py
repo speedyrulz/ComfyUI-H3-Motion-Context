@@ -57,7 +57,7 @@ DEFAULT_SETTINGS = {
 }
 DEFAULT_SETTINGS.update(reg.LR_DEFAULTS)
 
-_LOCK = threading.RLock()
+LOCK = threading.RLock()
 _HASHES = {}
 
 
@@ -165,7 +165,7 @@ def create(song_name, name=""):
         raise ValueError("That song is empty.")
     name = str(name or "").strip()[:120] or \
         os.path.splitext(os.path.basename(song_name))[0][:120]
-    with _LOCK:
+    with LOCK:
         os.makedirs(root(), exist_ok=True)
         while True:
             pid = "%s-%s" % (_slug(name), secrets.token_hex(3))
@@ -192,7 +192,7 @@ def create(song_name, name=""):
 
 def load(pid):
     path = os.path.join(project_dir(pid), PLAN_FILE)
-    with _LOCK:
+    with LOCK:
         if not os.path.isfile(path):
             raise FileNotFoundError("That music video project is gone.")
         return _read(path)
@@ -226,7 +226,7 @@ def save(plan, based_on):
     with its new revision. The plan's own "revision" and "approved" are not
     taken from the caller."""
     pid = check_id((plan or {}).get("id"))
-    with _LOCK:
+    with LOCK:
         old = load(pid)
         if old.get("revision") != based_on:
             raise Conflict("The project changed in the meantime. Reload it "
@@ -252,7 +252,7 @@ def save(plan, based_on):
 
 def set_approved(pid, revision):
     """Marks this revision approved. Not a save: the revision stays."""
-    with _LOCK:
+    with LOCK:
         plan = load(pid)
         if plan.get("revision") != revision:
             raise Conflict("The project changed in the meantime. Reload it "
@@ -269,7 +269,7 @@ def set_approved(pid, revision):
 def load_progress(pid):
     out = {"shots": {}, "last_error": None, "running": None}
     path = os.path.join(project_dir(pid), PROGRESS_FILE)
-    with _LOCK:
+    with LOCK:
         try:
             data = _read(path)
         except FileNotFoundError:
@@ -285,7 +285,7 @@ def load_progress(pid):
 
 
 def _progress(pid, change):
-    with _LOCK:
+    with LOCK:
         if not os.path.isfile(os.path.join(project_dir(pid), PLAN_FILE)):
             raise FileNotFoundError("That music video project is gone.")
         progress = load_progress(pid)
@@ -350,7 +350,7 @@ def listing():
 def delete(pid):
     """Removes the project's own data. The clips and movies in the output
     folder stay."""
-    with _LOCK:
+    with LOCK:
         path = project_dir(pid)
         if not os.path.isfile(os.path.join(path, PLAN_FILE)):
             raise FileNotFoundError("That music video project is gone.")

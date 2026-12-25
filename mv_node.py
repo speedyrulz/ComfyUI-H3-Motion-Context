@@ -334,15 +334,17 @@ def analyse(pid, job, report):
     lyrics = dict(plan.get("lyrics") or {})
     text = str(lyrics.get("text") or "").strip()
     words = list(lyrics.get("words") or [])
-    # typed lyrics nobody has heard yet: a time guessed before the song was
-    # analysed says nothing about where the singing is
-    typed = bool(text) and not any(w.get("score", 1.0) for w in words)
+    # typed lyrics nobody has listened for yet: a time guessed before the song
+    # was analysed says nothing about where the singing is
+    typed = bool(text) and not (lyrics.get("heard") and any(
+        w.get("score", 1.0) for w in words))
     if typed or not words:
         report(0.35, "Finding the singing")
         vocal = mv_audio.analyse(mix, rate, stem, []).get("vocal") or []
         check()
         words = _transcribe(plan, mix, rate, stem, vocal, report, notes,
                             typed)
+        lyrics["heard"] = bool(words)
     check()
     report(0.7, "Finding beats and song sections")
     if typed:

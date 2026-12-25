@@ -28,6 +28,7 @@ _AUDIO = re.compile(r"\.(wav|mp3|flac|ogg|opus|m4a|aac|mp4|mkv|webm|mov)$", re.I
 
 # jobs that write the project: the panel's edits wait for them
 WRITERS = ("analyse", "plan", "write")
+MAKERS = ("render", "upscale")
 
 SETTINGS = frozenset((
     "source_type", "model_file", "clip_file", "vae_file", "vae_audio_file",
@@ -401,6 +402,20 @@ CHANGES = {"save": save, "edit": edit, "rebuild": rebuild,
            "downbeat": downbeat, "approve": approve}
 
 
+def _still_fits(name, data):
+    """mv_project locks these once a shot is made; the first one may be in
+    the making."""
+    from . import mv_project
+    patch = data.get("patch") if name == "save" else None
+    new = patch.get("settings") if isinstance(patch, dict) else None
+    if not isinstance(new, dict):
+        return
+    old = mv_project.load(data["id"]).get("settings") or {}
+    if any(k in new and new[k] != old.get(k) for k in mv_project.LOCKED):
+        raise Busy("The size, the overlap and Geiru drop cannot change while "
+                   "shots are being rendered. Press Stop first.")
+
+
 def change(name, data, active=None):
     """One of the CHANGES, then the project as it is now. Refused while a job
     that writes the project is queued or running."""
@@ -408,6 +423,8 @@ def change(name, data, active=None):
     if active and active.get("kind") in WRITERS:
         raise Busy("The song is being worked on. Wait for it to finish, or "
                    "press Stop.")
+    if active and active.get("kind") in MAKERS:
+        _still_fits(name, data)
     CHANGES[name](data)
     return project_view(data["id"], active)
 

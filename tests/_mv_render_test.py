@@ -482,7 +482,7 @@ def take_checks(w):
         f.write(raw)
 
     # a take from the Nexus panel, without a note
-    def panel(frames=None, at=None):
+    def panel(frames=None, at=None, song="song.wav"):
         row = next(r for r in w.shots.layout(J.load(w.id)) if r["id"] == "s4")
         made = J.load_progress(w.id)["shots"]["s4"]
         lat, vid = os.path.join(w.root, "x.safetensors"), os.path.join(
@@ -492,7 +492,7 @@ def take_checks(w):
             f.write(b"v")
         view.publish_take(row["chain"], 1, lat, vid, {
             "frames": frames or made["frames"], "width": 96, "height": 64,
-            "song": "song.wav", "song_at": row["at"] / 24.0
+            "song": song, "song_at": row["at"] / 24.0
             if at is None else at})
         return w.status()["s4"]
     check("another take of the same length, size and place is used",
@@ -502,6 +502,8 @@ def take_checks(w):
           and J.load_progress(w.id)["shots"]["s4"]["take"] == 2)
     check("one of another length or place is not", panel(frames=20)
           == "missing" and panel(at=3.0) == "missing")
+    check("nor one made for another song", panel(song="other.wav")
+          == "missing")
 
     os.remove(R._slot(*w.slot("s1")))
     st = w.status()

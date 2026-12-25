@@ -231,6 +231,7 @@ function createPanel(node) {
   function stopPoll() { clearInterval(poll); poll = null; }
 
   // One change at a time, each from the revision the last one gave back.
+  let failed = 0;                        // changes that were not saved
   function change(route, make, done) {
     const run = async () => {
       if (!data || removed) return false;
@@ -246,6 +247,7 @@ function createPanel(node) {
         render();
         return true;
       } catch (e) {
+        failed += 1;
         if (removed || id !== projectId) return false;
         if (e.status === 409) await load();
         viewEl._html = null;            // put the server's values back
@@ -339,10 +341,15 @@ function createPanel(node) {
     const mine = job = { request_id: newId(), kind, since: ++seq, queuing: true, own: true, waiting: true };
     notice = null; notes = [];
     seen = { shot: null, at: 0, clean: false };
+    const before = failed;
     render();
     try {
-      await line;                        // what you typed is saved first
+      await line;                        // what you changed is saved first
       if (removed || job !== mine) return;
+      if (failed !== before) {           // never run on what you did not mean
+        job = null;
+        return say("error", `Not started, because your last change was not saved. ${notice?.text || ""}`.trim());
+      }
       const p = await app.graphToPrompt();
       const out = p?.output || {};
       const path = pathOf(app.rootGraph || app.graph, "", new Set()) || String(node.id);
@@ -582,7 +589,7 @@ function createPanel(node) {
         ${radio("separated", "Separate it automatically (recommended)", "Needs the vocal separator model.")}
         ${radio("file", "I have my own vocals file", source === "file" && stem.name ? esc(leaf(stem.name)) : "The same recording, voice only.")}
         ${source === "file" ? `<div class="row"><button class="btn sm" data-act="choose-stem"${writing()}>Choose another file</button></div>` : ""}
-        ${radio("none", "Use the whole music", "No separation. Lip sync is usually weaker.")}
+        ${radio("none", "Use the whole music", "No separation. The lips may follow the music too.")}
         ${stemWaits() ? '<p class="warn small">Press Analyse again so this choice is used.</p>' : ""}</div>
       ${modelsCard()}
     </div></div>`;
@@ -830,9 +837,9 @@ function createPanel(node) {
         <p class="dim">${approved()
           ? "This list is approved. If you change shots, lyrics, cast or style, approve it again."
           : "Approving means: render these shots, with these words, pictures and style."}</p>
-        ${edits.length ? `<p class="warn">Shot ${edits.join(", ")} has changes that are not saved. Save them on the Shot list step first.</p>` : ""}
+        ${edits.length ? `<p class="warn">Shot ${edits.join(", ")} has changes that are not saved yet. Approving saves them first.</p>` : ""}
         ${modelsPicked() ? "" : '<p class="warn">No H3 models are picked yet. Open Settings before rendering.</p>'}
-        <div class="row"><button class="btn primary big" data-act="approve"${approved() || edits.length ? " disabled" : writing()}>${approved() ? "Approved &#10003;" : "Approve shot list"}</button>
+        <div class="row"><button class="btn primary big" data-act="approve"${approved() ? " disabled" : writing()}>${approved() ? "Approved &#10003;" : "Approve shot list"}</button>
           ${approved() ? '<button class="btn" data-act="go:render">Go to Render</button>' : ""}</div></div>`;
   }
 
@@ -1068,8 +1075,14 @@ function createPanel(node) {
       notice = { kind: "info", text: "Lyrics saved." };
     });
   }
-  function saveShot() {
-    const id = shotId, prefix = `shot:${id}:`, sent = {};
+  // false when something typed into the shots could not be saved
+  async function saveTyped() {
+    if (drafts.lyrics !== undefined && !await saveLyrics()) return false;
+    for (const s of shots()) if (await saveShot(s.id) === false) return false;
+    return true;
+  }
+  function saveShot(id = shotId) {
+    const prefix = `shot:${id}:`, sent = {};
     for (const [k, v] of Object.entries(drafts)) if (k.startsWith(prefix)) sent[k.slice(prefix.length)] = v;
     if (!Object.keys(sent).length) return;
     // mv_shots marks a prompt with text as yours; an emptied one is automatic again
@@ -1079,6 +1092,7 @@ function createPanel(node) {
   }
   async function redo(id) {
     if (job) return say("error", "Something is already running. Wait for it, or press Stop.");
+    if (await saveShot(id) === false) return;
     if (status(id) !== "missing") {
       // the same seed would give the same video again
       const was = approved();
@@ -1088,6 +1102,12 @@ function createPanel(node) {
       if (was && !approved() && !await change("approve", () => ({}))) return;
     }
     return queueJob("render", { shots: [id] });
+  }
+  async function renderList(which) {
+    if (!await saveTyped()) return;
+    // what was still being typed is part of the list now
+    if (!approved()) return say("info", "Your unsaved changes are saved. Look the shot list over and approve it again.");
+    return queueJob("render", { shots: which });
   }
   const ACTS = {
     "choose-song": () => choose("song"),
@@ -1125,18 +1145,22 @@ function createPanel(node) {
       drafts = Object.fromEntries(Object.entries(drafts).filter(([k]) => !k.startsWith("shot:")));
       return change("rebuild", () => ({}));
     },
-    "shot-save": saveShot,
+    "shot-save": () => saveShot(),
     "auto-prompt": () => {
       delete drafts[`shot:${shotId}:prompt`];
       return editShot({ op: "set", id: shotId, fields: { prompt_edited: false } });
     },
-    ideas: () => queueJob("write", { shots: [shotId] }),
+    ideas: async () => {
+      const id = shotId;
+      if (await saveShot(id) !== false) return queueJob("write", { shots: [id] });
+    },
     approve: async () => {
       step = "approve"; render();
+      if (!await saveTyped()) return;
       if (await change("approve", () => ({}))) say("info", "Approved. Press Render when you are ready.");
     },
-    "render-all": () => { step = "render"; return queueJob("render", { shots: "all" }); },
-    "render-changed": () => queueJob("render", { shots: "changed" }),
+    "render-all": () => { step = "render"; return renderList("all"); },
+    "render-changed": () => renderList("changed"),
     upscale: () => queueJob("upscale"),
     movie: () => { step = "movie"; return queueJob("movie", { upscaled: false }); },
     "movie-up": () => queueJob("movie", { upscaled: true }),

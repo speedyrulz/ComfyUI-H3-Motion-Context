@@ -7,11 +7,13 @@ picks up where A left off: same motion, same speed, same
 direction, and the same audio continued rather than a new take that
 sounds similar. Repeat as long as you like.
 
-There are two ways to use the pack:
+There are three ways to use the pack:
 
 - **H3 Motion Context Nexus** is the whole job in one node: models, prompt,
   clips, chaining, upscale, movie and players. See "Nexus, the all-in-one
   node" below.
+- **H3 Music Video** turns a whole song into a lip synced music video. See
+  "H3 Music Video" below.
 - **The separate nodes** go into your own workflow. The rest of this README
   is about those, and how chaining works is the same in both.
 
@@ -1340,6 +1342,81 @@ and are used instead. Clip 1 in Text mode and the reference descriptions
 use Nexus's `t2v` and `caption` prompts, so your own Nexus versions apply
 there too.
 
+## H3 Music Video: a whole song, lip synced
+
+Add **H3 Music Video** to a canvas, or open
+`example_workflows/H3 Music Video v1.1.json`. You give it an mp3; it gives
+back one video as long as the song, with your original recording as its
+sound. Nothing needs wiring, and its own buttons run it, not ComfyUI's Run
+button.
+
+1. **Settings:** pick the H3 model, text encoder, video VAE and audio VAE.
+   With a Nexus node on the same canvas, one button copies its settings.
+2. **Song:** choose the file, then press **Analyse the song**. It separates
+   the voice, writes down the words with their times, finds the beats and the
+   sections, and proposes a shot list.
+3. **Cast:** pictures of the performers and the places. These are sent as
+   references, so they need an H3 model that takes references (ref2va).
+4. **Lyrics:** correct the words, or paste your own. Words you type get the
+   times they are heard at. A `[mm:ss.xx]` in front of a line pins it, and
+   `Ann:` says who sings it.
+5. **Shot list:** every shot has its place, action, camera, prompt and what
+   H3 listens to. Split, merge, or drag the cuts on the timeline.
+6. **Approve**, then **Render** makes the whole song. Stop at any time:
+   finished shots are kept and Render goes on from there. Any shot can be
+   rendered again on its own.
+7. **Movie** joins the shots over your song, low-res or upscaled.
+
+### How shots are made
+
+A shot starts with a **cut** to a new picture, or **carries on** from the one
+before, using the same hold as every other chain in this pack. Each cut and
+the shots that carry on from it are an ordinary Nexus chain in
+`output/Nexus/MusicVideo/<project>/`, so takes and upscales work as they do
+there.
+
+H3 hears the separated voice in shots that show the singer singing, and
+silence in the others. **H3 listens to** changes that for one shot: the
+vocals, the full mix, silence, or its own sound. The movie always plays your
+file, never H3's version of it.
+
+**Short shots cost more than they show.** H3 works best from about 5 seconds
+up, so a 2 second shot still renders 5.2 seconds and is trimmed. Approve shows
+how much video you keep and how much H3 has to render.
+
+**What gets rendered again.** Render makes the shots that are missing or no
+longer fit the song. Shots where only the prompt, seed, models or pictures
+changed still fit, so they are marked "Look changed" and it is your choice.
+Render a shot again and the shots that carry on from it have to follow.
+
+Picture size, overlap and Geiru drop are fixed once a shot is rendered. Start
+a new project to change them.
+
+### The two audio models
+
+Downloaded from Hugging Face only when you press Download, into
+`ComfyUI/models/h3_music_video/`:
+
+| Model | For | Size | License |
+|---|---|---|---|
+| MelBand RoFormer | separating the voice | 913 MB | MIT |
+| HeartTranscriptor | writing down the words | 3.1 GB | Apache-2.0 |
+
+Both can be skipped: use your own vocals file or the whole music, and paste
+the lyrics. Pasted lyrics without the second model only get estimated times.
+
+### What to expect
+
+- How well lips match depends on H3 and on how clear the voice is. Close,
+  front-on shots of one singer are the easiest.
+- Transcription makes mistakes, mostly in dense mixes, rap and choirs. Read
+  the lyrics before you approve.
+- The tempo can read as half or double. The cuts still land on beats. If the
+  strong beat is off by one, use **Bar starts: Earlier / Later**.
+- Analyse again and Rebuild make a new shot list. Shots whose times stay the
+  same keep their video, text and singer.
+- Deleting a project leaves its videos in the output folder.
+
 ## Writing prompts for a chain
 
 The settings get motion and sound across the join. What happens in the
@@ -1534,12 +1611,22 @@ python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM s
 python tests/_nexus_story_test.py    # Nexus: Story on Nexus's own settings, takes included
 python tests/_story_engine_test.py   # Story: plan, dialogue, checks and a whole chain, against a stand-in LLM
 python tests/_story_sources_test.py  # Story: reading the workflow, clip endings and the node (needs torch, PyAV, safetensors)
+python tests/_mv_audio_test.py       # Music Video: beats, sections, the voice separator
+python tests/_mv_lyrics_test.py      # Music Video: words, lines and their times
+python tests/_mv_shots_test.py       # Music Video: the shot list and its frame math
+python tests/_mv_project_test.py     # Music Video: projects on disk
+python tests/_mv_prompts_test.py     # Music Video: ideas and prompts
+python tests/_mv_render_test.py      # Music Video: what is rendered, kept and deleted, with fakes
+python tests/_mv_movie_test.py       # Music Video: every frame of the movie against its place in the song
+python tests/_mv_node_test.py        # Music Video: the node and its routes
+python tests/_mv_flow_test.py        # Music Video: a song from start to movie, with fakes
 node tests/_chain_controls_test.mjs  # the Chain node's buttons
 node tests/_chain_upscale_panel_test.mjs <chrome>   # the Chain Upscale panel
 node tests/_nexus_panel_test.mjs <chrome>           # the Nexus panel
 node tests/_player_rest_test.mjs <chrome>           # both players resting while ComfyUI works
 node tests/_nexus_song_panel_test.mjs <chrome>      # the Nexus audio track strip
 node tests/_story_panel_test.mjs <chrome>           # the Story panel
+node tests/_mv_panel_test.mjs <chrome>              # the Music Video panel
 python tests/seam_probe.py A.flac B_untrimmed.flac    # is the join real continuation?
 python tests/cut_probe.py clip.mp4                    # which frames 48 fps treats as scene cuts
 ```
@@ -1645,6 +1732,13 @@ node, from
 [ComfyUI-PlagueKind-Nodes](https://github.com/PlagueKind/ComfyUI-PlagueKind-Nodes)
 1.6.0 (MIT), which added auto tiling and joint steps.
 
+H3 Music Video's voice separator runs **Kimberley Jensen**'s MelBand RoFormer
+model on a network that follows **lucidrains**'
+[BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) (MIT). The words come
+from **HeartMuLa**'s
+[HeartTranscriptor](https://huggingface.co/HeartMuLa/HeartTranscriptor-oss)
+(Apache-2.0).
+
 If you build something long with this, numbers are more useful than praise.
 Open an issue.
 
@@ -1686,6 +1780,12 @@ Open an issue.
 | `story_node.py`, `story_engine.py`, `story_sources.py`, `prompts/story/` | H3 Motion Context Story: the node and its routes, how a clip is written, what it reads from the workflow, and its system prompts. |
 | `web/h3_story_panel.js`, `web/h3_story.js` | The Story panel, shared with Nexus, and the Story node's side of it. |
 | `tests/_story_*_test.py`, `tests/_story_panel_test.mjs` | The Story engine, node and panel. |
+| `mv_node.py`, `routes_mv.py` | H3 Music Video: the node, its jobs, and the panel's routes. |
+| `mv_audio.py`, `mv_vocals.py`, `mv_lyrics.py`, `mv_models.py` | Beats and sections, the voice separator, the timed lyrics, and downloading the two audio models. |
+| `mv_project.py`, `mv_shots.py`, `mv_prompts.py`, `prompts/story/mv-shots.txt` | Projects on disk, the shot list and its frame math, and the shots' ideas and prompts. |
+| `mv_render.py`, `mv_movie.py` | Which shots to render and how, through Nexus, and the joined movie. |
+| `web/h3_music_video.js`, `web/h3_mv_css.js` | The Music Video panel. |
+| `tests/_mv_*_test.py`, `tests/_mv_panel_test.mjs` | Music Video, part by part and from start to end. |
 | `web/h3_motion_context.js` | The Chain node's buttons, and keeping Load and Save indices in step. |
 | `web/h3_chain_upscale.js` | The Chain Upscale panel: chain picker, clip strip, main button, player, settings cards, progress, and the whole-chain run. |
 | `tests/seam_probe.py` | Is a join's audio a real continuation, a sound-alike, or drifting. |

@@ -1,0 +1,58 @@
+{
+  "id": "3d3a64cc-1ff3-4d63-a318-f31d4e9221af",
+  "revision": 0,
+  "last_node_id": 2,
+  "last_link_id": 0,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MiniMaxH3MusicVideo",
+      "pos": [
+        480,
+        40
+      ],
+      "size": [
+        1240,
+        940
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3MusicVideo"
+      },
+      "widgets_values": [
+        "{}"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "MarkdownNote",
+      "pos": [
+        0,
+        40
+      ],
+      "size": [
+        440,
+        560
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Start here",
+      "properties": {},
+      "widgets_values": [
+        "# H3 Music Video\n\nA whole song into a lip synced music video, in this one node. Nothing to wire.\n\n1. **Song:** pick your mp3. Press Download on the two audio models once (4 GB together), then **Analyse the song**.\n2. **Cast:** add pictures of your performers and places. Pictures need an H3 model that takes references (ref2va).\n3. **Lyrics:** fix any wrong words and save.\n4. **Shot list:** change, split, merge or move shots. Drag the edges on the timeline.\n5. **Approve** the list, then **Render**. Stop whenever you like: finished shots are kept.\n6. **Movie:** joins every shot over your original song.\n\nPick your H3 models under **Settings** first. \"Copy the settings of your Nexus node\" fills them in if there is a Nexus node on the same canvas.\n\nUse the buttons inside the node, not ComfyUI's Run button."
+      ]
+    }
+  ],
+  "links": [],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

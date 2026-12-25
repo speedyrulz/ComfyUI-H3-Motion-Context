@@ -328,10 +328,10 @@ def identity(made):
     return {"take": made["take"], "take_made": made["take_made"]}
 
 
-def in_use(row, saved):
+def in_use(row, saved, song):
     """The note of the clip the shot's own place in its chain holds now, or
     None when there is no usable file there or it is another shot's. saved is
-    the shot's entry in progress.json, or None."""
+    the shot's entry in progress.json, or None; song is the project's own."""
     chain, clip = row["chain"], row["clip"]
     slot = _slot(chain, clip)
     if not (os.path.isfile(slot)
@@ -359,9 +359,10 @@ def in_use(row, saved):
             and entry.get("made") == saved.get("take_made"):
         return saved
     # a take that was not made here (the Nexus panel): used as it is when it
-    # has the same length, size and place on the song
+    # has the same song, place on it, length and size
     try:
-        same = (entry["frames"] == saved["frames"]
+        same = (entry["song"] == song
+                and entry["frames"] == saved["frames"]
                 and [entry["width"], entry["height"]] == saved["frames_size"]
                 and abs(entry["song_at"] - row["at"] / reg.FPS)
                 <= tracks.SAME_PLACE)
@@ -401,7 +402,8 @@ def current(plan, progress, rows=None):
     out, before = {}, None
     for row in rows:
         shot = shots[row["id"]]
-        made = in_use(row, saved.get(row["id"]))
+        made = in_use(row, saved.get(row["id"]),
+                      (plan.get("song") or {}).get("name"))
         if made is None:
             state = MISSING
         else:
@@ -781,8 +783,10 @@ def _tidy_after(plan_id, plan, row, rows):
     """tidy, unless the shot list was changed while the job ran: then what is
     left over is for the next job to say."""
     from . import mv_project
-    if mv_project.load(plan_id).get("revision") == plan.get("revision"):
-        tidy(plan_id, row, rows)
+    # a save waits, so the list cannot change under what is being deleted
+    with mv_project.LOCK:
+        if mv_project.load(plan_id).get("revision") == plan.get("revision"):
+            tidy(plan_id, row, rows)
 
 
 def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,

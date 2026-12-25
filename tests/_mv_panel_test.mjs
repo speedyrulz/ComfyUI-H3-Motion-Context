@@ -153,7 +153,7 @@ function fakes() {
       if (typeof options.body === "string") body = JSON.parse(options.body);
       S.log.push({ method, path, body });
       const reply = (status, data) => ({ ok: status < 400, status, json: async () => clone(data) });
-      await new Promise((r) => setTimeout(r, 5));
+      await new Promise((r) => setTimeout(r, S.delay ?? 5));
       if (path === "music_video/projects") return reply(200, { projects: [{ id: S.plan.id, name: S.plan.name }] });
       if (path === "music_video/models") return reply(200, { models: models() });
       if (path.startsWith("music_video/project?")) {
@@ -577,6 +577,51 @@ async function scenario() {
       prompt_id: "p1", kind: "movie", stage: "movie", state: "done", final: true, result: { warnings: [] } });
     await wait(300);
     check("the movie is there to watch", $$("video").length === 1 && /neon_00001\.mp4/.test(text()), text());
+
+    // ---- what is typed or lost before a render -------------------------------------------------
+    delete S.made.s05;
+    S.plan.approved = null;
+    S.emit("reconnected", {});
+    await wait(300);
+    await click('.step[data-step="shots"]');
+    await click('tr[data-shot="s05"]');
+    type('[data-shotf="prompt"]', "typed, not saved");
+    await click('.step[data-step="approve"]');
+    await click('.view [data-act="approve"]');
+    await wait(300);
+    check("Approve saves what was still being typed first", S.plan.shots.find((x) => x.id === "s05").prompt === "typed, not saved"
+      && S.plan.approved === S.plan.revision);
+    S.queued.length = 0;
+    await click('.step[data-step="shots"]');
+    await click('tr[data-shot="s05"]');
+    type('[data-shotf="prompt"]', "typed after approving");
+    await click('.step[data-step="render"]');
+    await click('.view [data-act="render-all"]');
+    await wait(300);
+    check("Render never leaves out typed changes: they are saved and approved again first", !S.queued.length
+      && S.plan.shots.find((x) => x.id === "s05").prompt === "typed after approving" && /approve it again/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    await click('.step[data-step="approve"]');
+    await click('.view [data-act="approve"]');
+    await wait(300);
+    await click('.step[data-step="settings"]');
+    S.plan.revision += 1;                // another window saved in between
+    S.plan.approved = S.plan.revision;
+    const late = $('[data-set="steps"]');
+    S.delay = 400;                       // slow enough to press Render meanwhile
+    late.value = "6";
+    late.dispatchEvent(new Event("change", { bubbles: true }));
+    await click('.step[data-step="render"]');
+    await click('.view [data-act="upscale"]');
+    await wait(1200);
+    S.delay = 5;
+    check("a change that was not saved stops the job", !S.queued.length && /Not started/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    await click('.view [data-act="upscale"]');
+    await wait(300);
+    check("and only that once", S.queued.length === 1, S.queued.length);
+    S.active = null;
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: S.plan.id, request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind: "upscale", stage: "upscale", state: "done", final: true, result: {} });
+    await wait(300);
 
     // ---- copies and removal -----------------------------------------------------------------
     const copy = await window.makeNode(8, node.widget.getValue());
