@@ -215,8 +215,13 @@ def _setting(settings, key):
 
 def _renders(plan):
     """What a save must not change if an approval is to stand."""
-    out = {key: plan.get(key)
-           for key in ("shots", "lyrics", "cast", "style", "song")}
+    out = {key: plan.get(key) for key in ("lyrics", "cast", "style", "song")}
+    out["shots"] = [{k: v for k, v in shot.items()
+                     if k not in mv_shots.NOTES}
+                    for shot in plan.get("shots") or []]
+    # which vocals the lips are made to
+    stem = plan.get("stem") or {}
+    out["stem"] = [stem.get("source") or "none", stem.get("name") or ""]
     out["timing"] = [_setting(plan.get("settings"), key) for key in TIMING]
     return out
 

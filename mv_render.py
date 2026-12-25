@@ -430,6 +430,25 @@ def status(plan, progress):
     return {k: v[0] for k, v in current(plan, progress).items()}
 
 
+def recut(old, new, progress):
+    """How many shots with a usable clip in the plan `old` have none for their
+    place in the plan `new`, because they are gone or were cut elsewhere."""
+    from . import mv_shots
+    rows = mv_shots.layout(new)
+    if rows == mv_shots.layout(old) and _holds(old) == _holds(new):
+        return 0
+    made = {k: m for k, (state, m) in current(old, progress).items()
+            if state in USABLE}
+    hold, drop = _holds(new)
+    kept, before = set(), None
+    for row in rows:
+        if row["id"] in made and _covers(row, made[row["id"]], hold, drop) \
+                and (row["first"] or before in kept):
+            kept.add(row["id"])
+        before = row["id"]
+    return len(set(made) - kept)
+
+
 def _record_picks(plan_id, progress, now):
     """Writes down the takes in use that were picked since the last job."""
     from . import mv_project
@@ -564,6 +583,14 @@ def _check_sound(plan, shots):
     """The song, and the vocals file when a shot hears it: the same number of
     samples, so the lips are made for the place the viewer hears."""
     wave, rate = check_song(plan)
+    stem = plan.get("stem") or {}
+    if stem.get("source") in ("separated", "file") \
+            and not stem.get("samples") and any(
+                s.get("sound") == "vocals" or (s.get("sound") or "auto")
+                == "auto" and s.get("sings") and s.get("show_singer")
+                for s in shots):
+        raise ValueError("[Music Video] The way the voice is found was "
+                         "changed. Press Analyse again first.")
     if not any(hears(plan, s) == "vocals" for s in shots):
         return
     from .nexus_refs import input_path

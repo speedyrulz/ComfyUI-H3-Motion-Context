@@ -27,6 +27,9 @@ node.
 - Two optional audio models, 4 GB together, downloaded only when you press
   Download.
 
+**Changed: Nexus** refuses a VAE that only makes single images before it
+renders. It used to fail after the whole clip was sampled.
+
 ## 1.0.0 - 2026-12-25
 
 Requires ComfyUI 0.34.0 or newer. Use 0.3.1 on anything older.

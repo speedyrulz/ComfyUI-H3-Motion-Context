@@ -701,11 +701,61 @@ def upscale_checks(w):
           and "Shots 2, 3, 5, 7 and 8" in out["notes"][0], (seen, out))
 
 
+def change_checks(w):
+    """What a change of the shot list costs, and a voice found another way."""
+    w.project(CUTS)
+    w.render()
+    old = w.J.load(w.id)
+
+    def cost(new):
+        return w.R.recut(old, new, w.J.load_progress(w.id))
+    check("a change that moves nothing costs nothing",
+          cost(old) == cost(w.shots.edit(old, {
+              "op": "set", "id": "s1", "fields": {"sound": "free"}})) == 0)
+    end = dict(old, song=dict(old["song"], end=300))
+    check("an earlier End costs the shots after it",
+          cost(w.shots.retime(end)) == 3, cost(w.shots.retime(end)))
+    new = w.shots.edit(old, {"op": "move", "id": "s5", "start": 235})
+    check("a cut moved earlier costs only the shot after it", cost(new) == 1,
+          cost(new))
+    new = w.shots.edit(old, {"op": "merge", "id": "s5"})
+    check("a merge costs both shots", cost(new) == 2, cost(new))
+    new = w.shots.edit(old, {"op": "move", "id": "s2", "start": 77})
+    check("and a shot that carries on is lost with the one before it",
+          cost(new) == 3, cost(new))
+    w.change(lambda p: w.shot(p, "s1").update(sound="free"))
+    old = w.J.load(w.id)
+    check("a clip that did not fit any more is not counted",
+          cost(w.shots.retime(dict(old, song=dict(old["song"], end=60))))
+          == 5, w.status())
+    w.change(lambda p: w.shot(p, "s1").update(sound="auto"))
+
+    def stem(**kw):
+        w.change(lambda p: p.update(stem=dict(
+            {"name": "", "samples": 0, "rate": 0, "chosen": True}, **kw)))
+    for source in ("separated", "file"):
+        stem(source=source, name="vox.wav" if source == "file" else "")
+        said = raises(ValueError, w.render, ["s1"])
+        check("a voice that is not found yet stops a render before it "
+              "starts: %s" % source, "Press Analyse again" in said
+              and not w.calls, said)
+    w.change(lambda p: [s.update(sound="mix") for s in p["shots"]] and None)
+    check("but not when no shot needs it",
+          raises(ValueError, w.R._check_sound, w.J.load(w.id),
+                 w.J.load(w.id)["shots"]) == "")
+    w.change(lambda p: [s.update(sound="vocals") for s in p["shots"]] and None)
+    stem(source="none")
+    check("nor with the full mix chosen",
+          raises(ValueError, w.R._check_sound, w.J.load(w.id),
+                 w.J.load(w.id)["shots"]) == "")
+
+
 def main(root):
     load = install(root)
     w = World(root, load)
     for part in (state_checks, render_checks, gate_checks, stale_checks,
-                 take_checks, stop_checks, clean_checks, upscale_checks):
+                 take_checks, stop_checks, clean_checks, upscale_checks,
+                 change_checks):
         part(w)
     print()
     print("FAILED: %s" % ", ".join(FAILS) if FAILS

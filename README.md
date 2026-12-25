@@ -1359,7 +1359,8 @@ button.
    references, so they need an H3 model that takes references (ref2va).
 4. **Lyrics:** correct the words, or paste your own. Words you type get the
    times they are heard at. A `[mm:ss.xx]` in front of a line pins it, and
-   `Ann:` says who sings it.
+   `Ann:` or `Ann & Ben:` says who sings it. After changing the language,
+   press Analyse again and the song is listened to again.
 5. **Shot list:** every shot has its place, action, camera, prompt and what
    H3 listens to. Split, merge, or drag the cuts on the timeline.
 6. **Approve**, then **Render** makes the whole song. Stop at any time:
@@ -1388,6 +1389,10 @@ how much video you keep and how much H3 has to render.
 longer fit the song. Shots where only the prompt, seed, models or pictures
 changed still fit, so they are marked "Look changed" and it is your choice.
 Render a shot again and the shots that carry on from it have to follow.
+
+A change that would cost finished shots, such as a new End, asks first. Put
+the old value back before you render again and the same shots fit again.
+Rendering in between clears away the videos of shots that left the list.
 
 Picture size, overlap and Geiru drop are fixed once a shot is rendered. Start
 a new project to change them.

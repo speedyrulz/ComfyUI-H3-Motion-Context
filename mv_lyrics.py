@@ -15,6 +15,7 @@ The text the user edits is one line per sung line, "[mm:ss.xx] Name: words",
 both the time and the name optional.
 """
 
+import bisect
 import difflib
 import re
 
@@ -26,10 +27,28 @@ PAD = 0.4               # of quiet kept around a window's singing
 LINE_GAP = 0.6          # a pause this long starts a new line
 LINE_WORDS = 12
 LINE_SECONDS = 7.0
+ALIGN_CELLS = 25000000  # old words times new ones; more takes difflib
 
 _STAMP = re.compile(r"^\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]\s*")
 _NAME = re.compile(r"^([A-Z][^\s:\[\]]{0,20}(?: [A-Z0-9&][^\s:\[\]]{0,20}){0,2})"
                    r":(?:\s+|$)")
+_WORD_STAMP = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
+# a heading without square brackets, or with more than them. "Hook" and "Solo"
+# can be sung, so on their own they need the brackets or a number.
+_HEADING = re.compile(
+    r"^(?:[\[(]?\s*(?:verse|(?:pre|post)?[- ]?chorus|bridge|intro|outro"
+    r"|refrain|instrumental|interlude)(?:\s*\d+)?\s*[\])]?"
+    r"|[\[(]\s*(?:hook|solo)(?:\s*\d+)?\s*[\])]|(?:hook|solo)\s*\d+)"
+    r"\s*:?\s*(?:\(?x\s*\d+\)?)?$", re.IGNORECASE)
+
+# scripts written without spaces between the words
+_UNSPACED = ((0x0E00, 0x0EFF),              # Thai, Lao
+             (0x1000, 0x109F),              # Myanmar
+             (0x1780, 0x17FF),              # Khmer
+             (0x3005, 0x3007), (0x3040, 0x30FF), (0xFF66, 0xFF9D),    # kana
+             (0x3400, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x3FFFF))  # CJK
+_UNSPACED_CHAR = re.compile("([%s])" % "".join(
+    "%s-%s" % (chr(a), chr(b)) for a, b in _UNSPACED))
 
 
 # ----------------------------------------------------------- transcription
@@ -76,7 +95,9 @@ def _group(tokenizer, tokens, unspaced):
         piece = tokenizer.decode([t for _, t in pending])
         if "\ufffd" in piece:           # half of a multi-byte character
             continue
-        if not words or piece[:1].isspace() or unspaced:
+        # (a Thai tone mark or a full stop goes with the word before it)
+        if not words or piece[:1].isspace() or (
+                unspaced and any(c.isalnum() for c in piece)):
             words.append([])
         words[-1] += pending
         pending = []
@@ -165,15 +186,16 @@ def _probabilities(torch, model, features, prompt, ids, eot):
 def transcribe(stem, rate, language="en", vocal_spans=None, device="cpu",
                report=None, check=None):
     """Words of the vocal stem ((2, samples) or mono) with their times.
-    vocal_spans ([[start, end]]) says where to listen; None or empty finds it
-    from the stem."""
+    vocal_spans ([[start, end]]) says where to listen: None finds it from the
+    stem, and an empty list means that nobody sings."""
     from . import mv_audio, mv_models
     mono = np.asarray(stem, np.float32)
     if mono.ndim > 1:
         mono = mono.mean(axis=0)
     mono = np.nan_to_num(mono)
-    spans = [(float(s), float(e)) for s, e in (vocal_spans or [])]
-    spans = spans or mv_audio.vocal_activity(mono, rate)
+    if vocal_spans is None:
+        vocal_spans = mv_audio.vocal_activity(mono, rate)
+    spans = [(float(s), float(e)) for s, e in vocal_spans]
     if not spans:
         return []
     directory = mv_models.path("lyrics")
@@ -253,8 +275,55 @@ def transcribe(stem, rate, language="en", vocal_spans=None, device="cpu",
 
 # ------------------------------------------------------------------- lines
 
+def join_words(words):
+    """The words (strings) as one text, without spaces between those of a
+    script that has none."""
+    text, last = "", ""
+    for word in words:
+        letters = [c for c in word if c.isalnum()] or [" "]
+        if text and not (_UNSPACED_CHAR.match(last)
+                         and _UNSPACED_CHAR.match(letters[0])):
+            text += " "
+        text += word
+        last = letters[-1]
+    return text
+
+
+def _split(text):
+    """The words of a text that hold a letter or digit. A script without
+    spaces gives one word per character, with the marks that belong to it."""
+    out = []
+    for word in text.split():
+        if not _norm(word):
+            continue
+        parts = []
+        for part in _UNSPACED_CHAR.split(word):
+            if parts and not (_norm(part) and _norm(parts[-1])):
+                parts[-1] += part
+            else:
+                parts.append(part)
+        out += parts
+    return out
+
+
+def _split_heard(words):
+    """Heard words cut the same way, each sharing its time evenly."""
+    out = []
+    for w in words or []:
+        parts = _split(str(w["w"]))
+        if len(parts) == 1:
+            out.append(w)
+            continue
+        start, end = float(w["start"]), float(w["end"])
+        step = (end - start) / max(1, len(parts))
+        out += [dict(w, w=part, start=start + step * k,
+                     end=start + step * (k + 1))
+                for k, part in enumerate(parts)]
+    return out
+
+
 def _line(words, singer=""):
-    return {"text": " ".join(w["w"] for w in words),
+    return {"text": join_words([w["w"] for w in words]),
             "start": words[0]["start"], "end": words[-1]["end"],
             "singer": singer}
 
@@ -302,16 +371,17 @@ def to_text(lines):
 
 def _parse(text):
     """[(time or None, singer, line text)] of the user's text. Section
-    headings like [Chorus] are left out."""
+    headings like [Chorus] are left out. An LRC line with several times is
+    sung at each of them."""
     out = []
     for raw in str(text or "").splitlines():
-        s = raw.strip().lstrip("\ufeff")
-        stamp = None
+        s = _WORD_STAMP.sub("", raw.strip().lstrip("\ufeff")).strip()
+        stamps = []
         m = _STAMP.match(s)
-        while m:                    # LRC lines may carry several
-            if stamp is None:
-                stamp = int(m.group(1)) * 60 + float(m.group(2).replace(":",
-                                                                       "."))
+        while m:
+            stamp = int(m.group(1)) * 60 + float(m.group(2).replace(":", "."))
+            if stamp not in stamps:
+                stamps.append(stamp)
             s = s[m.end():]
             m = _STAMP.match(s)
         if re.match(r"^\[[^\]]*\]$", s):
@@ -321,13 +391,86 @@ def _parse(text):
         if m:
             singer, s = m.group(1), s[m.end():]
         s = " ".join(s.split())
-        if s:
-            out.append((stamp, singer, s))
-    return out
+        if s and (stamps or singer or not _HEADING.match(s)):
+            out.append((stamps or [None], singer, s))
+    # Only with a time on every line is it known where the repeats go.
+    if all(stamps[0] is not None for stamps, _, _ in out) and any(
+            len(stamps) > 1 for stamps, _, _ in out):
+        return sorted(((stamp, singer, s) for stamps, singer, s in out
+                       for stamp in stamps), key=lambda row: row[0])
+    return [(stamps[0], singer, s) for stamps, singer, s in out]
 
 
 def _norm(word):
     return "".join(c for c in str(word).lower() if c.isalnum())
+
+
+def _align(old, new, near):
+    """[(i, j)]: the words old[i] == new[j] of the best alignment of the two
+    whole lists. A repeated chorus fits in many places, so it is the song
+    around it that has to decide. near(i) marks the new words whose line has
+    the time of old word i: they win where all else is equal."""
+    match, other, gap, start = 20, -10, -12, -2
+    ids = {}
+    a = [ids.setdefault(w, len(ids)) for w in old]
+    b = np.array([ids.setdefault(w, len(ids)) for w in new], np.int64)
+    n, m = len(a), len(b)
+    never = -10 ** 12
+    steps = gap * np.arange(m + 1)
+    # a run of words left out costs a little more to start, so that a line
+    # stays in one piece, but not at either end of the song
+    begin = np.full(m + 1, start)
+    begin[[0, m]] = 0
+    # best score with i old and j new words used; skip: ending on an old word
+    # left out. back: 0 a pair, 1 an old word left out, 2 a new one, and with
+    # 4 and 8 the word before it was left out too.
+    best, skip = steps, np.full(m + 1, never)
+    back = np.zeros((n + 1, m + 1), np.uint8)
+    back[0] = 2 + 8
+    back[0, :2] = 2
+    for i in range(1, n + 1):
+        longer = skip >= best + begin
+        skip = np.maximum(skip, best + begin) + gap
+        pair, add = np.full(m + 1, never), np.full(m + 1, never)
+        pair[1:] = best[:-1] + np.where(b == a[i - 1], match + near(i - 1),
+                                        other)
+        here = np.maximum(pair, skip)
+        opened = here + (start if i < n else 0) - steps
+        run = np.maximum.accumulate(opened)
+        add[1:] = run[:-1] + steps[1:]
+        best = np.maximum(here, add)
+        back[i] = np.where(pair == best, 0, np.where(skip == best, 1, 2))
+        back[i] += (4 * longer).astype(np.uint8)
+        back[i, 1:] += (8 * (run > opened)[:-1]).astype(np.uint8)
+    pairs, i, j, way = [], n, m, None
+    while i or j:
+        cell = int(back[i, j])
+        way = cell & 3 if way is None else way
+        if way == 0:
+            i, j, way = i - 1, j - 1, None
+            if a[i] == b[j]:
+                pairs.append((i, j))
+        elif way == 1:
+            i, way = i - 1, 1 if cell & 4 else None
+        else:
+            j, way = j - 1, 2 if cell & 8 else None
+    return pairs[::-1]
+
+
+def _changes(old, new, near):
+    """What became of the old words, as difflib's opcodes."""
+    if len(old) * len(new) > ALIGN_CELLS:
+        return difflib.SequenceMatcher(None, old, new,
+                                       autojunk=False).get_opcodes()
+    out, i, j = [], 0, 0
+    for x, y in _align(old, new, near) + [(len(old), len(new))]:
+        if x > i or y > j:
+            out.append(("replace" if x > i and y > j else
+                        "delete" if x > i else "insert", i, x, j, y))
+        if x < len(old):
+            out.append(("equal", x, x + 1, y, y + 1))
+        i, j = x + 1, y + 1
+    return out
 
 
 def _place(lengths, t0, t1, spans, fill, from_right):
@@ -379,29 +522,45 @@ def apply_text(text, words, vocal_spans, duration, before=""):
     rows = _parse(text)
     stood = {round(r[0], 2) for r in _parse(before) if r[0] is not None}
     spans = [(float(s), float(e)) for s, e in (vocal_spans or [])]
-    old = [w for w in (words or []) if _norm(w["w"])]
+    old = _split_heard(words)
     duration = float(duration or 0) or max(
         [e for _, e in spans] + [float(w["end"]) for w in old] + [1.0])
     new, heads = [], []             # words, and each row's (first, after_last)
     for _, _, line in rows:
         first = len(new)
-        new += [t for t in line.split() if _norm(t)]
+        new += _split(line)
         heads.append((first, len(new)))
     n = len(new)
     start, end, score = [None] * n, [None] * n, [0.0] * n
 
     lengths = [len(_norm(w)) for w in new]
-    match = difflib.SequenceMatcher(None, [_norm(w["w"]) for w in old],
-                                    [_norm(w) for w in new], autojunk=False)
-    for tag, i1, i2, j1, j2 in match.get_opcodes():
+    # the times each line has: from its own to the next, also of a line that
+    # has since been taken out
+    since, until = np.full(n, np.inf), np.full(n, np.inf)
+    stamps = sorted(stood | {r[0] for r in rows if r[0] is not None})
+    stamps.append(np.inf)
+    for (stamp, _, _), (a, b) in zip(rows, heads):
+        if stamp is not None:
+            since[a:b] = stamp - 0.15
+            until[a:b] = stamps[bisect.bisect(stamps, stamp + 0.15)] - 0.15
+
+    def near(i):
+        t = float(old[i]["start"])
+        return (since <= t) & (t < until)
+
+    changes = _changes([_norm(w["w"]) for w in old], [_norm(w) for w in new],
+                       near)
+    for tag, i1, i2, j1, j2 in changes:
         if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
             for i, j in zip(range(i1, i2), range(j1, j2)):
                 start[j], end[j] = float(old[i]["start"]), float(old[i]["end"])
                 score[j] = (float(old[i].get("score", 1.0))
                             if tag == "equal" else 1.0)
         elif tag == "replace":
-            times = _place(lengths[j1:j2], float(old[i1]["start"]),
-                           float(old[i2 - 1]["end"]), spans, True, False)
+            t0, t1 = float(old[i1]["start"]), float(old[i2 - 1]["end"])
+            if t0 < since[j1] < t1 - 0.3:   # what was sung before its line
+                t0 = since[j1] + 0.15       # is not its time
+            times = _place(lengths[j1:j2], t0, t1, spans, True, False)
             for j, (a, b) in zip(range(j1, j2), times):
                 start[j], end[j] = a, b
 

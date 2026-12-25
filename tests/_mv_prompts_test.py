@@ -283,6 +283,11 @@ def idea_checks():
     again = W.fill_ideas(got, only=["a"], seed=5)
     check("re-rolling a run's first shot moves its continuations too",
           again["shots"][1]["setting"] == again["shots"][0]["setting"])
+    got["shots"][1]["hand"] = ["setting"]
+    again = W.fill_ideas(got, only=["a"], seed=5)
+    check("but not one whose setting the user typed",
+          again["shots"][1]["setting"] == "elsewhere")
+    got["shots"][1].pop("hand")
 
     llm = LLM(good)
     told = []
@@ -371,9 +376,80 @@ def idea_checks():
           and got["shots"][0]["setting"] == "place 1")
 
 
+def duet_checks():
+    """Two names on one line sing it together."""
+    def duet(cast, who="Ann & Bo", shown=""):
+        p = make(cast)
+        for line in p["lyrics"]["lines"]:
+            line["singer"] = who
+        p["shots"][0]["singer"] = shown
+        return W.template(p, p["shots"][0])
+    got = duet((ANN, BO))
+    check("a duet's words are written once, and both sing them",
+          speech(got) == ["[en]I walk the line tonight"]
+          and "<Subject 1> (S1) sings: <d>" in got
+          and "<Subject 2> sings the same words together with <Subject 1>."
+          in got, got)
+    check("neither keeps their lips closed",
+          "lips" not in got and all(
+              "The mouth, breath and body of <Subject %d> follow the song."
+              % n in got for n in (1, 2)), got)
+    got = duet((ANN, BO), "Ann & Cy")
+    check("a name that is not in the cast sings nothing",
+          "together with" not in got and "<Subject 1> (S1) sings" in got, got)
+    got = duet((ANN, BO), "", "Ann & Bo")
+    check("also when only the shot names them", "<Subject 2> sings the same "
+          "words together with <Subject 1>." in got, got)
+    got = duet(())
+    check("without pictures there is a second singer",
+          "The singer (S1) sings: <d>" in got and "A second singer sings the "
+          "same words together with the singer." in got, got)
+    got = duet((ROOF,))
+    check("and the summary counts them", "The singers sing to camera" in got,
+          got)
+
+
+def held_checks():
+    """A shot that carries on has no cut before it, so nothing new starts."""
+    p = make()
+    for s in p["shots"]:
+        s["join"] = "continue" if s["id"] != "a" else "cut"
+    p = M.normalize(p)
+    pools = {(True, True): W.HELD_SINGING, (False, True): W.HELD_QUIET,
+             (False, False): W.HELD_SCENERY}
+    for seed in range(4):
+        got = W.fill_ideas(p, seed=seed)["shots"]
+        wrong = [s["id"] for s in got[1:] if s["action"] not in pools[
+            s["sings"], s["show_singer"]] or s["camera"]
+            != "The camera holds the same framing, Static."]
+        if wrong:
+            break
+    check("a continued shot holds the framing and does something small",
+          not wrong and got[0]["action"] in W.SINGING
+          and got[0]["camera"] in W.CLOSE_CAMERAS, (seed, wrong))
+    ids = [s["id"] for s in got]
+    again = W.fill_ideas(dict(p, shots=got), seed=3, only=ids)["shots"]
+    check("new ideas for it show, and are of the same sort",
+          all(a["action"] != b["action"] and any(
+              a["action"] in pool and b["action"] in pool
+              for pool in W.ACTIONS) for a, b in zip(got, again)),
+          [(a["action"], b["action"]) for a, b in zip(got, again)])
+    check("the LLM is told so", "carries on from the shot before"
+          in read(os.path.join("story", "mv-shots.txt")).split("ACTION")[1]
+          and "The camera holds the same framing, Static."
+          in read(os.path.join("story", "mv-shots.txt")))
+    mine = copy.deepcopy(got)
+    mine[1].update(action="mine", hand=["sings", "action"])
+    new = W.fill_ideas(dict(p, shots=mine), only=[mine[1]["id"]])["shots"][1]
+    check("asked for new ideas, the typed one is no longer the user's",
+          new["action"] != "mine" and new["hand"] == ["sings"], new)
+
+
 def main():
     template_checks()
+    duet_checks()
     idea_checks()
+    held_checks()
     print("\n%s" % ("ALL PASSED" if not FAILS else "FAILED: %d" % len(FAILS)))
     sys.exit(1 if FAILS else 0)
 

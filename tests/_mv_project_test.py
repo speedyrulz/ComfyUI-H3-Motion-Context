@@ -149,7 +149,10 @@ def main():
                ("style", lambda p: p.update(style="noir")),
                ("pace", lambda p: p["settings"].update(pace="fast")),
                ("song end", lambda p: p["song"].update(end=200)),
-               ("min frames", lambda p: p["settings"].update(min_frames=141))]
+               ("min frames", lambda p: p["settings"].update(min_frames=141)),
+               ("how the voice is found",
+                lambda p: p["stem"].update(source="separated")),
+               ("the vocals file", lambda p: p["stem"].update(name="v.wav"))]
     for name, change in changes:
         q = P.load(pid)
         q = P.set_approved(pid, q["revision"])
@@ -160,6 +163,13 @@ def main():
     q = P.load(pid)
     s = P.save(q, q["revision"])
     check("an unapproved plan stays unapproved", s["approved"] is None)
+    q = P.set_approved(pid, s["revision"])
+    q["stem"].update(chosen=True, samples=5, rate=6, was={"name": "x"})
+    q["shots"][0].update(heard={"k": [1]}, hand=["sings"], ideas={})
+    q["undo"] = {"edits": []}
+    s = P.save(q, q["revision"])
+    check("notes that are in no clip leave the approval",
+          s["approved"] == s["revision"], s["approved"])
 
     # progress
     check("no progress yet", P.load_progress(pid) == {

@@ -108,6 +108,28 @@ WIDE_CAMERAS = [
     "The camera starts to Truck Left slowly through the place.",
     "The camera makes a slow Tilt Up from the ground to a wide view.",
 ]
+# a shot that carries on from the one before: small things that can happen in
+# the middle of any movement, and the framing it already has
+HELD_SINGING = [
+    "The singer takes a short breath and keeps performing to the camera.",
+    "The singer shifts their weight slightly and keeps facing the camera.",
+    "The singer lowers their eyes briefly and looks back into the lens.",
+    "The singer lifts their chin a little and performs on.",
+]
+HELD_QUIET = [
+    "The singer takes a slow breath and stays in place.",
+    "The singer shifts their weight slightly from one foot to the other.",
+    "The singer blinks and lets their eyes drift to one side.",
+    "The singer turns their head a little and stays calm.",
+]
+HELD_SCENERY = [
+    "The movement in the scene goes on at the same slow pace.",
+    "Fine dust keeps drifting through the light.",
+    "The light changes a little while everything stays in place.",
+]
+HELD_CAMERAS = ["The camera holds the same framing, Static."]
+ACTIONS = (SINGING, QUIET, SCENERY, HELD_SINGING, HELD_QUIET, HELD_SCENERY)
+CAMERAS = (CLOSE_CAMERAS, WIDE_CAMERAS, HELD_CAMERAS)
 
 
 # ---------------------------------------------------------------------------
@@ -201,11 +223,17 @@ def _preset(shot, i, seed):
     place; action and camera move on from shot to shot."""
     label = shot.get("section") or ""
     places = SETTINGS[_kind(label)]
+    held = shot.get("join") == "continue"
     if not shot.get("show_singer"):
-        actions, cameras = SCENERY, WIDE_CAMERAS
+        actions, cameras = HELD_SCENERY if held else SCENERY, WIDE_CAMERAS
     else:
-        actions = SINGING if shot.get("sings") else QUIET
         cameras = CLOSE_CAMERAS
+        if shot.get("sings"):
+            actions = HELD_SINGING if held else SINGING
+        else:
+            actions = HELD_QUIET if held else QUIET
+    if held:
+        cameras = HELD_CAMERAS
     return {"setting": places[_hash(seed, label) % len(places)],
             "action": actions[(_hash(seed, "action") + i) % len(actions)],
             "camera": cameras[(_hash(seed, "camera") + i) % len(cameras)]}
@@ -343,7 +371,8 @@ def _carry_settings(shots, targets):
     changed = set(targets)
     for i in range(1, len(shots)):
         if shots[i].get("join") == "continue" \
-                and (i in changed or i - 1 in changed):
+                and (i in changed or i - 1 in changed) \
+                and "setting" not in (shots[i].get("hand") or []):
             shots[i]["setting"] = shots[i - 1].get("setting") or ""
             changed.add(i)
 
@@ -371,8 +400,10 @@ def fill_ideas(plan, llm=None, seed=1, only=None, report=None, check=None):
     for i in targets:
         preset = _preset(shots[i], i, seed)
         if only is not None:            # a new roll must show
-            for key, pool in (("action", (SINGING, QUIET, SCENERY)),
-                              ("camera", (CLOSE_CAMERAS, WIDE_CAMERAS))):
+            if shots[i].get("hand"):    # these are not the user's any more
+                shots[i]["hand"] = [k for k in shots[i]["hand"]
+                                    if k not in keys]
+            for key, pool in (("action", ACTIONS), ("camera", CAMERAS)):
                 if preset[key] == shots[i].get(key):
                     for choices in pool:
                         preset[key] = _another(preset[key], choices)
@@ -456,21 +487,25 @@ def template(plan, shot):
     speakers, singing = [], []
     for piece in pieces:
         own = _singers(piece["singer"]) or _singers(shot.get("singer"))
-        key = own[0] if own else ""
         if labels:
-            who = names.get(key, lead)
-        elif not speakers or not key or key == speakers[0]:
-            who = "the singer"
+            marks = [names[k] for k in own if k in names] or [lead]
+            voices = marks
         else:
-            who = "a second singer"
-        mark = who if labels else key
-        if mark not in speakers:
-            speakers.append(mark)
-        if who not in singing:
-            singing.append(who)
+            marks = own or [""]
+            first = (speakers or marks)[0]
+            voices = ["the singer" if not k or k == first
+                      else "a second singer" for k in marks]
+        if marks[0] not in speakers:
+            speakers.append(marks[0])
+        voices = list(dict.fromkeys(voices))
+        singing += [who for who in voices if who not in singing]
+        who = voices[0]
         body.append("%s%s (S%d) sings: <d>[%s]%s</d>." % (
-            who[0].upper(), who[1:], speakers.index(mark) + 1,
+            who[0].upper(), who[1:], speakers.index(marks[0]) + 1,
             _language(plan), piece["text"]))
+        for other in voices[1:]:        # the words are written only once
+            body.append("%s%s sings the same words together with %s."
+                        % (other[0].upper(), other[1:], who))
     if not shown:
         body.append("No one sings or speaks on screen, and anyone in view "
                     "keeps their mouth closed.")
@@ -527,7 +562,8 @@ def template(plan, shot):
         else:
             doing = "perform to camera" if several else "sings to camera"
         summary = "%s %s in %s%s." % (
-            " and ".join(labels) if labels else "The singer", doing, setting,
+            " and ".join(labels) if labels else "The singers"
+            if len(singing) > 1 else "The singer", doing, setting,
             ", using " + places if places else "")
     if cont:
         summary += " The video carries on from the moment before."

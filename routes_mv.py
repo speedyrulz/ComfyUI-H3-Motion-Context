@@ -55,6 +55,16 @@ class Busy(Exception):
     """A job is writing the project, or the request is out of date."""
 
 
+class Confirm(ValueError):
+    """The change costs finished shots; the panel asks and sends it again
+    with confirm: true."""
+
+    def __init__(self, count):
+        self.count = count
+        super().__init__("%d finished shot%s would have to be made again."
+                         % (count, "" if count == 1 else "s"))
+
+
 def project_id(value):
     value = str(value or "")
     if not _ID.fullmatch(value):
@@ -149,6 +159,7 @@ def project_view(pid, active=None):
     in "trouble" and the rest still loads."""
     from . import mv_project
     plan = mv_project.load(project_id(pid))
+    plan.pop("undo", None)      # what edits put back; the panel has no use
     trouble = []
 
     def part(what, empty, work):
@@ -257,11 +268,31 @@ def _stem(plan, value):
     if source == "file":
         name = _input(value.get("name"), "Your vocals file")
     old = plan.get("stem") or {}
-    if old.get("source") == source and (source != "file"
-                                        or old.get("name") == name):
+
+    def same(stem):
+        if stem.get("source") != source:
+            return False
+        if source != "file" or stem.get("name") == name:
+            return True
+        # Analyse works from its own copy, named after what is in the file
+        from . import mv_project
+        from .nexus_refs import input_path
+        mark = "_file_%s_" % str(mv_project.file_hash(input_path(name)))[:8]
+        return mark in str(stem.get("name") or "")
+    if same(old):
         return dict(old, chosen=True)
-    return {"name": name, "source": source, "chosen": True,
-            "samples": 0, "rate": 0}
+    # the vocals that were ready before, for when the choice is put back
+    was = old.get("was") or {}
+    if old.get("samples") and old.get("name"):
+        was = {k: old[k] for k in ("source", "name", "samples", "rate")
+               if k in old}
+    if was:
+        from .nexus_refs import input_path
+        if same(was) and input_path(was["name"]):
+            return dict(was, chosen=True)
+    out = {"name": name, "source": source, "chosen": True,
+           "samples": 0, "rate": 0}
+    return dict(out, was=was) if was else out
 
 
 def _song(plan, value):
@@ -316,11 +347,35 @@ def apply_patch(plan, patch):
     if plan.get("shots"):
         if timing:
             from . import mv_shots
-            plan = mv_shots.normalize(plan)
+            plan = _ideas(mv_shots.retime(plan))
         if timing or set(patch) & {"style", "cast", "lyrics"}:
             from . import mv_prompts
             plan = mv_prompts.write_all(plan)
     return plan
+
+
+def _ideas(plan):
+    """The plan with what is empty in its shots filled from the presets."""
+    from . import mv_prompts
+    seed = (plan.get("settings") or {}).get("seed")
+    return mv_prompts.fill_ideas(
+        plan, llm=None, seed=seed if isinstance(seed, int) else 1,
+        report=_quiet, check=_quiet)
+
+
+def _ask_first(plan, new, data):
+    """Finished shots took hours, so a change that they do not survive is
+    made only when the user said yes to it."""
+    from . import mv_project
+    from . import mv_render
+    if data.get("confirm") is True or any(
+            mv_project._setting(plan.get("settings"), key)
+            != mv_project._setting(new.get("settings"), key)
+            for key in mv_project.LOCKED):      # save refuses these
+        return
+    count = mv_render.recut(plan, new, mv_project.load_progress(plan["id"]))
+    if count:
+        raise Confirm(count)
 
 
 def _at_revision(pid, revision):
@@ -335,7 +390,9 @@ def save(data):
     from . import mv_project
     pid, based_on = data["id"], data.get("revision")
     plan = _at_revision(pid, based_on)
-    mv_project.save(apply_patch(plan, data.get("patch")), based_on)
+    new = apply_patch(plan, data.get("patch"))
+    _ask_first(plan, new, data)
+    mv_project.save(new, based_on)
 
 
 def edit(data):
@@ -354,9 +411,9 @@ def edit(data):
     plan = _at_revision(pid, based_on)
     if not any(s.get("id") == op["id"] for s in plan.get("shots") or []):
         raise ValueError("That shot is not in the list any more.")
-    plan = mv_shots.edit(plan, op)
-    plan = mv_prompts.write_all(plan)
-    mv_project.save(plan, based_on)
+    new = mv_shots.edit(plan, op)
+    _ask_first(plan, new, data)
+    mv_project.save(mv_prompts.write_all(_ideas(new)), based_on)
 
 
 def rebuild(data):
@@ -412,7 +469,8 @@ def _still_fits(name, data):
     if not isinstance(new, dict):
         return
     old = mv_project.load(data["id"]).get("settings") or {}
-    if any(k in new and new[k] != old.get(k) for k in mv_project.LOCKED):
+    if any(k in new and mv_project._setting(new, k)
+           != mv_project._setting(old, k) for k in mv_project.LOCKED):
         raise Busy("The size, the overlap and Geiru drop cannot change while "
                    "shots are being rendered. Press Stop first.")
 
@@ -481,6 +539,8 @@ def register_mv_routes():
             return web.json_response(await off(work, *args))
         except Busy as e:
             return bad(e, 409)
+        except Confirm as e:
+            return bad(e, 409, needs_confirm=True, count=e.count)
         except FileNotFoundError as e:
             return bad(e, 404)
         except ImportError as e:

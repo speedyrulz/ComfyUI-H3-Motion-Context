@@ -9,10 +9,13 @@ sounds, so what H3 heard and what the movie plays can be told apart. Needs
 numpy, scipy and PyAV. No torch, no ComfyUI, no graphics card.
 
     python tests/_mv_flow_test.py
+
+MV_SEED and MV_ROUNDS change the random changes of undo_checks.
 """
 
 import json
 import os
+import random
 import sys
 import tempfile
 import types
@@ -32,6 +35,7 @@ PHRASES = [(2.0, 5.6, "walk with me down the river tonight"),
            (21.0, 24.5, "walk with me down the river tonight")]
 NAME = "my song.wav"
 IO = "io-flow"
+SEED = os.environ.get("MV_SEED", "1")
 
 
 class Stop(BaseException):
@@ -477,7 +481,17 @@ def move_checks(w):
     k = next(k for k in range(5, len(ids)) if old[ids[k]]["first"]
              and old[ids[k]]["kept"] > 34 and old[ids[k - 1]]["kept"] > 34)
     at = old[ids[k]]["start"] + 9
-    view = w.ask("edit", op={"op": "move", "id": ids[k], "start": at})
+    op = {"op": "move", "id": ids[k], "start": at}
+    revision = w.plan()["revision"]
+    asked = None
+    try:
+        w.ask("edit", op=op)
+    except w.routes.Confirm as e:
+        asked = e
+    check("an edit that costs finished shots asks first, with their number",
+          asked and 0 < asked.count < 4 and w.plan()["revision"] == revision,
+          asked)
+    view = w.ask("edit", op=op, confirm=True)
     new = {r["id"]: r for r in view["layout"]}
     check("the cut moved", new[ids[k]]["start"] == at
           and view["plan"]["approved"] is None and list(new) == ids)
@@ -501,6 +515,8 @@ def move_checks(w):
     kept = w.takes()
     w.run("render", shots="all")
     now = w.takes()
+    check("as many as it said", asked and asked.count == len(want),
+          (asked, want))
     check("only the shots the cut touches are made again",
           w.sampled() == want and ids[k] in want and len(want) < 4
           and all(now[i] == kept[i] for i in ids if i not in want),
@@ -603,6 +619,17 @@ def own_checks(w):
         check("and is left as it was", f.read() == before)
     w.run("analyse")
     check("analysing again keeps it", w.plan()["stem"] == stem)
+    w.ask("save", patch={"stem": {"source": "none"}})
+    w.ask("save", patch={"stem": {"source": "file", "name": "my vocals.wav"}})
+    back = w.plan()["stem"]
+    check("the whole music and your own file again finds it as it was",
+          (back["name"], back["samples"]) == (stem["name"], stem["samples"]),
+          back)
+    with open(path, "ab") as f:
+        f.write(b"other")
+    w.ask("save", patch={"stem": {"source": "none"}})
+    w.ask("save", patch={"stem": {"source": "file", "name": "my vocals.wav"}})
+    check("a changed file is read again", not w.plan()["stem"]["samples"])
     write_wav(path, own[:, :48000 * 9], 48000)
     w.start("short", settings=TINY,
             stem={"source": "file", "name": "my vocals.wav"})
@@ -611,12 +638,165 @@ def own_checks(w):
           "vocals of this same recording" in said, said)
 
 
+def undo_step(w, rng, built):
+    """One random change through the panel's own requests.
+    -> (what it is, the requests that take it back, in order)"""
+    plan = w.plan()
+    song, had = plan["song"], plan["settings"]
+    shots = plan["shots"]
+    builds = ["pace", "cutaways", "words", "beat"]
+    kind = rng.choice(["start", "end", "min_frames", "max_frames", "style",
+                       "stem", "lyrics", "set", "join", "move", "split",
+                       "merge"] + builds * built)
+    more = kind in builds
+    again = [("rebuild", {})] if more else []
+
+    def save(new, old):
+        w.ask("save", patch=new, confirm=True)
+        if more:
+            w.ask("rebuild")
+        return kind, [("save", {"patch": old})] + again
+
+    if kind in ("start", "end"):
+        old = {"start": song["start"], "end": song["end"]}
+        at = rng.randint(0, 250) if kind == "start" else rng.randint(300, 700)
+        return save({"song": dict(old, **{kind: at})}, {"song": old})
+    if kind in ("min_frames", "max_frames"):
+        to = rng.choice([39, 56, 90, 124] if kind == "min_frames"
+                        else [56, 90, 124, 192])
+        return save({"settings": {kind: to}}, {"settings": {kind: had[kind]}})
+    if kind == "pace":
+        to = rng.choice([p for p in ("slow", "medium", "fast")
+                         if p != had["pace"]])
+        return save({"settings": {"pace": to}},
+                    {"settings": {"pace": had["pace"]}})
+    if kind == "cutaways":
+        now = had.get("cutaways", True)
+        return save({"settings": {"cutaways": not now}},
+                    {"settings": {"cutaways": now}})
+    if kind == "style":
+        return save({"style": "dry desert"}, {"style": plan["style"]})
+    if kind == "stem":
+        return save({"stem": {"source": "none"}},
+                    {"stem": {"source": plan["stem"]["source"]}})
+    if kind in ("lyrics", "words"):
+        text = plan["lyrics"]["text"]
+        word = rng.choice([x for x in text.split() if x.isalpha()])
+        return save({"lyrics": {"text": text.replace(word, word + "s", 1)}},
+                    {"lyrics": {"text": text}})
+    if kind == "beat":
+        w.ask("downbeat", by=1)
+        w.ask("rebuild")
+        return kind, [("downbeat", {"by": -1}), ("rebuild", {})]
+
+    def edit(op, back):
+        w.ask("edit", op=op, confirm=True)
+        return kind, [("edit", {"op": back})]
+
+    i = rng.randrange(1, len(shots)) if len(shots) > 1 else 0
+    s = shots[i]
+    if kind == "set":
+        key = rng.choice(["sings", "show_singer", "singer", "sound"])
+        to = {"singer": "Bo", "sound": "mix"}.get(key, not s[key])
+        return edit({"op": "set", "id": s["id"], "fields": {key: to}},
+                    {"op": "set", "id": s["id"], "fields": {key: s[key]}})
+    if not i:
+        raise ValueError("one shot")
+    resplit = {"op": "split", "id": None, "frame": s["start"],
+               "join": s["join"]}
+    if kind == "merge":
+        return edit({"op": "merge", "id": s["id"]}, resplit)
+    if kind == "split":
+        w.ask("edit", op={"op": "split", "id": s["id"], "frame": rng.randint(
+            s["start"] + 24, max(s["start"] + 24, s["end"] - 24))},
+            confirm=True)
+        new = w.plan()["undo"]["edits"][-1]["id"]
+        return kind, [("edit", {"op": {"op": "merge", "id": new}})]
+    op, back = ({"op": "set", "id": s["id"], "fields": {"join": j}} for j in (
+        "cut" if s["join"] == "continue" else "continue", s["join"]))
+    if kind == "move":
+        op, back = ({"op": "move", "id": s["id"], "start": at} for at in (
+            s["start"] + rng.choice([-30, -9, 9, 30]), s["start"]))
+    got = edit(op, back)
+    if not any(x["id"] == s["id"] for x in w.plan()["shots"]):
+        return kind, [("edit", {"op": resplit})]    # it was swallowed
+    return got
+
+
+def undo_checks(w):
+    """A finished clip cost minutes of the GPU: whatever is changed and put
+    back again leaves it finished."""
+    w.start("undo", settings=dict(TINY, pace="medium"),
+            style="rainy neon streets",
+            cast=[{"name": "singer.png", "role": "performer", "who": "Ann"}])
+    w.run("analyse")
+    w.ask("approve")
+    w.run("render", shots="all")
+    first, path = w.plan(), os.path.join(
+        w.J.project_dir(w.id), w.J.PLAN_FILE)
+    check("every shot is finished before anything is changed",
+          set(w.look()["status"].values()) == {"done"})
+
+    def lost():
+        now = w.look()["status"]
+        return {s["id"]: now.get(s["id"], "gone") for s in first["shots"]
+                if now.get(s["id"]) != "done"}
+
+    def rounds(most, count):
+        bad, kinds, done = [], {}, 0
+        for n in range(count):
+            rng = random.Random("%s %d %d" % (SEED, most, n))
+            trail = []
+            for _ in range(rng.randint(1, most)):
+                # a rebuild cannot give back what was changed by hand, or
+                # what was built from other words: the panel asks before it
+                built = all(k in ("pace", "cutaways", "words", "beat", "style",
+                                  "stem") for k, _ in trail)
+                try:
+                    trail.append(undo_step(w, rng, built))
+                except ValueError:
+                    continue
+            hurt = bool(lost())
+            for name, body in [b for _, back in reversed(trail)
+                               for b in back]:
+                try:
+                    if "id" in body.get("op", {}) and not body["op"]["id"]:
+                        # split the shot that covers that frame now
+                        at, join = body["op"]["frame"], body["op"]["join"]
+                        s = next(s for s in w.plan()["shots"]
+                                 if s["start"] <= at < s["end"])
+                        if s["start"] == at and s["join"] == join:
+                            continue
+                        # too long for one shot, it became a continued one
+                        body = {"op": {"op": "set", "id": s["id"], "fields": {
+                            "join": join}} if s["start"] == at else
+                            dict(body["op"], id=s["id"])}
+                    w.ask(name, confirm=True, **body)
+                except ValueError as e:
+                    bad.append((n, [k for k, _ in trail], str(e)))
+            done += hurt
+            for k, _ in trail:
+                kinds[k] = kinds.get(k, 0) + 1
+            if lost():
+                bad.append((n, [k for k, _ in trail], lost()))
+            w.J._write(path, dict(first, revision=w.plan()["revision"]))
+        return bad, done, kinds
+    count = int(os.environ.get("MV_ROUNDS", 60))
+    for most in (1, 4):
+        bad, hurt, kinds = rounds(most, count)
+        check("no change that is undone costs a finished shot (%d rounds of "
+              "up to %d changes)" % (count, most), not bad,
+              (len(bad), bad[:4]))
+        check("and many of those changes would have cost some (%d)" % hurt,
+              hurt > count // 4 and len(kinds) > 11, (hurt, kinds))
+
+
 def main(root):
     load = install(root)
     w = Flow(root, load)
     for part in (analyse_checks, edit_checks, render_checks, redo_checks,
                  move_checks, geiru_checks, typed_checks, language_checks,
-                 own_checks):
+                 own_checks, undo_checks):
         part(w)
     print()
     print("FAILED: %s" % ", ".join(FAILS) if FAILS

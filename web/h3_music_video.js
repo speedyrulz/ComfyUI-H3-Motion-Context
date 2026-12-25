@@ -147,7 +147,7 @@ function createPanel(node) {
     const r = await api.fetchApi(path, body === undefined ? { cache: "no-store" } : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw Object.assign(new Error(j.error || `The server answered HTTP ${r.status}.`), { status: r.status });
+    if (!r.ok) throw Object.assign(new Error(j.error || `The server answered HTTP ${r.status}.`), { status: r.status, body: j });
     return j;
   }
   async function loadProjects() {
@@ -239,7 +239,20 @@ function createPanel(node) {
       try {
         const body = make();
         if (!body) return true;
-        const view = await call(`${BASE}/${route}`, { id, revision: data.plan.revision, ...body });
+        const send = { id, revision: data.plan.revision, ...body };
+        let view;
+        try { view = await call(`${BASE}/${route}`, send); } catch (e) {
+          if (!e.body?.needs_confirm || removed || id !== projectId) throw e;
+          const n = e.body.count;
+          if (!window.confirm(`${n} finished ${n === 1 ? "shot" : "shots"} would have to be made again. Make this change anyway? To get ${n === 1 ? "it" : "them"} back, undo the change before you render again.`)) {
+            failed += 1;
+            delete drafts.start; delete drafts.end;
+            viewEl._html = null;        // show the values that stay
+            say("info", "Nothing was changed.");
+            return false;
+          }
+          view = await call(`${BASE}/${route}`, { ...send, confirm: true });
+        }
         if (removed || id !== projectId) return false;
         apply(view, ++seq);
         done?.();
@@ -269,6 +282,8 @@ function createPanel(node) {
   const plan = () => data?.plan || null;
   const shots = () => plan()?.shots || [];
   const made = () => Object.keys(data?.progress?.shots || {}).length > 0;
+  // the size of a project is fixed from its first shot on, also while that is made
+  const sized = () => made() || ["render", "upscale"].includes(job?.kind);
   const status = (id) => data?.status?.[id] || "missing";
   const approved = () => !!plan() && plan().approved != null && plan().approved === plan().revision;
   const number = (id) => shots().findIndex((s) => s.id === id) + 1;
@@ -645,7 +660,7 @@ function createPanel(node) {
     <input type="number" step="${step_}" data-set="${key}" value="${esc(settings()[key])}"${disabled}></label>`;
   function settingsView() {
     if (!lists) return emptyView("Reading the model folders...");
-    const s = settings(), spec = lists.spec || {}, fixed = made() ? " disabled" : writing();
+    const s = settings(), spec = lists.spec || {}, fixed = sized() ? " disabled" : writing();
     const pick = (l) => [["", "Pick one"], ...(l || [])];
     const lengths = [];
     for (let n = 56; n <= 362; n += 17) lengths.push([n, `${(n / FPS).toFixed(1)} s`]);
@@ -675,7 +690,8 @@ function createPanel(node) {
         }).join("")}
       </div>
       <div class="card"><h3>Picture and sampling</h3>
-        ${made() ? '<p class="warn small">Size, overlap and Geiru drop are fixed: shots are already rendered. Make a new project to change them.</p>' : ""}
+        ${made() ? '<p class="warn small">Size, overlap and Geiru drop are fixed: shots are already rendered. Make a new project to change them.</p>'
+          : sized() ? '<p class="warn small">Size, overlap and Geiru drop cannot change while shots are being made.</p>' : ""}
         <div class="grid2">${num("width", "Width", "A multiple of 32", 32, fixed)}${num("height", "Height", "A multiple of 32", 32, fixed)}</div>
         <div class="grid2">${num("steps", "Steps")}${num("seed", "Seed", "The same seed and settings give the same video")}</div>
         ${select("sampler_name", "Sampler", spec.samplers || [s.sampler_name])}
@@ -713,7 +729,7 @@ function createPanel(node) {
     } catch { return say("error", "Could not read the Nexus node's settings."); }
     const got = {};
     for (const key of Object.keys(DEFAULTS)) {
-      if (OWN_ONLY.includes(key) || st?.[key] === undefined || (made() && FIXED.includes(key))) continue;
+      if (OWN_ONLY.includes(key) || st?.[key] === undefined || (sized() && FIXED.includes(key))) continue;
       got[key] = st[key];
     }
     patch(() => ({ settings: got }), () => { notice = { kind: "info", text: "Copied the Nexus node's settings." }; });

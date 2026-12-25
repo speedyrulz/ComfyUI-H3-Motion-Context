@@ -163,6 +163,7 @@ function fakes() {
       if (path === "upload/image" || url === "/upload/image") return reply(200, { name: "new.png", subfolder: "" });
       if (/^music_video\/(save|edit|rebuild|downbeat|approve)$/.test(path)) {
         if (body.revision !== S.plan.revision) return reply(409, { error: "The project changed since you loaded it.", conflict: true });
+        if (S.costs && !body.confirm) return reply(409, { error: `${S.costs} finished shots would have to be made again.`, needs_confirm: true, count: S.costs });
         if (path.endsWith("approve")) S.plan.approved = S.plan.revision;
         else { apply(body); if (S.plan.approved !== null) S.plan.approved = null; }
         return reply(200, view());
@@ -428,6 +429,32 @@ async function scenario() {
           && !("frames" in posts("save").at(-1).body.patch.settings)), posts("save").at(-1).body.patch);
     window.fakeApp.graph._nodes.pop();
 
+    // ---- a change that costs finished shots ----------------------------------------
+    await click('.step[data-step="song"]');
+    let asks = [], answer = false;
+    window.confirm = (words) => { asks.push(words); return answer; };
+    S.costs = 3;
+    const setEnd = async (value) => {
+      const field = type('[data-song="end"]', value);
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      field.blur();
+      await wait(200);
+    };
+    const endWas = S.plan.song.end, shownEnd = $('[data-song="end"]').value;
+    let sent = posts("save").length;
+    await setEnd("0:30");
+    check("a change that costs finished shots asks first, with their number", asks.length === 1 && /^3 finished shots would have to be made again\./.test(asks[0]), asks);
+    check("No changes nothing and shows the old time again", posts("save").length === sent + 1 && S.plan.song.end === endWas
+      && $('[data-song="end"]').value === shownEnd && /Nothing was changed/.test($("[data-banner]").innerText), [$('[data-song="end"]').value, $("[data-banner]").innerText]);
+    answer = true;
+    await setEnd("0:30");
+    check("Yes sends the same change again, confirmed", asks.length === 2 && S.plan.song.end === 720 && posts("save").at(-1).body.confirm === true
+      && JSON.stringify(posts("save").at(-1).body.patch) === JSON.stringify(posts("save").at(-2).body.patch), posts("save").slice(-2).map((r) => r.body));
+    S.costs = 0;
+    await setEnd(shownEnd);
+    check("a change that costs nothing does not ask", asks.length === 2 && S.plan.song.end === endWas && !("confirm" in posts("save").at(-1).body), S.plan.song.end);
+    window.confirm = () => true;
+
     // ---- an emptied prompt ----------------------------------------------------------
     await click('.step[data-step="shots"]');
     await click('tr[data-shot="s01"]');
@@ -465,6 +492,20 @@ async function scenario() {
     await wait(100);
     check("progress says which shot", /Shot 1 of 10/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
     check("a Stop button shows", !$('[data-act="stop"]').hidden);
+    await click('.step[data-step="settings"]');
+    window.fakeApp.graph._nodes.push({ comfyClass: "MiniMaxH3MotionContextNexus", widgets: [{ name: "nexus_ui", value: JSON.stringify({ execState: { width: 1280, geiru_drop: true, steps: 14 } }) }] });
+    check("the size is fixed while the first shot is being made", !Object.keys(S.made).length
+      && ["width", "height", "context_length", "geiru_drop"].every((k) => $(`[data-set="${k}"]`).disabled) && !$('[data-set="steps"]').disabled
+      && /cannot change while shots are being made/.test(text()));
+    await click('.step[data-step="song"]');
+    await click('.step[data-step="settings"]');
+    await click('[data-act="copy-nexus"]');
+    await wait(150);
+    check("Copy from Nexus leaves the fixed size out then", posts("save").at(-1).body.patch.settings?.steps === 14
+      && !("width" in posts("save").at(-1).body.patch.settings) && !("geiru_drop" in posts("save").at(-1).body.patch.settings), posts("save").at(-1).body.patch);
+    window.fakeApp.graph._nodes.pop();
+    S.plan.approved = S.plan.revision;
+    await click('.step[data-step="render"]');
     check("other jobs are greyed out while one runs", $$('[data-redo]').every((b) => b.disabled) && $('[data-act="upscale"]').disabled);
     asked = gets();
     await wait(7000);

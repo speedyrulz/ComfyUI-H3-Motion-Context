@@ -247,6 +247,10 @@ def _transcribe(plan, mix, rate, stem, vocal_spans, report, notes, typed):
     """The sung words with their times, or [] and a note when the lyrics
     model is not there. typed: the user has written the lyrics already, so
     only the times are wanted."""
+    if stem is None:
+        vocal_spans = None      # not found from the full mix: listen for it
+    elif not vocal_spans:
+        return []               # nobody sings
     from . import mv_models
     try:
         mv_models.path("lyrics")

@@ -155,9 +155,14 @@ class Project:
             return hashlib.sha256(f.read()).hexdigest()
 
 
+def _setting(settings, key):
+    value = (settings or {}).get(key)
+    return int(value) if key in ("width", "height") and value else value
+
+
 P = Project()
 module("mvnode_pkg.mv_project", Conflict=Conflict, LOCKED=(
-    "width", "height", "context_length", "geiru_drop"), **{
+    "width", "height", "context_length", "geiru_drop"), _setting=_setting, **{
     n: getattr(P, n) for n in (
         "load", "load_progress", "save", "set_error", "set_running",
         "set_approved", "create", "listing", "delete", "file_hash")})
@@ -170,10 +175,13 @@ def _separate(wave, rate, device, report, check):
     return wave[:, :-7] * 0.5          # short on purpose: the node pads it
 
 
+VOCAL = [[0.2, 1.0]]
+
+
 def _analyse(mix, rate, stem, words):
     CALLS.append(("analyse", stem is not None, len(words)))
     return {"tempo": 120.0, "beats": [0.5], "downbeats": [0.5],
-            "sections": [], "vocal": [[0.2, 1.0]]}
+            "sections": [], "vocal": list(VOCAL)}
 
 
 def _words(text):
@@ -205,8 +213,8 @@ def _edit(plan, op):
     return copy.deepcopy(plan)
 
 
-def _normalize(plan):
-    CALLS.append(("normalize",))
+def _retime(plan):
+    CALLS.append(("retime",))
     return plan
 
 
@@ -226,7 +234,7 @@ module("mvnode_pkg.mv_vocals", separate=_separate)
 module("mvnode_pkg.mv_lyrics", transcribe=_transcribe, apply_text=_apply_text,
        lines_from_words=lambda w: [{"text": " ".join(x["w"] for x in w)}],
        to_text=lambda lines: "\n".join(l["text"] for l in lines))
-module("mvnode_pkg.mv_shots", build=_build, edit=_edit, normalize=_normalize,
+module("mvnode_pkg.mv_shots", build=_build, edit=_edit, retime=_retime,
        layout=lambda p: [{"id": "s1"}], problems=lambda p: [],
        cost=lambda p: {"shots": 2, "kept_frames": 96, "sampled_frames": 248})
 module("mvnode_pkg.mv_prompts", fill_ideas=_fill, write_all=_write_all,
@@ -265,7 +273,9 @@ def _render(pid, shots, revision, graph, send, ctx):
     return RENDER["result"]
 
 
+COST = {"shots": 0}
 module("mvnode_pkg.mv_render", render=_render,
+       recut=lambda old, new, progress: COST["shots"],
        upscale=lambda pid, graph, uid, send, ctx=None: CALLS.append(
            ("upscale", pid, uid, ctx["request_id"])) or {"clips": 2},
        status=lambda plan, progress: {"s1": "done", "s2": "missing"})
@@ -417,6 +427,25 @@ def node_checks():
           and P.plans["p-000001"]["stem"]["source"] == "none"
           and P.plans["p-000001"]["stem"]["samples"] == samples)
 
+    lyrics = P.plans["p-000001"]["lyrics"]
+    P.plans["p-000001"]["lyrics"] = {"language": "en", "text": "", "words": [],
+                                     "lines": []}
+    run("analyse")
+    check("the full mix does not say where the singing is, so the "
+          "transcriber finds it itself",
+          of("transcribe") == [("transcribe", "en", None)], of("transcribe"))
+    P.plans["p-000001"]["stem"] = {"name": "", "source": "separated"}
+    for ready in (True, False):
+        P.plans["p-000001"]["lyrics"] = {"language": "en", "text": "",
+                                         "words": [], "lines": []}
+        HAVE["lyrics"], VOCAL[:] = ready, []
+        run("analyse")
+        check("a song nobody sings in is not transcribed (model there: %s)"
+              % ready, not of("transcribe") and final()["state"] == "done"
+              and not final()["result"]["notes"], [CALLS, final()])
+    HAVE["lyrics"], VOCAL[:] = True, [[0.2, 1.0]]
+    P.plans["p-000001"]["lyrics"] = lyrics
+
     make_wav("mine.wav", 4.2, rate=48000, channels=1)
     P.plans["p-000001"]["stem"] = {"name": "mine.wav", "source": "file"}
     run("analyse")
@@ -537,9 +566,34 @@ def lock_checks():
     R._still_fits("save", fits)
     R._still_fits("save", {"id": "p-000001", "patch": {
         "settings": {"width": 864}}})
+    check("the same size written another way is no change",
+          raises(lambda: R._still_fits("save", {"id": "p-000001", "patch": {
+              "settings": {"width": "864"}}})) is None)
     check("the size cannot change while the first shot is rendered",
           isinstance(raises(lambda: R._still_fits("save", size), R.Busy),
                      R.Busy))
+
+
+def stem_checks():
+    """Another choice of voice and back: the vocals that were ready before
+    are used again."""
+    import mvnode_pkg.routes_mv as R
+    ready = {"name": "song.wav", "source": "separated", "samples": 9,
+             "rate": 5}
+    away = R._stem({"stem": ready}, {"source": "none"})
+    back = R._stem({"stem": away}, {"source": "separated"})
+    check("the voice chosen before comes back as it was",
+          away["samples"] == 0 and away["was"] == ready
+          and back == dict(ready, chosen=True), [away, back])
+    own = R._stem({"stem": away}, {"source": "file", "name": "mine.wav"})
+    back = R._stem({"stem": own}, {"source": "separated"})
+    check("also over another choice in between",
+          own["samples"] == 0 and back == dict(ready, chosen=True),
+          [own, back])
+    gone = R._stem({"stem": dict(away, was=dict(ready, name="gone.wav"))},
+                   {"source": "separated"})
+    check("a file that is gone has to be made again", gone["samples"] == 0
+          and gone["name"] == "", gone)
 
 
 async def route_checks():
@@ -651,7 +705,8 @@ async def route_checks():
                       "settings": {"width": 864}}})
         check("new song markers are clamped and the shots follow them",
               status == 200 and P.plans["v-111111"]["song"]["end"] == 96
-              and of("normalize") and of("write_all"), (got, CALLS))
+              and of("retime") and of("fill_ideas") and of("write_all"),
+              [got, CALLS])
 
         status, got = await post("edit", {
             "id": "v-111111", "revision": 4,
@@ -661,6 +716,36 @@ async def route_checks():
               status == 200 and got["plan"]["revision"] == 5
               and got["status"] == {"s1": "done", "s2": "missing"}
               and got["cost"]["sampled_frames"] == 248, got)
+        check("an edit fills the ideas it emptied, without the LLM",
+              of("fill_ideas")[-1][1:] == (None, None)
+              and [c[0] for c in CALLS].index("edit")
+              < len(CALLS) - 1 - [c[0] for c in CALLS][::-1].index(
+                  "fill_ideas"), CALLS)
+        COST["shots"] = 3
+        for path, more in (("save", {"patch": {"song": {"start": 0}}}),
+                           ("edit", {"op": {"op": "merge", "id": "s1"}})):
+            body = dict(more, id="v-111111", revision=5)
+            status, got = await post(path, body)
+            check("%s that costs finished shots asks first" % path,
+                  status == 409 and got.get("needs_confirm") is True
+                  and got["count"] == 3 and "conflict" not in got
+                  and "3 finished shots" in got["error"]
+                  and P.plans["v-111111"]["revision"] == 5, [status, got])
+            before = copy.deepcopy(P.plans["v-111111"])
+            status, got = await post(path, dict(body, confirm=True))
+            check("and is made once the user said yes: %s" % path,
+                  status == 200 and got["plan"]["revision"] == 6, got)
+            P.plans["v-111111"] = before
+        status, got = await post("save", {
+            "id": "v-111111", "revision": 5,
+            "patch": {"settings": {"width": 1280}}})
+        check("a fixed setting is refused, not asked about", status == 400
+              and "cannot change" in got["error"], got)
+        COST["shots"] = 0
+        P.plans["v-111111"]["undo"] = {"shots": {}}
+        status, got = await get("project?id=v-111111")
+        check("the notes for putting edits back stay on the server",
+              "undo" not in got["plan"] and "undo" in P.plans["v-111111"])
         for op in ({"op": "format", "id": "s1"}, {"op": "set", "id": "s1",
                    "fields": {"at": 1}}, {"op": "merge", "id": "zz"}):
             status, got = await post("edit", {"id": "v-111111", "revision": 5,
@@ -738,6 +823,7 @@ if __name__ == "__main__":
     try:
         node_checks()
         lock_checks()
+        stem_checks()
         asyncio.run(route_checks())
     finally:
         shutil.rmtree(WORK, ignore_errors=True)

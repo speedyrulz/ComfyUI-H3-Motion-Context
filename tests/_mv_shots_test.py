@@ -484,6 +484,21 @@ def build_checks():
     b = M.build(p)
     shots = b["shots"]
     check("build makes a legal list", not broken(b), broken(b))
+    # a note from the list before, which would cut one of these shots
+    old = copy.deepcopy(p)
+    old["settings"].update(min_frames=39, pace="slow")
+    old = M.build(old)
+    left = max(old["shots"], key=lambda s: s["end"] - s["start"])
+    row = [left["id"], left["start"], left["end"], left["join"]]
+    half = (row[1] + row[2]) // 2
+    old["undo"] = {"late": [], "edits": [], "shots": {
+        "y": dict(left, id="y", start=half, join="cut")},
+        "time": [[[[row[0], row[1], half, row[3]],
+                   ["y", half, row[2], "cut"]], [row]]]}
+    cut = len(M.retime(old)["shots"]) > len(old["shots"])
+    q = M.build(old)
+    check("the same start and end after a build change nothing",
+          cut and rows(q) == rows(old) == rows(M.retime(q)), (cut, rows(q)))
     lengths = [(s["end"] - s["start"]) / 24.0 for s in shots]
     check("medium pace averages about five seconds",
           3.5 < sum(lengths) / len(lengths) < 6.5, lengths)
@@ -553,13 +568,265 @@ def build_checks():
               for s in fast["shots"] if s["id"] in old))
 
 
+def rows(p):
+    return [(s["id"], s["start"], s["end"], s["join"]) for s in p["shots"]]
+
+
+def undo_checks():
+    """What is put back gives the same shots, with their ids."""
+    first = M.normalize(plan(60, min_frames=39, max_frames=158, shots=[
+        S(0, sid="a"), S(141, "continue", sid="b"), S(300, sid="c"),
+        S(420, sid="d"), S(560, "continue", sid="e"), S(700, sid="f"),
+        S(1000, sid="g"), S(1300, sid="h")]))
+
+    def there_and_back(where, key, value):
+        p = copy.deepcopy(first)
+        old, p[where][key] = p[where][key], value
+        p = M.retime(p)
+        mid = rows(p)
+        p[where][key] = old
+        return mid != rows(first) and rows(M.retime(p)) == rows(first)
+    for where, key, value in (("song", "end", 288), ("song", "start", 240),
+                              ("settings", "max_frames", 56),
+                              ("settings", "min_frames", 124)):
+        check("%s to %d and back gives the same shots" % (key, value),
+              there_and_back(where, key, value))
+    p = copy.deepcopy(first)
+    for end in (1200, 900, 300, 1440):
+        p["song"]["end"] = end
+        p = M.retime(p)
+    check("so does going there in steps", rows(p) == rows(first), rows(p))
+    p["song"]["end"] = 900
+    p = M.edit(M.retime(p), {"op": "move", "id": "c", "start": 320})
+    p["song"]["end"] = 1440
+    p = M.retime(p)
+    check("an edit made in between stays, the rest comes back",
+          rows(p) == rows(M.edit(first, {"op": "move", "id": "c",
+                                         "start": 320})), rows(p))
+
+    def edits(*ops):
+        p = first
+        for op in ops:
+            p = M.edit(p, op)
+        return p
+    for sid in ("c", "d", "f"):
+        fields = [{"op": "set", "id": sid, "fields": {"join": j}}
+                  for j in ("continue", "cut")]
+        check("continue and back to cut puts the cut back: %s" % sid,
+              rows(edits(fields[0])) != rows(first)
+              and rows(edits(*fields)) == rows(first), rows(edits(*fields)))
+    at = {r[0]: r[1] for r in rows(first)}
+    check("moving a continued run's cut there and back",
+          rows(edits({"op": "move", "id": "d", "start": 400},
+                     {"op": "move", "id": "d", "start": at["d"]}))
+          == rows(first))
+    check("merge, then split at the same frame",
+          rows(edits({"op": "merge", "id": "c"},
+                     {"op": "split", "id": "b", "frame": 300}))
+          == rows(first))
+    p = M.edit(first, {"op": "split", "id": "f", "frame": 800})
+    p = M.edit(p, {"op": "merge", "id": next(
+        s["id"] for s in p["shots"] if s["start"] == 800)})
+    check("split, then merge", rows(p) == rows(first)
+          and not p["undo"]["edits"], rows(p))
+    for n in range(60):
+        p = M.edit(p, {"op": "move", "id": "g", "start": 1001 + n})
+    check("only the last edits are remembered",
+          len(p["undo"]["edits"]) == M.UNDO_MAX, len(p["undo"]["edits"]))
+    json.dumps(p, allow_nan=False)
+    p = M.normalize(plan(60, min_frames=39, max_frames=320, shots=[
+        S(0, sid="a"), S(300, sid="b")]))
+    p["settings"]["max_frames"] = 192
+    p = M.retime(p)
+    part = p["shots"][1]["id"]
+    p = M.edit(p, {"op": "set", "id": "a", "fields": {
+        "show_singer": False, "action": "rain on glass"}})
+    p["song"]["end"] = 1416
+    p = M.retime(p)
+    got = next(s for s in p["shots"] if s["id"] == part)
+    check("a continued shot does not take what was typed on its first shot",
+          p["shots"][0].get("hand") and not got.get("hand"), got)
+
+
+def random_undo():
+    """Random changes, taken back in turn, give the first list again."""
+    bad, done, count = [], 0, max(200, ROUNDS // 3)
+    for n in range(count):
+        rng = random.Random("%d undo %d" % (SEED, n))
+        p = M.normalize(rand_plan(rng))
+        p["settings"].update(min_frames=39, max_frames=rng.choice([158, 192]))
+        p = M.normalize(p)
+        first, back = rows(p), []
+        for _ in range(rng.randint(1, 3)):
+            shot = rng.choice(p["shots"])
+            kind = rng.choice(["time", "length", "join", "move"])
+            if kind == "time":
+                old = {k: p["song"][k] for k in ("start", "end")}
+                p["song"]["end"] = max(old["start"] + 48, rng.randint(
+                    old["start"], old["end"]))
+                back.append((kind, old))
+                p = M.retime(p)
+            elif kind == "length":
+                back.append((kind, dict(p["settings"])))
+                p["settings"]["max_frames"] = rng.choice([90, 124, 260])
+                p = M.retime(p)
+            elif shot["id"] != p["shots"][0]["id"]:
+                sid = shot["id"]
+                if kind == "join":
+                    ops = [{"op": "set", "id": sid, "fields": {"join": j}}
+                           for j in ("cut" if shot["join"] == "continue"
+                                     else "continue", shot["join"])]
+                else:
+                    ops = [{"op": "move", "id": sid, "start": at} for at in (
+                        shot["start"] + rng.randint(-40, 40), shot["start"])]
+                try:
+                    new = M.edit(p, ops[0])
+                except ValueError:      # no room to move
+                    continue
+                if any(s["id"] == sid for s in new["shots"]):
+                    p = new
+                    back.append(("edit", ops[1]))
+            if broken(p):
+                bad.append((n, broken(p)[:3]))
+        done += rows(p) != first
+        for kind, old in reversed(back):
+            if kind == "edit":
+                p = M.edit(p, old)
+            else:
+                p["song" if kind == "time" else "settings"].update(old)
+                p = M.retime(p)
+        if rows(p) != first:
+            bad.append((n, [b[0] for b in back]))
+    check("random changes that are taken back give the same shots "
+          "(%d of %d changed the list)" % (done, count),
+          not bad and done > count // 2, (len(bad), bad[:5]))
+
+
+def role_checks():
+    """Who sings in a finished shot changes only with its own words."""
+    p = plan(90)
+    lines = [(8.0 + 4 * i, 11.0 + 4 * i) for i in range(18)]
+    p["lyrics"]["words"] = [
+        {"w": "la%d" % i, "start": a + k * 0.6, "end": a + k * 0.6 + 0.5}
+        for i, (a, b) in enumerate(lines) for k in range(5)]
+    p["lyrics"]["lines"] = [
+        {"text": " ".join("la%d" % i for _ in range(5)), "start": a, "end": b,
+         "singer": "Ann"} for i, (a, b) in enumerate(lines)]
+    p["analysis"] = {"beats": [i * 0.5 for i in range(180)],
+                     "downbeats": [i * 2.0 for i in range(45)],
+                     "sections": [], "vocal": []}
+    b = M.build(p)
+
+    def roles(q):
+        return {s["id"]: (s["sings"], s["show_singer"], s["singer"])
+                for s in q["shots"]}
+    less = copy.deepcopy(b)             # the first two lines are not sung
+    less["lyrics"]["words"] = less["lyrics"]["words"][10:]
+    less["lyrics"]["lines"] = less["lyrics"]["lines"][2:]
+    same = {s["id"] for s in b["shots"] if s["start"] >= 16 * 24}
+    old, new = roles(b), roles(M.build(less))
+    check("words changed elsewhere leave a shot's singing alone",
+          len(same & set(new)) > 8 and any(not old[i][1] for i in same)
+          and all(new[i] == old[i] for i in same if i in new),
+          [(i, old[i], new[i]) for i in same if i in new
+           and new[i] != old[i]])
+    off = M.build(dict(b, settings=settings(cutaways=False)))
+    check("turning cutaways off still takes effect",
+          all(s["show_singer"] for s in off["shots"]
+              if M.shot_words(off, s)))
+    on = M.build(dict(off, settings=settings()))
+    check("and on again gives the same cutaways", roles(on) == old)
+    bare = copy.deepcopy(b)
+    for s in bare["shots"]:
+        del s["heard"]
+    check("a list from before this gets the same roles",
+          roles(M.build(bare)) == old)
+
+    fast = copy.deepcopy(b)
+    fast["settings"]["pace"] = "fast"
+    fast = M.build(fast)
+    gone = set(old) - {s["id"] for s in fast["shots"]}
+    fast["settings"]["pace"] = "medium"
+    back = M.build(fast)
+    check("another pace and back finds the shots that had left the list",
+          gone and rows(back) == rows(b) and roles(back) == old,
+          (len(gone), rows(back)))
+
+    shot = next(s for s in b["shots"] if s["sings"])
+    put = {"action": "The singer sings.", "camera": "Static."}
+    shot.update(put)
+
+    def with_(q, **fields):
+        return M.edit(q, {"op": "set", "id": shot["id"], "fields": fields})
+
+    def of(q):
+        return next(s for s in q["shots"] if s["id"] == shot["id"])
+    away = with_(b, show_singer=False)
+    check("a shot that loses its singer loses their action and camera",
+          (of(away)["action"], of(away)["camera"]) == ("", ""), of(away))
+    check("and gets them back with the singer",
+          {k: of(with_(away, show_singer=True))[k] for k in put} == put)
+    typed = with_(b, action="She waves.")
+    got = of(with_(typed, show_singer=False))
+    check("what the user typed stays",
+          (got["action"], got["camera"]) == ("She waves.", "")
+          and got["hand"] == ["show_singer", "action"], got)
+    kept = of(M.build(typed))
+    check("also when the list is made again",
+          kept["action"] == "She waves." and kept["hand"] == ["action"], kept)
+    check("an emptied field is not the user's any more",
+          of(with_(typed, action=""))["hand"] == [])
+    less["settings"]["cutaways"] = False
+    less["shots"] = [dict(s, action="old", camera="old")
+                     for s in less["shots"]]
+    now = M.build(less)
+    turned = [s for s in now["shots"] if s["id"] in old
+              and old[s["id"]][:2] != (s["sings"], s["show_singer"])]
+    check("a rebuild that changes who is seen empties action and camera too",
+          turned and all(not s["action"] and not s["camera"]
+                         for s in turned)
+          and any(s["action"] == "old" for s in now["shots"]), turned)
+
+
+def script_checks():
+    """Scripts without spaces between the words stay without them."""
+    for name, two in (("Thai", "\u0e09\u0e31\u0e19 \u0e23\u0e31\u0e01"),
+                      ("Lao", "\u0e82\u0ec9\u0ead\u0e8d \u0eae\u0eb1\u0e81"),
+                      ("Khmer", "\u1781\u17d2\u1789\u17bb\u17c6 "
+                                "\u179f\u17d2\u179a"),
+                      ("Myanmar", "\u1004\u102b \u1001\u103b\u1005\u103a"),
+                      ("Japanese", "\u541b \u306e")):
+        check("%s words are joined without a space" % name,
+              M._join_words(two.split()) == two.replace(" ", ""))
+    check("other words keep it, also beside those",
+          M._join_words(["let", "it", "\u0e09\u0e31\u0e19"])
+          == "let it \u0e09\u0e31\u0e19")
+
+
+def name_checks():
+    p = M.normalize(plan(10, shots=[S(0, sid="a", show_singer=True)]))
+    p["cast"] = [{"role": "performer", "who": w} for w in ("Ann", "Bo")]
+
+    def said(singer):
+        p["shots"][0]["singer"] = singer
+        return [x["text"] for x in M.problems(p) if "called" in x["text"]]
+    check("a duet of known singers is no problem", not said("Ann & Bo"))
+    check("only the unknown one is named", said("Ann & Cy")
+          == ["No performer in the cast is called Cy."], said("Ann & Cy"))
+
+
 def main():
     layout_checks()
     normalize_checks()
     edit_checks()
     words_checks()
     build_checks()
+    undo_checks()
+    role_checks()
+    script_checks()
+    name_checks()
     property_checks()
+    random_undo()
     print("\n%s" % ("ALL PASSED" if not FAILS else "FAILED: %d" % len(FAILS)))
     sys.exit(1 if FAILS else 0)
 

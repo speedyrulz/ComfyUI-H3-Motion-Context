@@ -22,11 +22,27 @@ So the next clip starts, on the song, at
 which is nexus_song.offset's rule. Any other clip is sampled as long as it
 needs to be, and its ending is trimmed when the movie is put together.
 
+WHAT IS PUT BACK
+
+A finished clip belongs to a shot's id at its place in the list, so a change
+that is taken back has to give the very same list again. plan["undo"] keeps
+what that needs. A list is kept as rows, [id, start, end, join]:
+
+    time    [[rows before, rows after]]: each stretch of the list that the
+            song's Start and End and the render lengths changed
+    late    such stretches from before that were edited since: they fit again
+            when that edit is taken back
+    edits   the same for each edit, with which edit it was
+    shots   {id: shot}: shots that are in no list at the moment
+
+A stretch is put back only while the list still has its rows after.
+
 No torch, no ComfyUI.
 """
 
 import bisect
 import copy
+import hashlib
 import math
 import re
 import uuid
@@ -45,6 +61,8 @@ CUTAWAY_GAP = 3         # singing shots between two cutaways
 RUN_MAX = 3             # shots build() puts in one run for a phrase
 BREATH = 0.6            # seconds: a shorter pause does not end a phrase
 CHAIN_ROOT = "MusicVideo"
+UNDO_MAX = 40           # edits that can be taken back
+AWAY_MAX = 300          # shots kept that no list and no note uses
 
 
 def _int(value, default=0):
@@ -206,6 +224,9 @@ def _clone(shot):
     """A new continuation that carries on a shot too long to make as one."""
     new = dict(shot, id=new_id(), join="continue", prompt="",
                prompt_edited=False)
+    for key in _IDEAS:          # what the user did not type is made up again
+        if key not in (shot.get("hand") or []):
+            new[key] = ""
     new["seed"] = (_int(shot.get("seed")) + 1) % (reg.SEED_MAX + 1)
     return new
 
@@ -355,16 +376,27 @@ def all_words(plan):
     return out
 
 
-def _cjk(ch):
-    return "\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff"
+# scripts written without spaces between the words (as in mv_lyrics)
+_UNSPACED = ((0x0E00, 0x0EFF),              # Thai, Lao
+             (0x1000, 0x109F),              # Myanmar
+             (0x1780, 0x17FF),              # Khmer
+             (0x3005, 0x3007), (0x3040, 0x30FF), (0xFF66, 0xFF9D),    # kana
+             (0x3400, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x3FFFF))  # CJK
+
+
+def _unspaced(ch):
+    return any(a <= ord(ch) <= b for a, b in _UNSPACED)
 
 
 def _join_words(words):
-    text = ""
+    text, last = "", " "
     for w in words:
-        if text and not (_cjk(text[-1]) and _cjk(w[0])):
+        # a comma or a tone mark belongs to the letter beside it
+        letters = [c for c in w if c.isalnum()] or [" "]
+        if text and not (_unspaced(last) and _unspaced(letters[0])):
             text += " "
         text += w
+        last = letters[-1]
     return text
 
 
@@ -538,14 +570,36 @@ def _section_at(plan, frame):
     return label
 
 
+def _basis(pieces, cutaways):
+    """What a shot's part is decided from, as a short key."""
+    text = repr((cutaways, [(p["singer"], p["text"]) for p in pieces]))
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+
 def _cast_roles(plan, words):
-    """Sets sings, show_singer and singer on the built shots."""
+    """Sets sings, show_singer and singer on the built shots. What was
+    decided is kept in the shot's "heard", and a run is not decided anew
+    while its words are the same: a finished clip has its lips in it."""
     rows = {r["id"]: r for r in layout(plan)}
-    cutaways = (plan.get("settings") or {}).get("cutaways", True)
-    since, show_next = 0, True
+    cutaways = bool((plan.get("settings") or {}).get("cutaways", True))
+    since, show_next, keys = 0, True, {}
     for run in _runs(plan["shots"]):
         heard = [_pieces(words, s["start"], s["end"], rows[s["id"]]["at"])
                  for s in run]
+        for shot, pieces in zip(run, heard):
+            keys[shot["id"]] = _basis(
+                pieces, any(heard) and cutaways and len(run) == 1)
+        kept = [(s.get("heard") or {}).get(keys[s["id"]]) for s in run]
+        if all(kept):
+            for shot, role in zip(run, kept):
+                shot.update(zip(_ROLE, role))
+            if not any(heard):
+                show_next = not run[0]["show_singer"]
+            elif run[0]["show_singer"]:
+                since += sum(s["sings"] for s in run)
+            else:
+                since = 0
+            continue
         if not any(heard):
             for shot in run:
                 shot.update(sings=False, show_singer=show_next, singer="")
@@ -564,13 +618,18 @@ def _cast_roles(plan, words):
             shot.update(sings=bool(pieces), show_singer=True,
                         singer=max(count, key=count.get) if count else "")
             since += bool(pieces)
+    for shot in plan["shots"]:
+        key = keys[shot["id"]]
+        old = [k for k in (shot.get("heard") or {}).items() if k[0] != key]
+        shot["heard"] = dict(old[-3:] + [(key, [shot[k] for k in _ROLE])])
 
 
 def build(plan):
     """A copy of the plan with a new shot list made from the analysis, the
     lyrics and the pace. A shot with the same start, end and join as an old
     one keeps that one's id (and so its progress), seed, sound, ideas and
-    prompt, and what the user set by hand about who sings."""
+    prompt, what the user set by hand, and who sings while its words are the
+    same. Old ones are looked for in the list and in what left it before."""
     p = copy.deepcopy(plan)
     lim = limits(p.get("settings"))
     s0, s1 = markers(p)
@@ -583,26 +642,199 @@ def build(plan):
     for shot, after in zip(p["shots"], p["shots"][1:]):
         shot["end"] = after["start"]
     p = normalize(p)
-    _cast_roles(p, words)
-
-    old = {(s.get("start"), s.get("end"), s.get("join")): s
-           for s in plan.get("shots") or []}
     seed = _int((p.get("settings") or {}).get("seed"))
     for i, shot in enumerate(p["shots"]):
-        shot["section"] = _section_at(p, (shot["start"] + shot["end"]) // 2)
         shot["seed"] = (max(0, seed) + i) % (reg.SEED_MAX + 1)
-        was = old.pop((shot["start"], shot["end"], shot["join"]), None)
-        if was and was.get("id"):
-            for key in ("id", "seed", "sound", "setting", "action", "camera",
-                        "prompt", "prompt_edited"):
-                if key in was:
-                    shot[key] = was[key]
+    old = _same_places(p, plan)
+    _cast_roles(p, words)
+    for shot in p["shots"]:
+        shot["section"] = _section_at(p, (shot["start"] + shot["end"]) // 2)
+        was = old.get(shot["id"])
+        if was:
             # who sings here, where the user said so themselves
-            for key in was.get("hand") or []:
-                if key in _HAND:
+            for key in _ROLE:
+                if key in (was.get("hand") or []):
                     shot[key] = was.get(key, shot[key])
-            shot["hand"] = [k for k in was.get("hand") or [] if k in _HAND]
+    _recast(p, plan)
+    _set_aside(p, plan)
+    if _rows(retime(p)["shots"]) != _rows(p["shots"]):
+        # notes from the list before would cut this one again later
+        p["undo"].update(time=[], late=[])
     return p
+
+
+# ---------------------------------------------------------------------------
+# putting things back
+# ---------------------------------------------------------------------------
+
+def _rows(shots):
+    return [[s["id"], s["start"], s["end"], s["join"]] for s in shots]
+
+
+def _stretches(was, now):
+    """[[rows of was, rows of now]]: every stretch where they differ."""
+    out, i, j = [], 0, 0
+    for row in [r for r in was if r in now] + [None]:
+        a = was.index(row, i) if row else len(was)
+        b = now.index(row, j) if row else len(now)
+        if a > i or b > j:
+            out.append([was[i:a], now[j:b]])
+        i, j = a + 1, b + 1
+    return out
+
+
+def _put_back(rows, stretches):
+    """(rows with each stretch as it was, the stretches that do not fit)"""
+    rows, left = list(rows), []
+    for was, now in stretches:
+        if now:
+            at = next((k for k in range(len(rows))
+                       if rows[k:k + len(now)] == now), None)
+        elif was[-1][2] == rows[0][1]:
+            at = 0
+        else:
+            at = len(rows) if was[0][1] == rows[-1][2] else None
+        if at is None:
+            left.append([was, now])
+        else:
+            rows[at:at + len(now)] = was
+    return rows, left
+
+
+def _whole(rows, undo):
+    """(the list as the user left it, without what the song's Start and End
+    and the render lengths did to it; the stretches that do not fit because
+    they were edited since)"""
+    s0, s1, time = rows[0][1], rows[-1][2], undo["time"]
+    # a late one is from before the others, so it holds more of the list
+    rows, left = _put_back(rows, undo["late"] + time)
+    have, hidden = {r[0] for r in rows}, []
+    for row in (r for was, _ in time for r in was):
+        if row[0] not in have:
+            hidden.append(row)
+        elif row[0] == rows[0][0] and row[1] < s0 == rows[0][1]:
+            rows[0] = [row[0], row[1], rows[0][2], row[3]]
+        elif row[0] == rows[-1][0] and row[2] > s1 == rows[-1][2]:
+            rows[-1] = rows[-1][:2] + [row[2], rows[-1][3]]
+    # shots outside Start and End cannot have been edited
+    rows = [r for r in hidden if r[2] <= s0] + rows + [
+        r for r in hidden if r[1] >= s1]
+    whole = []
+    for row in rows:                    # gapless, whatever was edited
+        if not whole or row[1] > whole[-1][1]:
+            if whole and whole[-1][2] != row[1]:
+                whole[-1] = whole[-1][:2] + [row[1], whole[-1][3]]
+            whole.append(row)
+    return whole, left
+
+
+def _undo(plan):
+    """The plan's notes, with every part there."""
+    kept = plan.get("undo") if isinstance(plan.get("undo"), dict) else {}
+    plan["undo"] = {"time": kept.get("time") or [],
+                    "late": kept.get("late") or [],
+                    "edits": kept.get("edits") or [],
+                    "shots": kept.get("shots") or {}}
+    return plan["undo"]
+
+
+def _same_places(p, plan):
+    """Shots of p that are new, at a place where plan has or had a shot, are
+    that shot again, so its clip fits again. -> {id: that shot}"""
+    away = _undo(p)["shots"]
+    mine = [s for s in plan.get("shots") or [] if s.get("id")]
+    known = {s["id"] for s in mine} | set(away)
+    places = {(s.get("start"), s.get("end"), s.get("join")): s
+              for s in list(away.values()) + mine}
+    used, old = {s["id"] for s in p["shots"]}, {}
+    for shot in p["shots"]:
+        was = places.get((shot["start"], shot["end"], shot["join"]))
+        if was and shot["id"] not in known and was["id"] not in used:
+            used.add(was["id"])
+            shot.clear()                # nothing of the shot it came from
+            shot.update(copy.deepcopy(was))
+            old[was["id"]] = was
+    return old
+
+
+def _set_aside(p, plan):
+    """Keeps the shots that plan has and p has not."""
+    undo = _undo(p)
+    away, now = undo["shots"], {s["id"] for s in p["shots"]}
+    for shot in [s for s in plan.get("shots") or [] if s.get("id")]:
+        away.pop(shot["id"], None)
+        away[shot["id"]] = dict(shot) if shot.get("prompt_edited") \
+            else dict(shot, prompt="")          # it is written again
+    needed = {row[0] for note in [undo["time"], undo["late"]] + [
+        e["changes"] for e in undo["edits"]] for was, _ in note for row in was}
+    spare = [i for i in away if i not in now and i not in needed]
+    for i in now.union(spare[:-AWAY_MAX]):
+        away.pop(i, None)
+
+
+def _settle(plan, rows, late):
+    """A copy of the plan with the shots in rows, normalized, and a note of
+    what that changed. late: the stretches to keep for later."""
+    p = copy.deepcopy(plan)
+    shots = dict(_undo(p)["shots"], **{s["id"]: s for s in p["shots"]})
+    s0, s1 = markers(p)
+    seen = [r for r in rows if r[2] > s0 and r[1] < s1] or rows
+    p["shots"] = [dict(shots[i], start=start, end=end, join=join)
+                  for i, start, end, join in seen if i in shots]
+    p = normalize(p)
+    _same_places(p, plan)
+    p["undo"].update(time=_stretches(rows, _rows(p["shots"])),
+                     late=late[:UNDO_MAX])
+    _set_aside(p, plan)
+    return p
+
+
+def retime(plan):
+    """A copy of the plan whose shot list follows its song's Start and End
+    and its render lengths. It is always worked out from the list as the user
+    left it, so putting them back gives the same shots again."""
+    if not plan.get("shots"):
+        return normalize(plan)
+    p = _settle(plan, *_whole(_rows(plan["shots"]), _undo(dict(plan))))
+    return _recast(p, plan)
+
+
+def _taken_back(plan, op):
+    """(the edit that op takes back, the list's rows without it, the stretches
+    to keep for later), or None."""
+    undo = _undo(dict(plan))
+    shown = _rows(plan["shots"])
+    for note in reversed(undo["edits"]):
+        if not _undoes(note, op, {r[0]: r[1] for r in shown}):
+            continue
+        rows, left = _put_back(shown, note["changes"])
+        rows, late = _whole(rows, undo)
+        if left:            # it was made before Start, End or a length moved
+            rows, left = _put_back(rows, note["changes"])
+        if not left:
+            return note, rows, late
+    return None
+
+
+def _undoes(note, op, starts):
+    """Whether op takes the edit in note back. starts: {id: start} of the
+    list."""
+    kind, same = op.get("op"), op.get("id") == note["id"]
+    if note["op"] == "split":
+        return kind == "merge" and same
+    was = next((r for rows, _ in note["changes"] for r in rows
+                if r[0] == note["id"]), None)
+    if was is None:
+        return False
+    if note["id"] not in starts:    # merged, or grown together by the edit
+        if kind == "set":           # too long for one shot: a continued one
+            return op["fields"] == {"join": was[3]} \
+                and starts.get(op.get("id")) == was[1]
+        return kind == "split" and _int(op.get("frame"), -1) == was[1]
+    if note["op"] == "move":
+        return kind == "move" and same and _int(op.get("start"), -1) == was[1]
+    return note["op"] == "join" and kind == "set" and same and \
+        op["fields"].get("join") == was[3]
 
 
 # ---------------------------------------------------------------------------
@@ -652,10 +884,12 @@ def problems(plan):
                      "sync.")
         if shot.get("sings") and not shot.get("show_singer"):
             add(sid, "This shot sings but does not show the singer.")
-        singer = singers(shot.get("singer"))
-        if shot.get("show_singer") and len(cast) > 1 and singer \
-                and not names.intersection(singer):
-            add(sid, "No performer in the cast is called %s." % shot["singer"])
+        gone = [who.strip() for who in re.split(r"[&/+]", str(
+            shot.get("singer") or "")) if who.strip()
+            and not names.intersection(singers(who))]
+        if shot.get("show_singer") and len(cast) > 1 and gone:
+            add(sid, "No performer in the cast is called %s."
+                % " or ".join(gone))
         if shot.get("sound") == "vocals" and stem == "none":
             add(sid, "There is no vocal stem, so H3 hears the full mix.")
         if row["first"] and i:
@@ -674,9 +908,44 @@ def problems(plan):
 
 _SET = ("join", "sings", "show_singer", "singer", "sound", "section",
         "setting", "action", "camera", "prompt", "prompt_edited", "seed")
+_ROLE = ("sings", "show_singer", "singer")
+_IDEAS = ("action", "camera")
+# what is kept as the user's own; build() and fill_ideas() work these out
+_HAND = _ROLE + ("setting",) + _IDEAS
+NOTES = ("hand", "heard", "ideas")      # kept in a shot, in no clip
 
 
-_HAND = ("sings", "show_singer", "singer")   # build() works these out
+def _part(shot):
+    """The sort of shot, as far as its action and camera go."""
+    part = "away" if not shot.get("show_singer") else \
+        "sings" if shot.get("sings") else "quiet"
+    return part + (" on" if shot.get("join") == "continue" else "")
+
+
+def _recast(p, plan):
+    """p, made from plan: a shot that is of another sort now needs another
+    action and camera, so they are emptied. The ones it had are kept for when
+    it changes back. What the user typed stays."""
+    old = {s["id"]: s for s in list(_undo(dict(plan))["shots"].values())
+           + [s for s in plan.get("shots") or [] if s.get("id")]}
+    for shot in p["shots"]:
+        was = old.get(shot["id"], shot)
+        before, now = _part(was), _part(shot)
+        if before == now:
+            continue
+        free = [k for k in _IDEAS if k not in (shot.get("hand") or [])]
+        ideas = dict(shot.get("ideas") or {})
+        ideas[before] = {k: was.get(k) or "" for k in free}
+        shot["ideas"] = ideas
+        shot.update({k: ideas.get(now, {}).get(k) or "" for k in free})
+    return p
+
+
+def _joined(before, shot):
+    """Who is seen and heard in a shot that another is merged into."""
+    return [bool(before.get("sings") or shot.get("sings")),
+            bool(before.get("show_singer") or shot.get("show_singer")),
+            before.get("singer") or shot.get("singer") or ""]
 
 
 def _move(shots, i, frame, s1):
@@ -694,7 +963,9 @@ def _move(shots, i, frame, s1):
 def edit(plan, op):
     """A copy of the plan with one change to its shot list, normalized.
     op: {"op": "set", id, fields} | {"op": "split", id, frame} |
-    {"op": "merge", id} | {"op": "move", id, start}. A split makes a cut."""
+    {"op": "merge", id} | {"op": "move", id, start}. A split makes a cut. An
+    edit that takes an earlier one back gives the shots of before it, as long
+    as that part of the list was not changed since."""
     p = copy.deepcopy(plan)
     op = op if isinstance(op, dict) else {}
     shots = p.get("shots") or []
@@ -703,15 +974,22 @@ def edit(plan, op):
         raise ValueError("That shot is not in the list any more.")
     shot, s1 = shots[i], markers(p)[1]
     kind = op.get("op")
+    if kind == "set" and not isinstance(op.get("fields"), dict):
+        raise ValueError("Nothing to set.")
+    back, note = _taken_back(p, op), None
     if kind == "set":
-        fields = op.get("fields")
-        if not isinstance(fields, dict):
-            raise ValueError("Nothing to set.")
+        fields = op["fields"]
         for key in _SET:
             if key in fields:
                 shot[key] = fields[key]
         hand = set(shot.get("hand") or []) | set(fields)
-        shot["hand"] = [k for k in _HAND if k in hand]
+        # not the user's own any more: an emptied field, and who sings when
+        # it is what build() decided
+        auto = dict(zip(_ROLE, (list((shot.get("heard") or {}).values())
+                                or [[]])[-1]))
+        shot["hand"] = [k for k in _HAND if k in hand and (
+            not (k in fields and k in auto and shot[k] == auto[k])
+            if k in _ROLE else str(shot.get(k) or "").strip())]
         if "join" in fields and fields["join"] not in JOINS:
             raise ValueError("A shot joins with cut or continue.")
         if "sound" in fields and fields["sound"] not in SOUNDS:
@@ -722,6 +1000,10 @@ def edit(plan, op):
             _move(shots, i, _int(fields["start"], shot["start"]), s1)
         if "end" in fields and i + 1 < len(shots):
             _move(shots, i + 1, _int(fields["end"], shot["end"]), s1)
+        if "join" in fields and not {"start", "end"} & set(fields):
+            note = {"op": "join", "id": shot["id"]}
+    elif back:
+        pass
     elif kind == "split":
         frame = _int(op.get("frame"), -1)
         if not shot["start"] + SHORT <= frame <= shot["end"] - SHORT:
@@ -729,20 +1011,60 @@ def edit(plan, op):
                              "the shot.")
         new = dict(shot, id=new_id(), start=frame, join="cut", prompt="",
                    prompt_edited=False)
+        if shot["join"] == "continue":
+            new.update({k: "" for k in _IDEAS
+                        if k not in (shot.get("hand") or [])})
         shot["end"] = frame
         shots.insert(i + 1, new)
+        note = {"op": "split", "id": new["id"]}
     elif kind == "merge":
         if i == 0:
             raise ValueError("The first shot has nothing before it.")
         before = shots[i - 1]
         before["end"] = shot["end"]
-        before["sings"] = bool(before.get("sings") or shot.get("sings"))
-        before["show_singer"] = bool(before.get("show_singer")
-                                     or shot.get("show_singer"))
-        before["singer"] = before.get("singer") or shot.get("singer") or ""
+        note = {"op": "merge", "id": shot["id"], "into": before["id"],
+                "role": [before.get(k) for k in _ROLE]}
+        before.update(zip(_ROLE, _joined(before, shot)))
         del shots[i]
     elif kind == "move":
         _move(shots, i, _int(op.get("start"), shot["start"]), s1)
+        note = {"op": "move", "id": shot["id"]}
     else:
         raise ValueError("Unknown edit: %s" % kind)
-    return normalize(p)
+    if back:
+        return _recast(_take_back(p, *back), plan)
+    p = normalize(p)
+    split = next((s for s in p["shots"] if note and note["op"] == "split"
+                  and s["id"] == note["id"]), None)
+    _same_places(p, plan)
+    if split:                   # it may be a shot of before, made again
+        note["id"] = split["id"]
+    changes = _stretches(_rows(plan["shots"]), _rows(p["shots"]))
+    undo = _undo(p)
+    if note and changes:
+        undo["edits"] = undo["edits"][1 - UNDO_MAX:] + [
+            dict(note, changes=changes)]
+    _recast(p, plan)
+    _set_aside(p, plan)
+    return p
+
+
+def _take_back(plan, note, rows, late):
+    """The plan with the list in rows: how it was before the edit in note."""
+    p = _settle(plan, rows, late)
+    p["undo"]["edits"].remove(note)
+    _set_aside(p, plan)
+    shots = dict(p["undo"]["shots"], **{s["id"]: s for s in p["shots"]})
+    other = shots.get(note["id"]) or {}
+    if note["op"] == "merge":           # who sings, if nobody changed it since
+        shot = shots.get(note["into"]) or {}
+        role = dict(zip(_ROLE, note["role"]))
+        if [shot.get(k) for k in _ROLE] == _joined(role, other):
+            shot.update(role)
+    elif note["op"] == "split":         # merged: both parts' singing is in it
+        k = next((k for k, r in enumerate(note["changes"][0][1])
+                  if r[0] == note["id"]), 0)
+        into = shots.get(note["changes"][0][1][k - 1][0]) if k else None
+        if into:
+            into.update(zip(_ROLE, _joined(into, other)))
+    return p

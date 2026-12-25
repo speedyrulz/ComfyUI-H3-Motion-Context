@@ -245,6 +245,241 @@ def test_apply():
           bad is None, bad)
 
 
+def lyric_song(rng, wrong, tag="w"):
+    """A song with a chorus sung four times: its lines as [(word, start)], and
+    the words as heard, a share of them wrong or missed."""
+    def line():
+        return ["%s%d" % (tag, int(k)) for k in
+                np.minimum(rng.zipf(1.3, rng.integers(4, 10)), 600)]
+
+    chorus = [line() for _ in range(3)]
+    chorus.insert(1, ["la"] * 4)
+    chorus.insert(1, ["la"] * 4)
+    lines, heard, spans, t = [], [], [], 12.0
+    for part in range(8):
+        for sung in chorus if part % 2 else [line() for _ in range(7)]:
+            lines.append([])
+            for w in sung:
+                d, luck = rng.uniform(0.2, 0.6), rng.random()
+                lines[-1].append((w, round(t, 3)))
+                if luck >= wrong * 0.3:
+                    heard.append(W("x%d" % rng.integers(600) if luck < wrong
+                                   else w, round(t, 3), round(t + d, 3)))
+                t += d
+            spans.append([lines[-1][0][1], t])
+            t += rng.uniform(0.3, 1.2)
+        t += 6.0
+    return lines, heard, spans, t
+
+
+def test_chorus():
+    """Repeated choruses, where a line fits in more than one place."""
+    rng = np.random.default_rng(11)
+    bad, far = [], []
+    for trial in range(40):
+        lines, heard, spans, t = lyric_song(rng, 0.2)
+        if trial % 2:           # the chorus not written out every time
+            at = 12 * int(rng.integers(0, 4)) + 7
+            del lines[at:at + 5]
+        text = "\n".join(" ".join(w for w, _ in x) for x in lines)
+        got, out = mv_lyrics.apply_text(text, heard, spans, t)
+        off = [abs(w["start"] - s)
+               for w, (_, s) in zip(got, (p for x in lines for p in x))]
+        if len(got) != sum(len(x) for x in lines) or len(out) != len(lines) \
+                or not ordered(got, t):
+            bad.append(trial)
+        far.append(np.mean(np.array(off) > 1.0))
+    check("pasted lyrics with repeated choruses: every word, in order",
+          not bad, bad)
+    check("and each chorus at its own time", max(far) < 0.1
+          and np.mean(far) < 0.02, (max(far), np.mean(far)))
+
+    lost, total, bad = 0, 0, []
+    for trial in range(60):
+        lines, heard, spans, t = lyric_song(rng, 0.0)
+        def text(rows):
+            return mv_lyrics.to_text(
+                [{"text": " ".join(w for w, _ in x), "start": x[0][1],
+                  "singer": ""} for x in rows])
+        was = text(lines)
+        kept = [x for x in lines if rng.random() > 0.15]
+        for k, x in enumerate(kept):        # a corrected word
+            if rng.random() < 0.2:
+                i = int(rng.integers(len(x)))
+                kept[k] = x[:i] + [("new", x[i][1])] + x[i + 1:]
+        got, out = mv_lyrics.apply_text(text(kept), heard, spans, t, was)
+        want = [s for x in kept for _, s in x]
+        if len(got) != len(want) or not ordered(got, t):
+            bad.append(trial)
+        lost += sum(abs(w["start"] - s) > 0.05 for w, s in zip(got, want))
+        total += len(want)
+    check("lines taken out and words corrected: every word, in order",
+          not bad, bad)
+    check("and the lines that are left stay at their times",
+          lost <= total * 0.002, "%d of %d" % (lost, total))
+
+    words = [W("la", 10.0 + k, 10.4 + k) for k in range(3)] \
+        + [W("la", 14.0 + k, 14.4 + k) for k in range(3)]
+    was = "[00:10.00] la la la\n[00:14.00] la la la"
+    for gone, at in ((0, 14.0), (1, 10.0)):
+        got, _ = mv_lyrics.apply_text(was.split("\n")[1 - gone], words, [],
+                                      30, was)
+        check("of two equal lines, the one left keeps its time (%d)" % gone,
+              [w["start"] for w in got] == [at, at + 1, at + 2], got)
+    got, _ = mv_lyrics.apply_text("[00:14.00] oh la la", words, [], 30, was)
+    check("also when its first word changed", got[0]["start"] >= 14.0
+          and [w["start"] for w in got[1:]] == [15.0, 16.0], got)
+    got, _ = mv_lyrics.apply_text(
+        "hold me now", [W("hold", 1.0, 1.3), W("me", 1.3, 1.6),
+                        W("now", 1.6, 2.0), W("and", 9.0, 9.3),
+                        W("now", 9.3, 9.6)], [], 20)
+    check("a line is not torn apart by a word sung again later",
+          [w["start"] for w in got] == [1.0, 1.3, 1.6], got)
+
+    heard = [W(w, k * 0.5, k * 0.5 + 0.4) for k, w in enumerate("abcdef")]
+    cells = getattr(mv_lyrics, "ALIGN_CELLS", None)
+    mv_lyrics.ALIGN_CELLS = 10
+    try:
+        got, _ = mv_lyrics.apply_text("a b x d e f", heard, [], 10)
+    finally:
+        mv_lyrics.ALIGN_CELLS = cells
+    check("a text too long to align in full still gets its times",
+          cells and [w["start"] for w in got] == [k * 0.5 for k in range(6)],
+          (cells, got))
+
+
+def test_unspaced():
+    """Scripts without spaces: words of one character."""
+    rng = np.random.default_rng(5)
+    letters = [chr(0x3042 + k) for k in range(60)] \
+        + [chr(0x4E00 + 7 * k) for k in range(300)]
+    far, scores, bad = [], [], []
+    for trial in range(10):
+        lines, heard, spans, t = [], [], [], 10.0
+        chorus = ["".join(rng.choice(letters, 9)) for _ in range(4)]
+        for part in range(6):
+            for line in chorus if part % 2 else [
+                    "".join(rng.choice(letters, rng.integers(6, 17)))
+                    for _ in range(5)]:
+                at, step = t, rng.uniform(0.2, 0.6)
+                for k in range(0, len(line), 2):
+                    wrong = rng.random() < 0.1
+                    heard.append(W(str(rng.choice(letters)) if wrong
+                                   else line[k:k + 2], t, t + step))
+                    t += step
+                spans.append([at, t])
+                lines.append((line, at))
+                t += rng.uniform(0.5, 2.0)
+        got, out = mv_lyrics.apply_text("\n".join(x for x, _ in lines), heard,
+                                        spans, t)
+        if texts(got) != list("".join(x for x, _ in lines)) or \
+                [x["text"] for x in out] != [x for x, _ in lines] or \
+                not ordered(got, t):
+            bad.append(trial)
+        far += [abs(x["start"] - at) for x, (_, at) in zip(out, lines)]
+        scores += [w["score"] for w in got]
+    check("Japanese and Chinese lines become characters, all kept", not bad,
+          bad)
+    check("and start where they are sung", np.mean(np.array(far) > 1.0) < 0.02
+          and np.mean(far) < 0.1, (np.mean(far), max(far)))
+    check("and count as heard", np.median(scores) == 0.9, np.median(scores))
+
+    join = getattr(mv_lyrics, "join_words", " ".join)
+    # with vowel and tone marks, which are no letters of their own
+    thai = "\u0e19\u0e49\u0e33\u0e15\u0e32\u0e17\u0e35\u0e48\u0e23\u0e31\u0e01"
+    khmer = "\u1781\u17d2\u1789\u17bb\u17c6\u179f\u17d2\u179a"
+    lao = "\u0e82\u0ec9\u0ead\u0e8d\u0eae\u0eb1\u0e81"
+    burma = "\u1001\u103b\u1005\u103a\u101e\u1030"
+    japan = "\u300c\u541b\u304c\u3001\u597d\u304d!\u300d\u30e9\u30fc"
+    for name, line in (("Thai", thai), ("Khmer", khmer), ("Lao", lao),
+                       ("Burmese", burma), ("Japanese", japan)):
+        got, out = mv_lyrics.apply_text(line, [W(line[:4], 1.0, 2.0),
+                                               W(line[4:], 2.0, 4.0)], [], 9)
+        check("%s keeps its marks" % name, len(got) > 2
+              and join(texts(got)) == line and out[0]["text"] == line
+              and all(w["score"] == 0.9 for w in got)
+              and got[0]["start"] == 1.0 and got[-1]["end"] == 4.0, got)
+    tok = Tok()
+    tok.pieces = {1: "\u0e19", 2: "\u0e49", 3: "\u0e33", 4: "\u3002"}
+    out = mv_lyrics._window_words(tok, [1, 2, 3, 4], [1.0, 2.0, 3.0, 4.0],
+                                  [1.0] * 4, 0.0, 9.0, True, 0.0)
+    check("a heard mark stays with its word", texts(out)
+          == ["\u0e19\u0e49", "\u0e33\u3002"] and out[1]["start"] == 2.0, out)
+    check("words are joined as their script is written",
+          join(["\u541b\u304c", "\u597d\u304d", "my", "love", "\u611b"])
+          == "\u541b\u304c\u597d\u304d my love \u611b"
+          and join(["Hey,", "you"]) == "Hey, you" and join([]) == ""
+          and join(["\uc0ac\ub791", "\ud574"]) == "\uc0ac\ub791 \ud574"
+          and join(["a", "", "b"]).split() == ["a", "b"])
+    lines = mv_lyrics.lines_from_words([W("\u541b\u304c", 1.0, 1.4),
+                                        W("\u597d\u304d", 1.4, 2.0)])
+    check("a heard line has no spaces either",
+          lines[0]["text"] == "\u541b\u304c\u597d\u304d", lines)
+    got, _ = mv_lyrics.apply_text("Baby\u541b\u304c \u2026 love", [], [], 9)
+    check("mixed lines", texts(got) == ["Baby", "\u541b", "\u304c", "love"],
+          got)
+
+
+def test_pasted():
+    """LRC with several times, and headings in the ways people write them."""
+    def rows(text):
+        _, out = mv_lyrics.apply_text(text, [], [], 90)
+        return [(x["start"], x["text"]) for x in out]
+
+    got = rows("[ar:Someone]\n[00:10.00][00:50.00]We are the chorus\n"
+               "[00:20.00]And this is the verse\n[00:30.00]")
+    check("a line with two times is sung twice, in song order", got == [
+        (10.0, "We are the chorus"), (20.0, "And this is the verse"),
+        (50.0, "We are the chorus")], got)
+    got = rows("[00:10.00][00:50.00]We are\nno time here\n[00:20.00]the end")
+    check("without a time on every line, only its first counts",
+          [x[1] for x in got] == ["We are", "no time here", "the end"]
+          and got[0][0] == 10.0 and got[2][0] == 20.0, got)
+    got = rows("[00:20.00]later\n[00:10.00]sooner")
+    check("other lines keep their order", [x[1] for x in got]
+          == ["later", "sooner"], got)
+    got = rows("[00:10.00]<00:10.00> Hello <00:10.50> world <00:11.00>")
+    check("times inside a line are not words", got == [(10.0, "Hello world")],
+          got)
+
+    for heading in ("Chorus", "(Chorus)", "Verse 2", "[Chorus] x2", "chorus:",
+                    "PRE-CHORUS", "Post Chorus", "[Verse 1] (x2)", "(Intro)",
+                    "(Hook)", "Hook 2", "[Solo] x2", "Outro", "(Bridge) "):
+        got = rows(heading + "\nHello world")
+        check("a heading is not sung: %s" % heading,
+              [x[1] for x in got] == ["Hello world"], got)
+    for line in ("Solo", "Hook", "Chorus of angels", "Verse by verse",
+                 "Bridge over water", "[00:10.00] Chorus", "Anna: Chorus"):
+        check("but this is: %s" % line, len(rows(line)) == 1, rows(line))
+
+
+def test_nobody_sings():
+    """No singing at all is an answer; not knowing is not."""
+    from mvlyr_pkg import mv_audio
+    asked, real = [], mv_audio.vocal_activity
+    path = mv_models.path
+
+    def activity(mono, rate, *more, **named):
+        asked.append(len(mono))
+        return []
+
+    def no_model(name):
+        raise AssertionError("listened to a song nobody sings in")
+
+    mv_audio.vocal_activity, mv_models.path = activity, no_model
+    noise = 0.01 * np.ones((2, RATE), np.float32)
+    try:
+        got = mv_lyrics.transcribe(noise, RATE, "en", [])
+        check("nobody sings: no words, and no second search",
+              got == [] and asked == [], (got, asked))
+        asked.clear()
+        got = mv_lyrics.transcribe(noise, RATE, "en", None)
+        check("not known who sings: the singing is looked for",
+              got == [] and asked == [RATE], (got, asked))
+    finally:
+        mv_audio.vocal_activity, mv_models.path = real, path
+
+
 def speech(folder, text):
     """Windows' speech voice as (float32 at 16 kHz, word starts), or None."""
     if sys.platform != "win32":
@@ -331,6 +566,10 @@ if __name__ == "__main__":
     test_words()
     test_lines()
     test_apply()
+    test_chorus()
+    test_unspaced()
+    test_pasted()
+    test_nobody_sings()
     test_real()
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
