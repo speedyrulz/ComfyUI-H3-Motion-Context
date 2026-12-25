@@ -1152,6 +1152,40 @@ def song_checks(P, make):
             err = str(e)
         check("song: a clip past End is refused before anything loads",
               "nothing left for clip 2" in err, err)
+        check("song_sync: nothing without a track, and off by default",
+              P.settings(base(song_sync="vox.wav"))["song_sync"] == ""
+              and P.settings(st)["song_sync"] == "")
+
+        # what H3 hears and what the clip gets, told apart by name
+        class Vocals(Wave):
+            pass
+        vox, kept, locked = Vocals(), [], []
+        with patch.object(S, "decode", lambda name: (
+                vox if name == "vox.wav" else wave, 1000)), \
+                patch.object(S, "encode", lambda vae, w, r, at, n, first: (
+                    locked.append((w, r, round(at, 4))) or "vocals")), \
+                patch.object(S, "cut", lambda w, *a: kept.append(w) or "cut"):
+            sync = dict(st, song_sync="vox.wav")
+            del CALLS[:]
+            make(sync)
+            sam = nodes_named("SamplerCustomAdvanced")
+            check("song_sync: the vocals are locked in, at the track's place",
+                  locked == [(vox, 1000, 2.0)] and len(sam) == 2
+                  and sam[0]["latent_image"].get("locked") == "vocals",
+                  (locked, len(sam)))
+            check("song_sync: the clip gets the track, not the vocals",
+                  kept == [wave], kept)
+            del CALLS[:]
+            make(sync)
+            check("song_sync: the same again samples nothing",
+                  not nodes_named("SamplerCustomAdvanced"))
+            del CALLS[:], locked[:], kept[:]
+            make(dict(st, song_sync="free"))
+            sam = nodes_named("SamplerCustomAdvanced")
+            check("song_sync: free samples again with nothing locked, and "
+                  "the clip still gets the track", len(sam) == 2
+                  and not locked and "locked" not in sam[0]["latent_image"]
+                  and kept == [wave], (len(sam), locked, kept))
     with patch.object(S, "movie_sound", lambda rows: ("wave", 44100)), \
             patch.object(S, "clip_sound",
                          lambda chain, clip: ("own", 44100, "label %d" % clip)), \
@@ -1200,6 +1234,30 @@ def lowres_refine_checks(P):
     P.make_clip(base(), graph=None, send=lambda **kw: None)
     check("low-res refine off: one pass",
           len([c for c in of("node") if c[1] == "SamplerCustomAdvanced"]) == 1)
+
+
+def vae_checks(P, make):
+    """A VAE for stills is refused before the prompt and the sampling."""
+    base = type("H3ImageVAE", (), {})
+    stills = types.SimpleNamespace(
+        first_stage_model=type("Stills", (base,), {})())
+    cache = P.models.CACHE
+    real = cache.get
+    cache.get = lambda *a, **kw: dict(real(*a, **kw), vae=stills)
+    del CALLS[:]
+    try:
+        make(dict(source_type="diffusion", model_file="m.safetensors",
+                  clip_file="c", vae_file="v", vae_audio_file="a", mode="t2v",
+                  user_prompt="nothing has made this yet",
+                  chain_folder="stills", clip_index=1), graph=None)
+        err = ""
+    except ValueError as e:
+        err = str(e)
+    finally:
+        cache.get = real
+    check("a VAE for single images is refused before anything is made",
+          "single images only" in err and not CALLS, err or str(CALLS)[:300])
+    P.check_vae(types.SimpleNamespace(first_stage_model=object()), "v")
 
 
 def upscale_checks(P):
@@ -1372,6 +1430,7 @@ def main(output):
     stage_checks(P, make)
     song_checks(P, make)
     plan_checks(P)
+    vae_checks(P, make)
     upscale_checks(P)
     node_checks(P)
     print()

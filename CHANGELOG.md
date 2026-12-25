@@ -8,6 +8,28 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.1.0 - 2026-12-25
+
+Requires ComfyUI 0.34.0 or newer. Existing nodes, chains and settings work as
+before.
+
+**New: H3 Music Video**, a whole song into a lip synced music video, in one
+node.
+
+- Separates the voice, writes down the words with their times, and finds the
+  beats and sections. Correct the lyrics or paste your own.
+- Proposes a shot list: cuts on the beat, and shots that carry on where the
+  singing does. Change, split, merge or move any shot, then approve it.
+- One button renders the whole song. Stop and go on later; only shots that
+  are missing or no longer fit are made. Any shot can be made again.
+- H3 follows the separated voice, and the movie plays your original file.
+- Upscaling goes through Chain Upscale, as in Nexus.
+- Two optional audio models, 4 GB together, downloaded only when you press
+  Download.
+
+**Changed: Nexus** refuses a VAE that only makes single images before it
+renders. It used to fail after the whole clip was sampled.
+
 ## 1.0.0 - 2026-12-25
 
 Requires ComfyUI 0.34.0 or newer. Use 0.3.1 on anything older.

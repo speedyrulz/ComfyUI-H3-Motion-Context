@@ -1,0 +1,766 @@
+// The H3 Music Video panel, in headless Chrome with a fake ComfyUI.
+//
+//   node tests/_mv_panel_test.mjs                     the checks
+//   node tests/_mv_panel_test.mjs <chrome> <folder>   then a 1400x1000
+//                                                     screenshot of each step
+//
+// The fake server answers like routes_mv.py: a project with revisions,
+// 409 on a stale save, approval, a queue and the node's status events.
+
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const WEB = join(dirname(fileURLToPath(import.meta.url)), "..", "web");
+const browser = [process.argv[2], process.env.CHROME, "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+  .find((p) => p && existsSync(p));
+if (!browser) { console.log("SKIP: no Chrome or Edge found"); process.exit(0); }
+
+const dataUrl = (code) => "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+const css = readFileSync(join(WEB, "h3_mv_css.js"), "utf8")
+  .split("import.meta.url").join(JSON.stringify(pathToFileURL(join(WEB, "h3_mv_css.js")).href));
+const panel = readFileSync(join(WEB, "h3_music_video.js"), "utf8")
+  .replace(/import \{ app \} from "\.\.\/\.\.\/scripts\/app\.js";/, "const app = window.fakeApp;")
+  .replace(/import \{ api \} from "\.\.\/\.\.\/scripts\/api\.js";/, "const api = window.fakeApi;")
+  .split('"./h3_mv_css.js"').join(JSON.stringify(dataUrl(css)));
+
+// ------------------------------------------------------------------ the page
+function page() {
+  return `<!doctype html><meta charset="utf-8"><title>mv</title>
+<style>html,body{margin:0;background:#0b0c0f}#host{width:1400px;height:1000px;overflow:hidden}pre{color:#fff}</style>
+<div id="host"></div><pre id="result">did not finish</pre>
+<script>(${fakes.toString()})();</script>
+<script type="module">
+await import(${JSON.stringify(dataUrl(panel))});
+await (${scenario.toString()})();
+</script>`;
+}
+
+// ---- the fake ComfyUI, run in the page ----------------------------------
+function fakes() {
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  window.errors = [];
+  addEventListener("error", (e) => window.errors.push(String(e.message)));
+  addEventListener("unhandledrejection", (e) => window.errors.push(String(e.reason?.stack || e.reason)));
+
+  const picture = (hue) => "data:image/svg+xml," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="hsl(${hue},45%,35%)"/>`
+    + `<circle cx="100" cy="80" r="38" fill="hsl(${hue},40%,70%)"/><rect x="50" y="125" width="100" height="75" rx="30" fill="hsl(${hue},40%,60%)"/></svg>`);
+
+  const FPS = 24;
+  const lyric = ["City lights are calling me tonight", "I run until the morning comes",
+    "Hold on to the neon sky with me", "We are never going home again", "City lights keep calling",
+    "Hold me till the night is done"];
+  const words = [], lines = [];
+  const starts = [4, 9, 16, 21, 34, 41];
+  lyric.forEach((text, i) => {
+    const parts = text.split(" ");
+    parts.forEach((w, k) => words.push({ w, start: starts[i] + k * 0.6, end: starts[i] + k * 0.6 + 0.5, score: 0.9 }));
+    lines.push({ text, start: starts[i], end: starts[i] + parts.length * 0.6, singer: i === 4 ? "Ann" : "" });
+  });
+  const cuts = [0, 96, 216, 336, 384, 504, 648, 816, 984, 1128, 1248, 1440];
+  const shots = cuts.slice(0, -1).map((start, i) => {
+    const sings = [1, 2, 4, 5, 8, 9].includes(i);
+    return { id: "s" + String(i + 1).padStart(2, "0"), start, end: cuts[i + 1], join: i === 2 || i === 5 ? "continue" : "cut",
+      sings, show_singer: sings && i !== 9, singer: sings ? "Ann" : "", sound: "auto", section: "verse",
+      setting: i % 2 ? "a rainy rooftop at night" : "a neon lit street", action: sings ? "she sings to the camera" : "traffic lights blur past",
+      camera: i % 2 ? "slow push in" : "low tracking shot", prompt: "Shot " + (i + 1) + ": a neon city at night, 35mm film.",
+      prompt_edited: false, seed: -1 };
+  });
+  const beats = Array.from({ length: 120 }, (_, i) => i * 0.5);
+  const plan = {
+    version: 1, id: "neon_nights-a1b2c3", name: "Neon Nights", revision: 3, approved: null,
+    song: { name: "neon nights.wav", hash: "x", duration: 60, rate: 44100, samples: 2646000, start: 0, end: 1440 },
+    stem: { name: "h3_music_video/abc_vocals.wav", source: "separated", samples: 2646000, rate: 44100 },
+    analysis: { tempo: 120, beats, downbeats: beats.filter((_, i) => i % 4 === 0),
+      sections: [{ start: 0, end: 8, label: "intro" }, { start: 8, end: 27, label: "verse" },
+        { start: 27, end: 45, label: "chorus" }, { start: 45, end: 60, label: "outro" }],
+      vocal: [[4, 27], [34, 45]] },
+    lyrics: { language: "en", text: lyric.join("\n"), words, lines },
+    cast: [{ name: "ann.png", role: "performer", who: "Ann", note: "red jacket, silver hair" },
+      { name: "h3/rooftop.png", role: "scene", who: "rooftop", note: "wet concrete, neon signs" }],
+    style: "a neon city at night in the rain, 35mm film, slow camera moves",
+    settings: { source_type: "diffusion", model_file: "minimax_h3_fl2va.safetensors", clip_file: "umt5.safetensors",
+      vae_file: "h3_video_vae.safetensors", vae_audio_file: "h3_audio_vae.safetensors", loras: [], patches: [],
+      width: 864, height: 480, steps: 20, sampler_name: "res_multistep", scheduler: "simple", seed: 0,
+      context_length: 22, geiru_drop: false, dense_after: 12, lr_refine: true, lr_start_noise: 63, lr_refine_steps: 4,
+      min_frames: 124, max_frames: 192, pace: "medium", cutaways: true, use_llm: false },
+    shots,
+  };
+
+  const S = window.server = {
+    plan, made: {}, active: null, errors: [], last_error: null, running: null, movies: [], trouble: [],
+    modelsReady: true, log: [], queued: [], appQueued: 0, listeners: {}, queue: { queue_running: [], queue_pending: [] },
+    picture, clone,
+    count(re) { return this.log.filter((r) => re.test(r.method + " " + r.path)).length; },
+    emit(name, detail) { window.fakeApi.dispatchEvent(new CustomEvent(name, { detail })); },
+    make(ids) {
+      ids.forEach((id, i) => { this.made[id] = { chain: "MusicVideo/x/r_" + id, clip: 1, take: 1, sampled: 124, at_time: 1000 + i * 90 }; });
+    },
+    stale: {},
+  };
+  const models = () => [
+    { id: "vocals", label: "Vocal separator (MelBand RoFormer)", licence: "MIT", size: 912887345, ready: S.modelsReady },
+    { id: "lyrics", label: "Lyrics transcriber (HeartTranscriptor)", licence: "Apache-2.0", size: 3059916381, ready: S.modelsReady }];
+  const layout = () => S.plan.shots.map((s, i) => ({ id: s.id, chain: "MusicVideo/x/r_" + s.id, clip: 1, kept: s.end - s.start,
+    head: 8, sampled: s.end - s.start + 22, start: s.start, end: s.end, first: true, last_in_run: true, at: s.start - 8 }));
+  const view = () => clone({
+    plan: S.plan, progress: { shots: S.made, last_error: S.last_error, running: S.running },
+    status: Object.fromEntries(S.plan.shots.map((s) => [s.id, S.made[s.id] ? S.stale[s.id] || "done" : "missing"])),
+    layout: layout(), problems: [{ shot: null, text: "There is no second performer picture." },
+      { shot: "s10", text: "This shot sings but does not show the singer." }],
+    cost: { shots: S.plan.shots.length, kept_frames: 1440, sampled_frames: 1682 },
+    models: models(), movies: S.movies, active: S.active, trouble: S.trouble });
+
+  function apply(body) {
+    const p = S.plan;
+    if (body.patch) {
+      for (const [key, v] of Object.entries(body.patch)) {
+        if (key === "settings") Object.assign(p.settings, v);
+        else if (key === "lyrics") Object.assign(p.lyrics, v);
+        else if (key === "stem") p.stem = { ...v, chosen: true, samples: 0, rate: 0 };
+        else if (key === "song") Object.assign(p.song, v);
+        else p[key] = v;
+      }
+    }
+    if (body.op) {
+      const op = body.op, i = p.shots.findIndex((s) => s.id === op.id), s = p.shots[i];
+      if (op.op === "set") Object.assign(s, op.fields);
+      else if (op.op === "split") { p.shots.splice(i + 1, 0, { ...s, id: s.id + "b", start: op.frame }); s.end = op.frame; }
+      else if (op.op === "merge") { p.shots[i - 1].end = s.end; p.shots.splice(i, 1); }
+      else if (op.op === "move") { s.start = op.start; p.shots[i - 1].end = op.start; }
+    }
+    p.revision += 1;
+  }
+
+  const target = new EventTarget();
+  window.fakeApi = {
+    addEventListener(name, fn) { (S.listeners[name] ||= new Set()).add(fn); target.addEventListener(name, fn); },
+    removeEventListener(name, fn) { S.listeners[name]?.delete(fn); target.removeEventListener(name, fn); },
+    dispatchEvent(e) { return target.dispatchEvent(e); },
+    apiURL(path) {
+      if (/ann\.png/.test(path)) return picture(340);
+      if (/rooftop\.png/.test(path)) return picture(210);
+      return "about:blank#" + path;
+    },
+    async fetchApi(url, options = {}) {
+      const method = options.method || "GET";
+      const path = url.replace("/h3_motion_context/", "");
+      let body = null;
+      if (typeof options.body === "string") body = JSON.parse(options.body);
+      S.log.push({ method, path, body });
+      const reply = (status, data) => ({ ok: status < 400, status, json: async () => clone(data) });
+      await new Promise((r) => setTimeout(r, S.delay ?? 5));
+      if (path === "music_video/projects") return reply(200, { projects: [{ id: S.plan.id, name: S.plan.name }] });
+      if (path === "music_video/models") return reply(200, { models: models() });
+      if (path.startsWith("music_video/project?")) {
+        return path.includes(S.plan.id) ? reply(200, view()) : reply(404, { error: "That music video project is gone." });
+      }
+      if (path === "music_video/create") return reply(200, view());
+      if (path === "upload/image" || url === "/upload/image") return reply(200, { name: "new.png", subfolder: "" });
+      if (/^music_video\/(save|edit|rebuild|downbeat|approve)$/.test(path)) {
+        if (body.revision !== S.plan.revision) return reply(409, { error: "The project changed since you loaded it.", conflict: true });
+        if (S.costs && !body.confirm) return reply(409, { error: `${S.costs} finished shots would have to be made again.`, needs_confirm: true, count: S.costs });
+        if (path.endsWith("approve")) S.plan.approved = S.plan.revision;
+        else { apply(body); if (S.plan.approved !== null) S.plan.approved = null; }
+        return reply(200, view());
+      }
+      if (path === "music_video/delete") return reply(200, { deleted: body.id });
+      if (path === "nexus/models") {
+        return reply(200, { diffusion: ["minimax_h3_fl2va.safetensors", "minimax_h3_ref2va.safetensors"], gguf: [],
+          clip: ["umt5.safetensors"], vae: ["h3_video_vae.safetensors", "h3_audio_vae.safetensors"],
+          loras: ["h3_fast.safetensors"], upscale_models: ["4x-UltraSharp.pth"], smooth_models: ["rife49.pth"],
+          spec: { samplers: ["res_multistep", "euler"], schedulers: ["simple", "beta"], hold: { windows: [5, 22, 39, 56] },
+            memory: { classes: ["auto", "8", "16", "24", "32"] },
+            upscale: { scales: ["1x", "1.5x", "2x", "3x", "4x", "Custom"], codecs: ["H.264", "H.265"], rates: ["24", "48"], speeds: ["slow", "medium"] },
+            model_patches: [{ id: "sigma_shift", label: "Sigma Shift", required: true },
+              { id: "sage", label: "Sage attention", default_enabled: true, note: "Faster attention." },
+              { id: "sparse", label: "Sparse Attention", default_enabled: false, note: "Skips work.", exclusive_with: ["spark"] },
+              { id: "spark", label: "Spark", default_enabled: false, note: "Another speed patch." }] } });
+      }
+      if (path.startsWith("nexus/song?")) {
+        const peaks = Array.from({ length: 700 }, (_, i) => {
+          const t = i / 700 * 60, voice = (t > 4 && t < 27) || (t > 34 && t < 45) ? 0.35 : 0;
+          return Math.min(1, 0.2 + voice + 0.3 * Math.abs(Math.sin(i * 0.7) * Math.sin(i * 0.13)) + (i % 8 === 0 ? 0.15 : 0));
+        });
+        return reply(200, { duration: 60, peaks, play: { filename: "song.wav", type: "input" } });
+      }
+      if (path.startsWith("nexus/takes?")) return reply(200, { picked: 1, takes: [{ take: 1, filename: "take.mp4", type: "output", subfolder: "x" }] });
+      if (path === "nexus/prefs") return reply(200, { look: "obsidian" });
+      if (url === "/queue" && method === "GET") return reply(200, S.queue);
+      if (url === "/queue" || url === "/interrupt") return reply(200, {});
+      return reply(404, { error: "no such route " + url });
+    },
+    async queuePrompt(number, payload) {
+      S.queued.push(clone(payload));
+      const id = "p" + S.queued.length;
+      const entry = Object.values(payload.output)[0];
+      const job = JSON.parse(entry.inputs.music_video_ui).job;
+      S.active = { prompt_id: id, kind: job.kind, request_id: job.request_id, running: true };
+      S.queue = { queue_running: [[0, id]], queue_pending: [] };
+      return { prompt_id: id, node_errors: {} };
+    },
+  };
+
+  const graph = { _nodes: [] };
+  window.fakeApp = {
+    graph, rootGraph: graph,
+    registerExtension(ext) { this.extension = ext; },
+    queuePrompt() { S.appQueued += 1; },
+    async graphToPrompt() {
+      const ours = graph._nodes.find((n) => n.comfyClass === "MiniMaxH3MusicVideo");
+      return { workflow: { nodes: [] }, output: {
+        3: { class_type: "MiniMaxH3MotionContextNexus", inputs: { nexus_ui: "{}" } },
+        [ours.id]: { class_type: "MiniMaxH3MusicVideo", inputs: { music_video_ui: ours.widget.getValue() } },
+        9: { class_type: "SaveImage", inputs: { images: ["3", 0] } } } };
+    },
+  };
+
+  class FakeNode {
+    constructor(id) {
+      this.id = id; this.comfyClass = "MiniMaxH3MusicVideo"; this.mode = 0;
+      // what the frontend makes for the STRING input
+      this.widgets = [{ name: "music_video_ui", type: "text", value: "{}", options: {} }];
+    }
+    setSize(size) { this.size = size; }
+    addDOMWidget(name, type, element, options) {
+      this.widget = { name, type, element, ...options };
+      this.widgets.push(this.widget);
+      return this.widget;
+    }
+  }
+  window.makeNode = async (id = 7, saved = null) => {
+    await window.fakeApp.extension.beforeRegisterNodeDef(FakeNode, { name: "MiniMaxH3MusicVideo" });
+    const node = new FakeNode(id);
+    node.onNodeCreated();
+    // a newer frontend puts the text widget back before the node is added
+    node.widgets.unshift({ name: "music_video_ui", type: "text", value: "{}", options: {} });
+    graph._nodes.push(node);
+    document.querySelector("#host").replaceChildren(node.widget.element);
+    node.onAdded();
+    if (saved !== null) node.widget.setValue(saved);
+    return node;
+  };
+  window.dropNode = (node) => {
+    node.onRemoved();
+    graph._nodes.splice(graph._nodes.indexOf(node), 1);
+  };
+}
+
+// ---- what is checked, run in the page -----------------------------------
+async function scenario() {
+  const S = window.server, out = [];
+  const scene = new URLSearchParams(location.search).get("scene") || location.hash.slice(1);
+  const wait = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+  let root;
+  const $ = (q) => root.querySelector(q);
+  const $$ = (q) => [...root.querySelectorAll(q)];
+  const text = () => root.innerText.replace(/\s+/g, " ");
+  const check = (name, ok, extra) => out.push((ok ? "PASS " : "FAIL ") + name + (ok || extra === undefined ? "" : " :: " + JSON.stringify(extra).slice(0, 400)));
+  const click = async (q) => {
+    const el = typeof q === "string" ? $(q) : q;
+    if (!el) { check("there is something to click: " + q, false, text().slice(0, 300)); return; }
+    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+    el.click();
+    await wait();
+  };
+  const type = (q, value) => {
+    const el = $(q);
+    if (!el) { check("there is a field " + q, false, text().slice(0, 300)); return null; }
+    el.focus();
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return el;
+  };
+  const gets = () => S.count(/^GET music_video\/project\?/);
+  const posts = (name) => S.log.filter((r) => r.method === "POST" && r.path === "music_video/" + name);
+  const saved = (step, shot = "") => JSON.stringify({ version: 1, io_id: "panel-1", project: S.plan.id, job: null, ui: { step, shot } });
+  const jobOf = (i) => JSON.parse(Object.values(S.queued[i].output)[0].inputs.music_video_ui).job;
+  window.confirm = () => true;
+
+  try {
+    if (scene) return await show(scene);
+
+    // ---- start: no project -------------------------------------------
+    S.modelsReady = false;
+    let node = await window.makeNode(7);
+    root = node.widget.element;
+    await wait(200);
+    const mine = node.widgets.filter((w) => w.name === "music_video_ui");
+    check("only the panel's widget is left", mine.length === 1 && mine[0].type === "div", node.widgets.map((w) => w.type));
+    check("the node is made big", node.size?.[0] === 1400 && node.size?.[1] === 1000);
+    check("with no project the next step is choosing a song", /Choose a song/.test($("[data-next]").innerText), text());
+    check("each download shows name, size, licence and a button",
+      /MelBand RoFormer/.test(text()) && /913 MB · licence MIT/.test(text()) && /3\.1 GB · licence Apache-2\.0/.test(text())
+      && $$("[data-download]").length === 2, text());
+    let before = S.log.length;
+    await wait(9000);
+    check("nothing is asked for while idle", S.log.length === before, S.log.slice(before));
+
+    // ---- a download whose last event never came ------------------------
+    await click('[data-download="lyrics"]');
+    await wait(3600);
+    check("a download goes on while ComfyUI has it", !$('[data-act="stop"]').hidden);
+    S.queue = { queue_running: [], queue_pending: [] };
+    await wait(3600);
+    check("and ends when it is gone, without an event", $('[data-act="stop"]').hidden);
+    S.active = null; S.queued.length = 0;
+
+    // ---- a download is a job of this node -----------------------------
+    await click('[data-download="vocals"]');
+    check("Download queues only this node", S.queued.length === 1 && Object.keys(S.queued[0].output).join() === "7", Object.keys(S.queued[0]?.output || {}));
+    check("with the model in the job", jobOf(0).kind === "download" && jobOf(0).model === "vocals", jobOf(0));
+    S.modelsReady = true; S.active = null;
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: "", request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind: "download", stage: "download", state: "done", final: true });
+    await wait(200);
+    check("after the download the card says Ready", $$("[data-download]").length === 0 && /Ready/.test(text()), text());
+    S.queued.length = 0;
+
+    // ---- a project from the saved workflow ----------------------------
+    S.plan.lyrics.text = "<img src=x onerror=window.XSS=1>\n" + S.plan.lyrics.text;
+    S.plan.lyrics.lines[0].text = '<b id="xss">" onmouseover="window.XSS=2</b>';
+    S.plan.cast[0].who = '"><img src=x onerror=window.XSS=3>';
+    node.widget.setValue(saved("lyrics"));
+    await wait(200);
+    check("the project opens on the step that was saved", $('.step.on')?.dataset.step === "lyrics" && !!$("textarea.lyrics"), text());
+    check("user text is shown as text, not run",
+      !window.XSS && !root.querySelector("#xss") && $("textarea.lyrics").value.startsWith("<img") && text().includes('<b id="xss">'));
+    await click('.step[data-step="cast"]');
+    check("a cast name with quotes stays in its field", !window.XSS && $('[data-cast="who"]').value.startsWith('">'));
+    before = S.log.length;
+    await wait(7000);
+    check("an open project is not polled", S.log.length === before, S.log.slice(before));
+    S.plan.cast[0].who = "Ann";
+    S.plan.lyrics.lines[0].text = "City lights are calling me tonight";
+    S.plan.lyrics.text = S.plan.lyrics.text.split("\n").slice(1).join("\n");
+    node.widget.setValue(JSON.stringify({ version: 1, io_id: "panel-1", project: "" }));
+    node.widget.setValue(saved("shots"));
+    await wait(200);
+
+    // ---- edit a shot ----------------------------------------------------
+    await click('tr[data-shot="s02"]');
+    check("clicking a row selects the shot", $("tr.on")?.dataset.shot === "s02" && /Shot 2/.test($(".editor").innerText));
+    let revision = S.plan.revision;
+    type('[data-shotf="action"]', "she dances");
+    check("typing says it is not saved yet", !$('[data-dirty="shot"]').hidden);
+    await click('[data-act="shot-save"]');
+    await wait(200);
+    let edit = posts("edit").at(-1)?.body;
+    check("Save sends the fields with the revision",
+      edit && edit.revision === revision && edit.op.op === "set" && edit.op.id === "s02" && edit.op.fields.action === "she dances", edit);
+    check("then nothing is unsaved", $('[data-dirty="shot"]').hidden && $('[data-shotf="action"]').value === "she dances");
+
+    // ---- a stale save ----------------------------------------------------
+    S.plan.revision += 1;                  // another tab changed it
+    type('[data-shotf="setting"]', "the harbour at dawn");
+    let asked = gets();
+    await click('[data-act="shot-save"]');
+    await wait(300);
+    check("409: the panel reads the project again", gets() > asked);
+    check("409: it says what happened and that typing is kept",
+      /changed since you loaded it/.test($("[data-banner]").innerText) && /Nothing was overwritten/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    check("409: the typed text is still there", $('[data-shotf="setting"]').value === "the harbour at dawn", $('[data-shotf="setting"]').value);
+    await click('[data-act="shot-save"]');
+    await wait(300);
+    check("409: saving again works", S.plan.shots[1].setting === "the harbour at dawn" && $("[data-banner]").hidden);
+
+    // ---- a tick box saves at once, a drag moves a cut ---------------------
+    await click('input[data-shotf="show_singer"]');
+    await wait(200);
+    check("a tick box saves at once", posts("edit").at(-1).body.op.fields.show_singer === false);
+    const canvas = $("canvas[data-timeline]");
+    const box = canvas.getBoundingClientRect(), y = box.top + 125;
+    const x = (frame) => box.left + frame / 1440 * box.width;
+    canvas.setPointerCapture = () => {};
+    const count = posts("edit").length;
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: x(216), clientY: y }));
+    canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: x(245), clientY: y }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: x(245), clientY: y }));
+    await wait(200);
+    edit = posts("edit").at(-1).body.op;
+    check("dragging a cut moves it onto a beat", posts("edit").length === count + 1 && edit.op === "move" && edit.id === "s03" && edit.start % 12 === 0 && edit.start > 216, edit);
+    await click('tr[data-shot="s02"]');
+    await click('[data-act="merge"]');
+    await wait(200);
+    check("Merge joins the shot onto the one before", S.plan.shots.length === 10 && posts("edit").at(-1).body.op.op === "merge");
+
+    // ---- lyrics ------------------------------------------------------------
+    await click('.step[data-step="lyrics"]');
+    type("textarea.lyrics", "City lights\nAll night long");
+    check("unsaved words are marked", !$('[data-dirty="lyrics"]').hidden);
+    await click('.step[data-step="shots"]');
+    await click('.step[data-step="lyrics"]');
+    check("typed words survive changing steps", $("textarea.lyrics").value === "City lights\nAll night long");
+    await click('[data-act="lyrics-save"]');
+    await wait(200);
+    check("Save lyrics sends the text and the language",
+      JSON.stringify(posts("save").at(-1).body.patch) === JSON.stringify({ lyrics: { text: "City lights\nAll night long", language: "en" } }), posts("save").at(-1).body.patch);
+
+    // ---- settings ------------------------------------------------------------
+    await click('.step[data-step="settings"]');
+    await wait(200);
+    const steps = $('[data-set="steps"]');
+    steps.value = "8";
+    steps.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(200);
+    check("a setting saves only its own key", JSON.stringify(posts("save").at(-1).body.patch) === '{"settings":{"steps":8}}', posts("save").at(-1).body.patch);
+    await click('[data-ptoggle="spark"]');
+    await wait(200);
+    await click('[data-ptoggle="sparse"]');
+    await wait(200);
+    const patches = posts("save").at(-1).body.patch.settings.patches;
+    check("two patches that cannot run together are not both on", patches.sparse.enabled === true && patches.spark.enabled === false, patches);
+
+    window.fakeApp.graph._nodes.push({ id: 3, comfyClass: "MiniMaxH3MotionContextNexus", widgets: [{ name: "nexus_ui",
+      value: JSON.stringify({ version: 1, io_id: "n", job: null, execState: { steps: 12, model_file: "minimax_h3_ref2va.safetensors",
+        user_prompt: "not ours", frames: 124 } }) }] });
+    await click('.step[data-step="shots"]');
+    await click('.step[data-step="settings"]');
+    await click('[data-act="copy-nexus"]');
+    await wait(200);
+    check("Copy from Nexus takes only the settings the project has",
+      JSON.stringify(posts("save").at(-1).body.patch) === '{"settings":{"source_type":"diffusion","steps":12,"model_file":"minimax_h3_ref2va.safetensors"}}'
+      || (posts("save").at(-1).body.patch.settings.steps === 12 && !("user_prompt" in posts("save").at(-1).body.patch.settings)
+          && !("frames" in posts("save").at(-1).body.patch.settings)), posts("save").at(-1).body.patch);
+    window.fakeApp.graph._nodes.pop();
+
+    // ---- a change that costs finished shots ----------------------------------------
+    await click('.step[data-step="song"]');
+    let asks = [], answer = false;
+    window.confirm = (words) => { asks.push(words); return answer; };
+    S.costs = 3;
+    const setEnd = async (value) => {
+      const field = type('[data-song="end"]', value);
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      field.blur();
+      await wait(200);
+    };
+    const endWas = S.plan.song.end, shownEnd = $('[data-song="end"]').value;
+    let sent = posts("save").length;
+    await setEnd("0:30");
+    check("a change that costs finished shots asks first, with their number", asks.length === 1 && /^3 finished shots would have to be made again\./.test(asks[0]), asks);
+    check("No changes nothing and shows the old time again", posts("save").length === sent + 1 && S.plan.song.end === endWas
+      && $('[data-song="end"]').value === shownEnd && /Nothing was changed/.test($("[data-banner]").innerText), [$('[data-song="end"]').value, $("[data-banner]").innerText]);
+    answer = true;
+    await setEnd("0:30");
+    check("Yes sends the same change again, confirmed", asks.length === 2 && S.plan.song.end === 720 && posts("save").at(-1).body.confirm === true
+      && JSON.stringify(posts("save").at(-1).body.patch) === JSON.stringify(posts("save").at(-2).body.patch), posts("save").slice(-2).map((r) => r.body));
+    S.costs = 0;
+    await setEnd(shownEnd);
+    check("a change that costs nothing does not ask", asks.length === 2 && S.plan.song.end === endWas && !("confirm" in posts("save").at(-1).body), S.plan.song.end);
+    window.confirm = () => true;
+
+    // ---- an emptied prompt ----------------------------------------------------------
+    await click('.step[data-step="shots"]');
+    await click('tr[data-shot="s01"]');
+    type('[data-shotf="prompt"]', "");
+    await click('[data-act="shot-save"]');
+    await wait(200);
+    check("an emptied prompt is not marked as your own", JSON.stringify(posts("edit").at(-1).body.op.fields) === '{"prompt":""}', posts("edit").at(-1).body.op);
+
+    // ---- approve -----------------------------------------------------------------
+    await click('.step[data-step="approve"]');
+    const tiles = $(".tiles").innerText.replace(/\s+/g, " ");
+    check("Approve shows shots, seconds kept and rendered, and no estimate yet",
+      /10 shots/i.test(tiles) && /1:00\.0/.test(tiles) && /1:10\.1/.test(tiles) && /after the first shot/i.test(tiles), tiles);
+    check("problems without a shot have no shot button", /no second performer/.test(text()) && !/Shot \?/.test(text()));
+    revision = S.plan.revision;
+    await click('[data-act="approve"]');
+    await wait(200);
+    check("Approve posts the revision", posts("approve").at(-1)?.body.revision === revision && S.plan.approved === revision);
+    check("the next step is rendering", /Render the song/.test($("[data-next]").innerText), $("[data-next]").innerText);
+
+    // ---- render ---------------------------------------------------------------------
+    await click('.step[data-step="render"]');
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    check("Render queues ONLY this node", S.queued.length === 1 && Object.keys(S.queued[0].output).join() === "7" && S.appQueued === 0,
+      { keys: Object.keys(S.queued[0]?.output || {}), app: S.appQueued });
+    check("the job travels in that prompt", jobOf(0).kind === "render" && jobOf(0).shots === "all" && jobOf(0).revision === revision
+      && jobOf(0).project === S.plan.id && jobOf(0).request_id, jobOf(0));
+    check("the saved workflow never holds the job", JSON.parse(node.widget.getValue()).job === null);
+    const io = JSON.parse(node.widget.getValue()).io_id;
+    const event = (extra) => S.emit("h3mc-mv/status", { io_id: io, project: S.plan.id, request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind: "render", stage: "render", state: "live", ...extra });
+    S.running = { prompt_id: "p1", shot: "s01", n: 1, of: 10 };
+    event({ shot: "s01", n: 1, of: 10 });
+    await wait(100);
+    check("progress says which shot", /Shot 1 of 10/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    check("a Stop button shows", !$('[data-act="stop"]').hidden);
+    await click('.step[data-step="settings"]');
+    window.fakeApp.graph._nodes.push({ comfyClass: "MiniMaxH3MotionContextNexus", widgets: [{ name: "nexus_ui", value: JSON.stringify({ execState: { width: 1280, geiru_drop: true, steps: 14 } }) }] });
+    check("the size is fixed while the first shot is being made", !Object.keys(S.made).length
+      && ["width", "height", "context_length", "geiru_drop"].every((k) => $(`[data-set="${k}"]`).disabled) && !$('[data-set="steps"]').disabled
+      && /cannot change while shots are being made/.test(text()));
+    await click('.step[data-step="song"]');
+    await click('.step[data-step="settings"]');
+    await click('[data-act="copy-nexus"]');
+    await wait(150);
+    check("Copy from Nexus leaves the fixed size out then", posts("save").at(-1).body.patch.settings?.steps === 14
+      && !("width" in posts("save").at(-1).body.patch.settings) && !("geiru_drop" in posts("save").at(-1).body.patch.settings), posts("save").at(-1).body.patch);
+    window.fakeApp.graph._nodes.pop();
+    S.plan.approved = S.plan.revision;
+    await click('.step[data-step="render"]');
+    check("other jobs are greyed out while one runs", $$('[data-redo]').every((b) => b.disabled) && $('[data-act="upscale"]').disabled);
+    asked = gets();
+    await wait(7000);
+    check("while a job runs the project is read every few seconds", gets() - asked >= 2, gets() - asked);
+    S.make(["s01"]);
+    S.running = { prompt_id: "p1", shot: "s02", n: 2, of: 10 };
+    event({ shot: "s02", n: 2, of: 10 });
+    await wait(100);
+    check("a second run cannot be started", S.queued.length === 1);
+    await click('.step[data-step="approve"]');
+    check("after one shot there is an estimate", /to render the \d+ shots left/i.test($(".tiles").innerText.replace(/\s+/g, " ")), $(".tiles").innerText);
+
+    // ---- reload in the middle of a render ------------------------------------------------
+    const kept = node.widget.getValue();
+    window.dropNode(node);
+    check("removing the node takes its listeners away", Object.values(S.listeners).every((set) => set.size === 0),
+      Object.fromEntries(Object.entries(S.listeners).map(([k, v]) => [k, v.size])));
+    before = S.log.length;
+    await wait(8000);
+    check("a removed node asks for nothing", S.log.length === before, S.log.slice(before));
+    node = await window.makeNode(7, kept);
+    root = node.widget.element;
+    await wait(300);
+    check("a running job is not said to be waiting", !/waiting its turn/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    check("after a reload the running job is shown again", !$('[data-act="stop"]').hidden && /Shot 2 of 10/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    asked = gets();
+    await wait(7000);
+    check("and it is followed again", gets() - asked >= 2);
+
+    // ---- stop --------------------------------------------------------------------------
+    await click('[data-act="stop"]');
+    await wait(200);
+    const stop = S.log.filter((r) => r.path === "/interrupt").at(-1);
+    check("Stop interrupts this run only", stop?.body.prompt_id === "p1", stop);
+    S.active = null; S.running = null;
+    S.emit("execution_interrupted", { prompt_id: "p1" });
+    await wait(200);
+    check("after Stop it says so", /Stopped/.test($("[data-banner]").innerText) && $('[data-act="stop"]').hidden, $("[data-banner]").innerText);
+    asked = gets();
+    await wait(8000);
+    check("and polling stops", gets() === asked, gets() - asked);
+
+    // ---- a job that ends while we were not listening -------------------------------------
+    await click('.step[data-step="render"]');
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    S.active = null;                       // it ran and ended, no event arrived
+    await wait(3500);
+    check("a job ComfyUI no longer has is dropped", $('[data-act="stop"]').hidden);
+    asked = gets();
+    await wait(8000);
+    check("and polling stops then too", gets() === asked);
+
+    // ---- Stop when it has just ended: nobody else's run is interrupted
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    S.queue = { queue_running: [], queue_pending: [] }; S.active = null;
+    const interrupts = S.count(/\/interrupt/);
+    await click('[data-act="stop"]');
+    await wait(200);
+    check("Stop on an ended job interrupts nothing", S.count(/\/interrupt/) === interrupts && /already ended/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+
+    // ---- an error -------------------------------------------------------------------------
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    S.active = null; S.last_error = { shot: "s03", text: "out of memory <x>" };
+    S.emit("h3mc-mv/status", { io_id: io, project: S.plan.id, request_id: jobOf(3).request_id, prompt_id: "p4",
+      kind: "render", stage: "render", state: "error", error: "out of memory <x>", final: true });
+    await wait(300);
+    check("a failed render says why, on the page it matters",
+      /did not finish: out of memory <x>/.test($("[data-banner]").innerText) && /Shot 2 stopped the last run: out of memory <x>/.test(text()), text());
+    S.last_error = null;
+
+    // ---- the last event comes while ComfyUI still has the run --------------------------------
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    S.emit("h3mc-mv/status", { io_id: io, project: S.plan.id, request_id: jobOf(4).request_id, prompt_id: "p5",
+      kind: "render", stage: "render", state: "done", final: true, result: { made: ["s01"], notes: ["Mind the gap."] } });
+    await wait(200);
+    check("a finished run is not picked up again", !!S.active && $('[data-act="stop"]').hidden);
+    S.emit("execution_success", { prompt_id: "p5" });
+    await wait(100);
+    check("and its notes stay", /Mind the gap/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    S.active = null;
+
+    // ---- a new take of a finished shot ----------------------------------------------------
+    S.queued.length = 0;
+    const seed = S.plan.shots[0].seed;
+    await click('[data-redo="s01"]');
+    await wait(300);
+    check("Redo gives a finished shot a new seed", S.plan.shots[0].seed !== seed && S.plan.shots[0].seed > 0);
+    check("the list stays approved", S.plan.approved === S.plan.revision);
+    check("and only that shot is queued", jobOf(0).shots.join() === "s01" && jobOf(0).revision === S.plan.revision, jobOf(0));
+    S.active = null;
+    S.emit("execution_success", { prompt_id: "p1" });
+    await wait(300);
+
+    // ---- the movie ----------------------------------------------------------------------------
+    S.make(S.plan.shots.map((s) => s.id));
+    S.queued.length = 0;
+    await click('.step[data-step="movie"]');
+    S.emit("reconnected", {});
+    await wait(300);
+    await click('.view [data-act="movie"]');
+    await wait(200);
+    check("Make the movie queues a movie job", jobOf(0)?.kind === "movie" && jobOf(0).upscaled === false, jobOf(0));
+    S.active = null;
+    S.movies = [{ filename: "neon_00001.mp4", subfolder: "Nexus/MusicVideo/x/movie", type: "output", upscaled: false, made: 1 }];
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: S.plan.id, request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind: "movie", stage: "movie", state: "done", final: true, result: { warnings: [] } });
+    await wait(300);
+    check("the movie is there to watch", $$("video").length === 1 && /neon_00001\.mp4/.test(text()), text());
+
+    // ---- a job of another project -------------------------------------------------------------
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: "other-000000", request_id: "r-other",
+      prompt_id: "p77", kind: "render", stage: "render", state: "live", shot: "x", n: 1, of: 3 });
+    await wait(100);
+    check("a job of another project does not show here", $('[data-act="stop"]').hidden);
+
+    // ---- what is typed or lost before a render -------------------------------------------------
+    delete S.made.s05;
+    S.plan.approved = null;
+    S.emit("reconnected", {});
+    await wait(300);
+    await click('.step[data-step="shots"]');
+    await click('tr[data-shot="s05"]');
+    type('[data-shotf="prompt"]', "typed, not saved");
+    await click('.step[data-step="approve"]');
+    await click('.view [data-act="approve"]');
+    await wait(300);
+    check("Approve saves what was still being typed first", S.plan.shots.find((x) => x.id === "s05").prompt === "typed, not saved"
+      && S.plan.approved === S.plan.revision);
+    S.queued.length = 0;
+    await click('.step[data-step="shots"]');
+    await click('tr[data-shot="s05"]');
+    type('[data-shotf="prompt"]', "typed after approving");
+    await click('.step[data-step="render"]');
+    await click('.view [data-act="render-all"]');
+    await wait(300);
+    check("Render never leaves out typed changes: they are saved and approved again first", !S.queued.length
+      && S.plan.shots.find((x) => x.id === "s05").prompt === "typed after approving" && /approve it again/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    await click('.step[data-step="approve"]');
+    await click('.view [data-act="approve"]');
+    await wait(300);
+    await click('.step[data-step="settings"]');
+    S.plan.revision += 1;                // another window saved in between
+    S.plan.approved = S.plan.revision;
+    const late = $('[data-set="steps"]');
+    S.delay = 400;                       // slow enough to press Render meanwhile
+    late.value = "6";
+    late.dispatchEvent(new Event("change", { bubbles: true }));
+    await click('.step[data-step="render"]');
+    await click('.view [data-act="upscale"]');
+    await wait(1200);
+    S.delay = 5;
+    check("a change that was not saved stops the job", !S.queued.length && /Not started/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    await click('.view [data-act="upscale"]');
+    await wait(300);
+    check("and only that once", S.queued.length === 1, S.queued.length);
+    S.active = null;
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: S.plan.id, request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind: "upscale", stage: "upscale", state: "done", final: true, result: {} });
+    await wait(300);
+
+    // ---- copies and removal -----------------------------------------------------------------
+    const copy = await window.makeNode(8, node.widget.getValue());
+    check("a copied node gets its own id", JSON.parse(copy.widget.getValue()).io_id !== JSON.parse(node.widget.getValue()).io_id);
+    window.dropNode(copy);
+    window.dropNode(node);
+    before = S.log.length;
+    await wait(8000);
+    check("after removal nothing runs on", S.log.length === before && Object.values(S.listeners).every((set) => set.size === 0));
+    check("no errors in the page", window.errors.length === 0, window.errors);
+  } catch (e) {
+    out.push("FAIL the run stopped :: " + (e.stack || e));
+  }
+  document.querySelector("#result").textContent = out.join("\n");
+
+  // ------------------------------------------------ one screen per scene
+  async function show(name) {
+    document.querySelector("#result").remove();
+    const step = { start: "song", download: "song", song: "song", cast: "cast", settings: "settings", lyrics: "lyrics",
+      shots: "shots", approve: "approve", render: "render", movie: "movie", error: "render",
+      bigshots: "shots", bigapprove: "approve", bigrender: "render" }[name] || "song";
+    if (name === "start") S.modelsReady = false;
+    if (name === "approve") S.made = {};
+    if (["render", "error"].includes(name)) {
+      S.plan.approved = S.plan.revision;
+      S.make(["s01", "s02", "s03", "s04"]);
+      S.stale.s04 = "look";
+      S.stale.s03 = "hard";
+    }
+    if (name === "shots") { S.make(["s01", "s02", "s03"]); S.stale.s03 = "look"; }
+    if (name === "movie") {
+      S.plan.approved = S.plan.revision;
+      S.make(S.plan.shots.map((s) => s.id));
+      S.movies = [{ filename: "neon_nights_00001.mp4", subfolder: "Nexus/MusicVideo/neon_nights-a1b2c3/movie", type: "output" },
+        { filename: "neon_nights_up_00002.mp4", subfolder: "Nexus/MusicVideo/neon_nights-a1b2c3/movie", type: "output", upscaled: true }];
+    }
+    if (name === "render") {
+      S.active = { prompt_id: "p9", kind: "render", request_id: "r9", running: true };
+      S.running = { prompt_id: "p9", shot: "s05", n: 2, of: 8 };
+    }
+    if (name.startsWith("big")) {
+      const base = S.plan.shots;
+      S.plan.shots = Array.from({ length: 66 }, (_, i) => ({ ...base[i % base.length], id: "b" + i, start: i * 72, end: (i + 1) * 72,
+        join: i % 3 === 2 ? "continue" : "cut" }));
+      Object.assign(S.plan.song, { duration: 198, end: 4752 });
+      S.plan.name = "The Very Long Name Of A Song That Goes On And On (Extended Club Remix, 2026 Remaster)";
+      S.plan.approved = S.plan.revision;
+      S.make(S.plan.shots.slice(0, 20).map((s) => s.id));
+      S.trouble = ["Counting the frames failed: something long went wrong here and the message keeps going to see how it wraps.",
+        "Reading the progress failed: a second line.", "And a third line."];
+      if (name !== "bigapprove") {
+        S.active = { prompt_id: "p9", kind: "render", request_id: "r9", running: true };
+        S.running = { prompt_id: "p9", shot: "b20", n: 1, of: 46 };
+      }
+    }
+    if (name === "error") S.last_error = { shot: "s05", text: "Ran out of graphics card memory. Lower the size or set Graphics card memory." };
+    const node = await window.makeNode(7, name === "start" ? null : saved(step, name === "shots" ? "s02" : ""));
+    root = node.widget.element;
+    await wait(1200);
+    if (name === "shots") { S.emit("h3mc-mv/status", null); await wait(200); }
+  }
+}
+
+// ------------------------------------------------------------------- run it
+const work = mkdtempSync(join(tmpdir(), "mv-panel-"));
+const file = join(work, "panel.html");
+writeFileSync(file, page());
+const chrome = (args) => execFileSync(browser, ["--headless", "--disable-gpu", "--no-first-run",
+  "--disable-background-networking", "--allow-file-access-from-files", "--hide-scrollbars",
+  `--user-data-dir=${join(work, "profile")}`, "--window-size=1400,1000", ...args],
+  { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], timeout: 120000 });
+
+let failed = 1;
+try {
+  const dom = chrome(["--virtual-time-budget=200000", "--dump-dom", pathToFileURL(file).href]);
+  const found = /<pre id="result">([\s\S]*?)<\/pre>/.exec(dom);
+  const report = (found?.[1] || "did not finish").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+  console.log(report);
+  const lines = report.split("\n");
+  failed = lines.filter((l) => !l.startsWith("PASS ")).length;
+  console.log(`${lines.length - failed} passed, ${failed} failed`);
+  const shots = process.argv[3];
+  if (shots) {
+    mkdirSync(shots, { recursive: true });
+    for (const scene of ["start", "song", "cast", "settings", "lyrics", "shots", "approve", "render", "movie", "error",
+      "bigshots", "bigapprove", "bigrender"]) {
+      const png = resolve(shots, `mv_${scene}.png`);
+      chrome(["--virtual-time-budget=6000", `--screenshot=${png}`, pathToFileURL(file).href + "#" + scene]);
+      console.log("screenshot " + png);
+    }
+  }
+} finally {
+  try { rmSync(work, { recursive: true, force: true }); } catch { /* Chrome may still hold it */ }
+}
+process.exit(failed ? 1 : 0);
