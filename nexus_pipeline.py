@@ -538,6 +538,16 @@ def write_clip_video(images, audio, path, kbps=192):
 # the run
 # ---------------------------------------------------------------------------
 
+def check_vae(vae, name):
+    """Stop before sampling when the video VAE can only decode stills.
+    ComfyUI itself says so at the decode, after the whole clip is made."""
+    kinds = type(getattr(vae, "first_stage_model", None)).__mro__
+    if any(k.__name__ == "H3ImageVAE" for k in kinds):
+        raise ValueError(
+            "[Nexus] The video VAE %s makes single images only, not video. "
+            "Choose a MiniMax H3 video VAE under Model." % name)
+
+
 def _prepare_sample(s, cfg, key, stage, timings, track=None):
     """Only a sampling miss needs the context, diffusion model and hold."""
     from . import nodes as mc
@@ -563,6 +573,7 @@ def _prepare_sample(s, cfg, key, stage, timings, track=None):
     stage("load", "live", "Loading models")
     ready = models.CACHE.get(cfg, need_clip=cached is None,
                              need_audio_vae=True)
+    check_vae(ready["vae"], cfg.get("vae") or "")
     timings["load"] = time.perf_counter() - t0
     stage("load", "done", "%.1fs" % timings["load"])
 

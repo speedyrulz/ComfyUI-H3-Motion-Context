@@ -1236,6 +1236,30 @@ def lowres_refine_checks(P):
           len([c for c in of("node") if c[1] == "SamplerCustomAdvanced"]) == 1)
 
 
+def vae_checks(P, make):
+    """A VAE for stills is refused before the prompt and the sampling."""
+    base = type("H3ImageVAE", (), {})
+    stills = types.SimpleNamespace(
+        first_stage_model=type("Stills", (base,), {})())
+    cache = P.models.CACHE
+    real = cache.get
+    cache.get = lambda *a, **kw: dict(real(*a, **kw), vae=stills)
+    del CALLS[:]
+    try:
+        make(dict(source_type="diffusion", model_file="m.safetensors",
+                  clip_file="c", vae_file="v", vae_audio_file="a", mode="t2v",
+                  user_prompt="nothing has made this yet",
+                  chain_folder="stills", clip_index=1), graph=None)
+        err = ""
+    except ValueError as e:
+        err = str(e)
+    finally:
+        cache.get = real
+    check("a VAE for single images is refused before anything is made",
+          "single images only" in err and not CALLS, err or str(CALLS)[:300])
+    P.check_vae(types.SimpleNamespace(first_stage_model=object()), "v")
+
+
 def upscale_checks(P):
     u = P.upscale_settings({})
     check("upscale defaults: 2x, refine 63% / 4 steps, H.264 CRF 14",
@@ -1406,6 +1430,7 @@ def main(output):
     stage_checks(P, make)
     song_checks(P, make)
     plan_checks(P)
+    vae_checks(P, make)
     upscale_checks(P)
     node_checks(P)
     print()
