@@ -21,6 +21,13 @@ track's Start. The rule is the upscale's own (upscale_plan.timeline_start).
 Every cut is made from the original file at that clip's own place, so
 nothing is handed from clip to clip and no error builds up down a chain.
 
+WHAT H3 HEARS
+
+Normally the track itself. song_sync, which H3 Music Video sets, gives H3
+something else to fit the picture to: another file of the same length (the
+song's vocals), "silence", or "free" (H3 makes its own sound, nothing is
+locked). The finished clip gets the track's own sound either way.
+
 The take a clip uses records the track and the place it was made for
 (takes.json), so a movie can tell whether its clips still line up, whatever
 the panel says by then.
@@ -52,6 +59,8 @@ AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000,
 KBPS = 320                  # the track's AAC rate in the finished videos
 PLAY_SUB = "h3_nexus_song"  # temp folder of the panel's playing copies
 SAME_PLACE = 0.002          # seconds two places may differ and be the same
+SILENCE, FREE = "silence", "free"   # song_sync's two words, else a file
+SYNC_SLACK = 0.1            # seconds a song_sync file's length may be off
 
 
 # ---------------------------------------------------------------------------
@@ -258,10 +267,32 @@ def place(song, rows, clip, frames, hold, drop, duration):
     return {"at": at, "end": end, "last": last}
 
 
+def _sync(name, wave, rate, end):
+    """What H3 hears in the track's place: ({"wave", "rate"} or "free", its
+    part of the clip's fingerprint). A file has to be as long as the track,
+    since both are read from the same place."""
+    import numpy as np
+    from .nexus_refs import stamp
+    if name == FREE:
+        return FREE, [FREE]
+    if name == SILENCE:
+        return {"wave": np.zeros((2, 0), np.float32), "rate": rate}, [SILENCE]
+    other, other_rate = decode(name)
+    long, want = other.shape[1] / float(other_rate), wave.shape[1] / float(rate)
+    if abs(long - want) > SYNC_SLACK:
+        raise ValueError(
+            "[Nexus] %s is %.2fs long and the audio track is %.2fs, so H3 "
+            "would hear the wrong place in it. Use a file as long as the "
+            "track." % (os.path.basename(name), long, want))
+    return ({"wave": until(other, other_rate, end), "rate": other_rate},
+            [name, stamp(name)])
+
+
 def prepare(s):
     """The track under the clip these settings make, or None: place()'s
     answer plus the sound itself ("wave", "rate", with nothing after End) and
-    "key", its part of the clip's fingerprint. s is
+    "key", its part of the clip's fingerprint. With song_sync set there is
+    also "sync", what H3 hears instead of the track. s is
     nexus_pipeline.settings()."""
     from .nexus_refs import stamp
     song = s.get("song")
@@ -277,6 +308,9 @@ def prepare(s):
                wave=until(wave, rate, song["end"]),
                key=[song["name"], stamp(song["name"]), round(out["at"], 6),
                     song["end"]])
+    if s.get("song_sync"):
+        out["sync"], mark = _sync(s["song_sync"], wave, rate, song["end"])
+        out["key"].append(["sync"] + mark)
     log.info("[Nexus] Clip %d: %s from %.3fs to %.3fs%s", s["clip"],
              os.path.basename(song["name"]), out["at"],
              out["at"] + s["frames"] / FPS,
@@ -324,6 +358,15 @@ def encode(audio_vae, wave, rate, at, frames, first):
             "Audio VAE under Model is MiniMax H3's."
             % (tuple(got.shape), LEAD_STEPS + steps))
     return got[..., LEAD_STEPS:LEAD_STEPS + steps]
+
+
+def heard(track):
+    """(sound, rate) to lock into the clip for H3 to fit the picture to, or
+    None when H3 makes its own sound. track is prepare()'s answer."""
+    sync = track.get("sync")
+    if sync == FREE:
+        return None
+    return (sync or track)["wave"], (sync or track)["rate"]
 
 
 def lock(latent, sound):

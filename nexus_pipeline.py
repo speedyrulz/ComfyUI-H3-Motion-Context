@@ -133,6 +133,8 @@ def settings(st):
                                        reg.RELEASE_DEFAULT,
                                        0, reg.RELEASE_MAX),
         "song": song,
+        # what H3 hears instead of the track (nexus_song), "" for the track
+        "song_sync": str(st.get("song_sync") or "").strip() if song else "",
         "geiru": bool(st.get("geiru_drop")),
         "dense_after": _int(st.get("dense_after"), reg.DENSE_AFTER_DEFAULT,
                             0, 120),
@@ -593,9 +595,10 @@ def _prepare_sample(s, cfg, key, stage, timings, track=None):
         positive, latent, str(s["hold"]), audio_context_length=s["sound"],
         geiru_drop=s["geiru"], sound_release=s["release"],
         context_latent=context)
-    if track is not None:
+    heard = tracks.heard(track) if track is not None else None
+    if heard is not None:
         latent = tracks.lock(latent, tracks.encode(
-            ready["audio_vae"], track["wave"], track["rate"], track["at"],
+            ready["audio_vae"], heard[0], heard[1], track["at"],
             s["frames"], first))
     if chaining:
         stage("hold", "done", "%d + %d" % (trim, drop) if drop else str(trim))

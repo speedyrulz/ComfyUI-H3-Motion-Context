@@ -1152,6 +1152,40 @@ def song_checks(P, make):
             err = str(e)
         check("song: a clip past End is refused before anything loads",
               "nothing left for clip 2" in err, err)
+        check("song_sync: nothing without a track, and off by default",
+              P.settings(base(song_sync="vox.wav"))["song_sync"] == ""
+              and P.settings(st)["song_sync"] == "")
+
+        # what H3 hears and what the clip gets, told apart by name
+        class Vocals(Wave):
+            pass
+        vox, kept, locked = Vocals(), [], []
+        with patch.object(S, "decode", lambda name: (
+                vox if name == "vox.wav" else wave, 1000)), \
+                patch.object(S, "encode", lambda vae, w, r, at, n, first: (
+                    locked.append((w, r, round(at, 4))) or "vocals")), \
+                patch.object(S, "cut", lambda w, *a: kept.append(w) or "cut"):
+            sync = dict(st, song_sync="vox.wav")
+            del CALLS[:]
+            make(sync)
+            sam = nodes_named("SamplerCustomAdvanced")
+            check("song_sync: the vocals are locked in, at the track's place",
+                  locked == [(vox, 1000, 2.0)] and len(sam) == 2
+                  and sam[0]["latent_image"].get("locked") == "vocals",
+                  (locked, len(sam)))
+            check("song_sync: the clip gets the track, not the vocals",
+                  kept == [wave], kept)
+            del CALLS[:]
+            make(sync)
+            check("song_sync: the same again samples nothing",
+                  not nodes_named("SamplerCustomAdvanced"))
+            del CALLS[:], locked[:], kept[:]
+            make(dict(st, song_sync="free"))
+            sam = nodes_named("SamplerCustomAdvanced")
+            check("song_sync: free samples again with nothing locked, and "
+                  "the clip still gets the track", len(sam) == 2
+                  and not locked and "locked" not in sam[0]["latent_image"]
+                  and kept == [wave], (len(sam), locked, kept))
     with patch.object(S, "movie_sound", lambda rows: ("wave", 44100)), \
             patch.object(S, "clip_sound",
                          lambda chain, clip: ("own", 44100, "label %d" % clip)), \

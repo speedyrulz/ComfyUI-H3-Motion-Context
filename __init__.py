@@ -24,6 +24,9 @@ makes, chains, upscales and plays clips by calling the code above.
 H3 Motion Context Story (story_*.py, web/h3_story.js) has an LLM write a
 whole chained film from a general idea, one clip's prompt per run.
 
+H3 Music Video (mv_*.py, routes_mv.py, web/h3_music_video.js) turns a whole
+song into a lip synced music video from a shot list the user approves.
+
 sigma_tools.py, disk_upscale.py and the Chain Upscale modules
 (upscale_pass.py and the helpers it uses) carry no such dependency: they
 mix, re-sample, upscale and decode latent rows, and nothing else.
@@ -77,6 +80,11 @@ from .story_node import (
     NODE_DISPLAY_NAME_MAPPINGS as _STORY_NAMES,
     register_story_routes,
 )
+from .mv_node import (
+    NODE_CLASS_MAPPINGS as _MV_CLASSES,
+    NODE_DISPLAY_NAME_MAPPINGS as _MV_NAMES,
+)
+from .routes_mv import register_mv_routes
 
 NODE_CLASS_MAPPINGS.update(_PROBE_CLASSES)
 NODE_DISPLAY_NAME_MAPPINGS.update(_PROBE_NAMES)
@@ -94,10 +102,13 @@ NODE_CLASS_MAPPINGS.update(_NEXUS_CLASSES)
 NODE_DISPLAY_NAME_MAPPINGS.update(_NEXUS_NAMES)
 NODE_CLASS_MAPPINGS.update(_STORY_CLASSES)
 NODE_DISPLAY_NAME_MAPPINGS.update(_STORY_NAMES)
+NODE_CLASS_MAPPINGS.update(_MV_CLASSES)
+NODE_DISPLAY_NAME_MAPPINGS.update(_MV_NAMES)
 register_chain_routes()
 register_upscale_routes()
 register_nexus_routes()
 register_story_routes()
+register_mv_routes()
 
 logging.getLogger("h3_motion_context").info(
     "h3_motion_context: nodes registered. ComfyUI is not modified; the "

@@ -1,0 +1,902 @@
+"""Rendering a music video's shots, and knowing which are finished.
+
+A run (a cut shot and the continuations after it) is an ordinary Nexus chain
+folder, so every shot is made by nexus_pipeline.make_clip and upscaled by
+nexus_pipeline.run_upscale exactly as they are. This module works out what
+each clip is handed, which shots still have to be made, and keeps the record.
+
+WHAT COUNTS AS FINISHED
+
+Each finished clip has a note ("made"): its place on the song, its length,
+and two fingerprints.
+
+    hard   what the movie cannot do without: the clip's place and length, its
+           size, the sound H3 heard, the song, and the take it carried on
+           from. A shot that differs has to be made again.
+    look   prompt, seed, steps, LoRAs, models, pictures. A shot that differs
+           still fits the movie; it only looks like the old settings.
+
+The note is kept twice: in the project's progress.json, and inside the
+clip's own takes.json entry. So the take in use always says what it is, also
+after another take is picked in the viewer, and a lost progress.json never
+costs a finished clip.
+
+WHAT IS DELETED, AND WHEN
+
+Only after a new clip is finished and recorded, never before: takes at its
+number that belong to another shot, and clips past the end of the run, which
+no shot in the list uses any more. A render that fails or is stopped deletes
+nothing. A clip that carried on from the replaced one stays, marked hard: it
+fits again if the earlier take is picked again, and is replaced when it is
+rendered. Every path that is deleted is built here from the checked project
+id, the layout's chain and a clip number, and has to lie inside
+output/Nexus/MusicVideo/<project id>/.
+
+torch and comfy are only imported inside functions.
+"""
+
+import copy
+import gc
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+
+from . import nexus_registry as reg
+from . import nexus_song as tracks
+from . import nexus_view as view
+from . import upscale_plan as plan_of
+
+log = logging.getLogger("h3_motion_context")
+
+ROOT = "MusicVideo"         # under output/Nexus
+NOTE = "music_video"        # the note's name in a takes.json entry
+MISSING, HARD, LOOK, DONE = "missing", "hard", "look", "done"
+USABLE = (LOOK, DONE)       # good enough to carry on from and to show
+_PART = re.compile(r"^.*_(\d{5})(?:\.safetensors|\.mp4|\.join\.npy)?$")
+
+# The project's settings a clip or an upscale is made with. Nothing else in
+# the project reaches make_clip.
+CLIP_KEYS = ("source_type", "model_file", "clip_file", "vae_file",
+             "vae_audio_file", "loras", "patches", "width", "height", "steps",
+             "sampler_name", "scheduler", "context_length", "geiru_drop",
+             "dense_after", "lr_refine", "lr_start_noise", "lr_refine_steps",
+             "memory")
+UPSCALE_KEYS = ("upscale_model", "scale", "custom_scale", "frame_rate",
+                "smooth_model", "refine", "start_noise", "upscale_steps",
+                "token_budget", "codec", "crf", "encoder_speed",
+                "keep_frames", "sharpen", "sharpen_amount")
+
+
+def _quiet(**fields):
+    """send, for callers that do not listen."""
+
+
+def _hash(*parts):
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str)
+                        .encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# what a clip is handed
+# ---------------------------------------------------------------------------
+
+def rows_of(plan):
+    """The layout, checked: a wrong place would put every later clip out of
+    time, so a list that does not add up is refused before anything runs."""
+    from . import mv_shots
+    rows = mv_shots.layout(plan)
+    if not rows:
+        raise ValueError("[Music Video] There is no shot list yet. Analyse "
+                         "the song first.")
+    hold, drop = _holds(plan)
+    for k, r in enumerate(rows):
+        need = r["head"] + r["kept"] + drop
+        before = rows[k - 1] if k else None
+        ok = (r["kept"] == r["end"] - r["start"] > 0
+              and r["at"] == r["start"] - r["head"] >= 0
+              and reg.snap_frames(r["sampled"]) == r["sampled"] >= need
+              and (r["last_in_run"] or r["sampled"] == need)
+              and (r["clip"] == 1) == bool(r["first"])
+              and (before is None or before["end"] == r["start"]))
+        if ok and not r["first"]:
+            ok = (before is not None and before["chain"] == r["chain"]
+                  and before["clip"] == r["clip"] - 1 and r["head"] == hold
+                  and not before["last_in_run"])
+        if not ok:
+            raise ValueError("[Music Video] %s does not fit the shots around "
+                             "it. Make the shot list again."
+                             % label(rows, r["id"]))
+    return rows
+
+
+def _holds(plan):
+    """(frames a continuation holds, frames its clip before it loses)."""
+    s = plan.get("settings") or {}
+    hold = reg.snap_hold(_int(s.get("context_length"), reg.HOLD_DEFAULT))
+    return hold, reg.GEIRU_FRAMES if s.get("geiru_drop") else 0
+
+
+def _int(v, default=0):
+    try:
+        return int(round(float(v)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def label(rows, shot_id):
+    """How a shot is named to the user: its number in the list."""
+    n = next((k for k, r in enumerate(rows, 1) if r["id"] == shot_id), None)
+    return "Shot %s" % (n if n is not None else shot_id)
+
+
+def labels(rows, ids):
+    """"Shot 3", "Shots 2, 5 and 9"."""
+    nums = [label(rows, i)[5:] for i in ids]
+    if len(nums) == 1:
+        return "Shot " + nums[0]
+    return "Shots %s and %s" % (", ".join(nums[:-1]), nums[-1])
+
+
+def hears(plan, shot):
+    """What H3 hears under this shot: "vocals", "mix", "silence" or "free".
+    auto is the vocals for a shot that shows its singer singing, silence for
+    every other. Without a vocals file, vocals means the full mix."""
+    want = shot.get("sound") or "auto"
+    if want == "auto":
+        want = "vocals" if shot.get("sings") and shot.get("show_singer") \
+            else "silence"
+    if want == "vocals" and not _stem(plan):
+        want = "mix"
+    if want not in ("vocals", "mix", "silence", "free"):
+        raise ValueError("[Music Video] Unknown sound choice: %s" % want)
+    return want
+
+
+def _stem(plan):
+    """The vocals file's name in the input folder, "" when there is none."""
+    stem = plan.get("stem") or {}
+    if (stem.get("source") or "none") == "none":
+        return ""
+    return str(stem.get("name") or "")
+
+
+def _refs(plan, shot):
+    from . import mv_prompts
+    return [str(item.get("name") or "") for item in
+            mv_prompts.refs_for(plan, shot) or [] if item.get("name")]
+
+
+def _seed(plan, shot):
+    seed = shot.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, (int, float)) or seed < 0:
+        seed = (plan.get("settings") or {}).get("seed")
+    return min(max(0, _int(seed)), reg.SEED_MAX)
+
+
+def _run_start(plan, row, rows=None):
+    """The song frame the run's first clip starts at. nexus_song adds the
+    clips before this one itself, so every clip of a run is given the run's
+    own start, not its own."""
+    if row["clip"] == 1:
+        return row["at"]
+    if rows is None:
+        from . import mv_shots
+        rows = mv_shots.layout(plan)
+    return next(r["at"] for r in rows
+                if r["chain"] == row["chain"] and r["clip"] == 1)
+
+
+def state_for(plan, row, shot, rows=None):
+    """The panel state nexus_pipeline makes this shot from. row is the shot's
+    row of mv_shots.layout(plan). Only listed settings are passed on."""
+    settings = plan.get("settings") or {}
+    st = {k: copy.deepcopy(settings[k]) for k in CLIP_KEYS + UPSCALE_KEYS
+          if k in settings}
+    refs = _refs(plan, shot)
+    sound = hears(plan, shot)
+    st.update({
+        "mode": reg.MODE_REF if refs else reg.MODE_T2V,
+        "ref_images": [{"name": n} for n in refs],
+        "user_prompt": str(shot.get("prompt") or ""),
+        "enhanced": "", "use_enhanced": False,
+        "seed": _seed(plan, shot),
+        "frames": row["sampled"],
+        "chain_folder": row["chain"], "clip_index": row["clip"],
+        "up_output": "",
+        # the song itself is what the clip delivers and records
+        "song": (plan.get("song") or {}).get("name") or "",
+        "song_start": _run_start(plan, row, rows) / float(reg.FPS),
+        "song_end": 0,
+        # the full mix is what H3 hears when nothing is said
+        "song_sync": {"vocals": _stem(plan), "mix": ""}.get(sound, sound),
+    })
+    return st
+
+
+# ---------------------------------------------------------------------------
+# fingerprints
+# ---------------------------------------------------------------------------
+
+def _file_hash(name):
+    """The content of an input file, or None when it is not there."""
+    from . import mv_project
+    from .nexus_refs import input_path
+    path = input_path(name)
+    if not path:
+        return None
+    try:
+        return mv_project.file_hash(path)
+    except OSError:
+        return None
+
+
+def _stem_hash(plan, shot):
+    """The vocals file's hash when this shot hears it, else ""."""
+    return (_file_hash(_stem(plan)) or "") \
+        if hears(plan, shot) == "vocals" else ""
+
+
+def _size_of(plan):
+    s = plan.get("settings") or {}
+    return [reg.snap_dimension(_int(s.get(k)) or reg.DEFAULTS[k])
+            for k in ("width", "height")]
+
+
+def hard_key(plan, shot):
+    """The parts of hard that are not a place or a length: size, which sound
+    H3 heard, the song. The vocals file is kept beside it (stem_hash)."""
+    return _hash("hard", _size_of(plan), hears(plan, shot),
+                 (plan.get("song") or {}).get("hash"))
+
+
+def _weight(name, resolve):
+    """A model file by its name and size, so a copy on another disk is the
+    same model."""
+    if not name:
+        return None
+    try:
+        path = resolve(name)
+        return [name, os.path.getsize(path) if path else None]
+    except (ImportError, AttributeError, KeyError, OSError):
+        return [name, None]
+
+
+def _look_base(plan):
+    """The part of look that every shot shares: settings and models."""
+    from . import nexus_models as models
+    from . import nexus_pipeline as pipe
+    s = plan.get("settings") or {}
+    cfg = models.adapt(s)
+    # settings() fills in what is unset and snaps the rest, so a value that
+    # was never touched and its default are the same look
+    made = pipe.settings({k: s[k] for k in CLIP_KEYS if k in s})
+    keys = ("steps", "sampler", "scheduler", "dense_after", "lr_refine",
+            "lr_start_noise", "lr_refine_steps")
+    return [
+        {k: made[k] for k in keys}, cfg["source"], cfg["patches"],
+        # the prompt of an empty state is the LoRAs' trigger words
+        made["prompt"],
+        [[_weight(l["name"], models._lora_path), l["strength_model"],
+          l["strength_clip"]] for l in cfg["loras"]],
+        [_weight(cfg["model"], models._model_path),
+         _weight(cfg["clip"], models._clip_path),
+         _weight(cfg["vae"], models._vae_path),
+         _weight(cfg["audio_vae"], models._vae_path)]]
+
+
+def look_key(plan, shot, base=None):
+    """Everything that changes the picture without moving it. base is
+    _look_base(plan) when the caller has it already."""
+    return _hash("look", base or _look_base(plan),
+                 str(shot.get("prompt") or "").strip(), _seed(plan, shot),
+                 [[n, _file_hash(n)] for n in _refs(plan, shot)])
+
+
+# ---------------------------------------------------------------------------
+# the take in use
+# ---------------------------------------------------------------------------
+
+def _slot(chain, clip):
+    return os.path.join(view.output_dir(), *reg.chain_rel(chain).split("/"),
+                        "clip_%05d.safetensors" % int(clip))
+
+
+def _picked(chain, clip):
+    """(takes.json, its entry for the take in use or None)."""
+    idx = view._index(view.takes_dir(chain, clip))
+    return idx, next((t for t in idx["takes"] if t["take"] == idx["picked"]),
+                     None)
+
+
+def _note(entry):
+    """(shot id, made) from a takes.json entry this module signed, else
+    (None, None)."""
+    try:
+        note = json.loads((entry or {}).get(NOTE) or "")
+        made = note["made"]
+        if made["take"] == entry["take"] and made["take_made"] == entry["made"]:
+            return str(note["shot"]), made
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None, None
+
+
+def identity(made):
+    return {"take": made["take"], "take_made": made["take_made"]}
+
+
+def in_use(row, saved):
+    """The note of the clip the shot's own place in its chain holds now, or
+    None when there is no usable file there or it is another shot's. saved is
+    the shot's entry in progress.json, or None."""
+    chain, clip = row["chain"], row["clip"]
+    slot = _slot(chain, clip)
+    if not (os.path.isfile(slot)
+            and os.path.isfile(view.clip_video(chain, clip))):
+        return None
+    idx, entry = _picked(chain, clip)
+    shot, made = _note(entry)
+    if made is not None:
+        return made if shot == row["id"] else None
+    if not isinstance(saved, dict) or saved.get("chain") != chain \
+            or saved.get("clip") != clip:
+        return None
+    if entry is None:
+        # Clear took the takes and left the clip, or takes.json could not be
+        # read just now. The clip is still the one that was made if its own
+        # file has its length.
+        if idx["takes"]:
+            return None
+        try:
+            frames = tracks.frames_of(plan_of.latent_video_steps(slot))
+        except (OSError, ValueError):
+            return None
+        return saved if frames == saved.get("sampled") else None
+    if entry["take"] == saved.get("take") \
+            and entry.get("made") == saved.get("take_made"):
+        return saved
+    # a take that was not made here (the Nexus panel): used as it is when it
+    # has the same length, size and place on the song
+    try:
+        same = (entry["frames"] == saved["frames"]
+                and [entry["width"], entry["height"]] == saved["frames_size"]
+                and abs(entry["song_at"] - row["at"] / reg.FPS)
+                <= tracks.SAME_PLACE)
+    except (KeyError, TypeError):
+        same = False
+    if not same:
+        return None
+    return dict(saved, take=entry["take"], take_made=entry.get("made"),
+                last=bool(entry.get("song_last")))
+
+
+def _covers(row, made, hold, drop):
+    """Whether a clip still holds this shot's frames, all of them, in the
+    same place. Its video has lost the held frames, and its last `drop` too
+    unless it kept its ending."""
+    if any(made.get(k) != row[k] for k in ("chain", "clip", "at", "head")):
+        return False
+    if made.get("hold") != hold or bool(made.get("geiru")) != bool(drop):
+        return False
+    if not row["last_in_run"]:
+        # the next clip carries on from this one's last frames
+        return made.get("sampled") == row["sampled"] and not made.get("last")
+    lead = row["head"] if row["clip"] == 1 else 0
+    return _int(made.get("frames")) >= lead + row["kept"]
+
+
+def current(plan, progress, rows=None):
+    """{shot id: (state, made or None)} in the list's order."""
+    if rows is None:
+        # not rows_of: the panel shows a list that does not add up too
+        from . import mv_shots
+        rows = mv_shots.layout(plan)
+    base = _look_base(plan)
+    shots = {s["id"]: s for s in plan.get("shots") or []}
+    saved = (progress or {}).get("shots") or {}
+    hold, drop = _holds(plan)
+    out, before = {}, None
+    for row in rows:
+        shot = shots[row["id"]]
+        made = in_use(row, saved.get(row["id"]))
+        if made is None:
+            state = MISSING
+        else:
+            stem = _stem_hash(plan, shot)
+            fits = (_covers(row, made, hold, drop)
+                    and made.get("hard") == hard_key(plan, shot)
+                    # a vocals file that is gone does not undo a clip
+                    and (not stem or made.get("stem_hash") == stem))
+            if fits and not row["first"]:
+                state, prev = out[before]
+                fits = state in USABLE and made.get("prev") == identity(prev)
+            state = HARD if not fits else (
+                DONE if made.get("look") == look_key(plan, shot, base)
+                else LOOK)
+        out[row["id"]] = (state, made)
+        before = row["id"]
+    return out
+
+
+def status(plan, progress):
+    """{shot id: "missing" | "hard" | "look" | "done"}."""
+    if not plan.get("shots"):
+        return {}
+    return {k: v[0] for k, v in current(plan, progress).items()}
+
+
+def _record_picks(plan_id, progress, now):
+    """Writes down the takes in use that were picked since the last job."""
+    from . import mv_project
+    saved = progress.setdefault("shots", {})
+    for shot_id, (_, made) in now.items():
+        if made is not None and saved.get(shot_id) != made:
+            mv_project.save_made(plan_id, shot_id, made)
+            saved[shot_id] = made
+
+
+# ---------------------------------------------------------------------------
+# deleting: only inside the project's own output folder
+# ---------------------------------------------------------------------------
+
+def project_dir(plan_id):
+    """output/Nexus/MusicVideo/<id>, for a real project id only."""
+    from . import mv_project
+    return os.path.join(view.output_dir(), reg.ROOT, ROOT,
+                        mv_project.check_id(plan_id))
+
+
+def _inside(path, base):
+    """Whether path, with every link followed, lies below base."""
+    real = os.path.normcase(os.path.realpath(path))
+    root = os.path.normcase(os.path.realpath(base))
+    return real.startswith(root + os.sep)
+
+
+def _own_chain(plan_id, chain):
+    """The project's folder, when chain is one of its runs; else an error."""
+    if chain != view._clean(chain) \
+            or not chain.startswith("%s/%s/" % (ROOT, plan_id)):
+        raise ValueError("[Music Video] %s is not one of this project's "
+                         "folders." % chain)
+    return project_dir(plan_id)
+
+
+def _numbers(chain):
+    """The clip numbers that have any file in a run's folder."""
+    folder = os.path.dirname(_slot(chain, 1))
+    video = view.chain_video_dir(chain)
+    found = set()
+    for place in (folder, video, os.path.join(video, view.TAKES_SUB),
+                  os.path.join(folder, reg.UPSCALE_SUB)):
+        try:
+            names = os.listdir(place)
+        except OSError:
+            continue
+        found.update(int(m.group(1)) for m in map(_PART.match, names) if m)
+    return found
+
+
+def _remove_number(plan_id, chain, clip):
+    """Takes one clip number out of a run: its slot, video, takes and
+    upscale. Called under view._LOCK."""
+    base = _own_chain(plan_id, chain)
+    clip = int(clip)
+    folder, video = os.path.dirname(_slot(chain, clip)), view.clip_video(
+        chain, clip)
+    try:
+        slots = [os.path.join(folder, n) for n in os.listdir(folder)
+                 if n.endswith("_%05d.safetensors" % clip)]
+    except OSError:
+        slots = []
+    for path in slots + [video, view.join_path(video)]:
+        if os.path.isfile(path) and _inside(path, base):
+            view._remove(path)
+    for path in (view.takes_dir(chain, clip), view.upscale_dir(chain, clip)):
+        if os.path.isdir(path) and _inside(path, base):
+            shutil.rmtree(path)
+
+
+def tidy(plan_id, row, rows):
+    """After a clip is finished and recorded: takes at its number that are
+    another shot's go, and so do the clips past the end of its run. A file
+    that is being played stays until the next time."""
+    chain, clip = row["chain"], row["clip"]
+    base = _own_chain(plan_id, chain)
+    length = sum(1 for r in rows if r["chain"] == chain)
+    with view._LOCK:
+        if _inside(view.takes_dir(chain, clip), base):
+            idx, _ = _picked(chain, clip)
+            for entry in idx["takes"]:
+                owner = _note(entry)[0]
+                if owner is None or owner == row["id"] \
+                        or entry["take"] == idx["picked"]:
+                    continue
+                try:
+                    view.delete_take(chain, clip, entry["take"])
+                except (OSError, ValueError) as e:
+                    log.warning("[Music Video] an old take stays for now: %s",
+                                e)
+        for k in sorted(_numbers(chain), reverse=True):
+            if k <= length:
+                break
+            try:
+                _remove_number(plan_id, chain, k)
+            except OSError as e:
+                log.warning("[Music Video] an old clip stays for now: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# before a job
+# ---------------------------------------------------------------------------
+
+def check_song(plan):
+    """The song as (sound, rate), after checking that it is the very file the
+    shot list was made for."""
+    from . import mv_project
+    from .nexus_refs import input_path
+    song = plan.get("song") or {}
+    path = input_path(song.get("name"))
+    if not path:
+        raise FileNotFoundError("[Music Video] The song is not in the input "
+                                "folder any more: %s" % song.get("name"))
+    if song.get("hash") and mv_project.file_hash(path) != song["hash"]:
+        raise ValueError("[Music Video] %s is not the file this shot list was "
+                         "made for any more. Put the old file back, or start "
+                         "a new project with this one." % song["name"])
+    wave, rate = tracks.decode(song["name"])
+    if song.get("samples") and song.get("rate") and (
+            wave.shape[1], rate) != (int(song["samples"]), int(song["rate"])):
+        raise ValueError("[Music Video] %s reads as %d samples at %d Hz here, "
+                         "and as %d at %d Hz when the shot list was made. "
+                         "Analyse the song again."
+                         % (song["name"], wave.shape[1], rate,
+                            song["samples"], song["rate"]))
+    return wave, rate
+
+
+def _check_sound(plan, shots):
+    """The song, and the vocals file when a shot hears it: the same number of
+    samples, so the lips are made for the place the viewer hears."""
+    wave, rate = check_song(plan)
+    if not any(hears(plan, s) == "vocals" for s in shots):
+        return
+    from .nexus_refs import input_path
+    name = _stem(plan)
+    if not input_path(name):
+        raise FileNotFoundError("[Music Video] The vocals file is not in the "
+                                "input folder any more: %s. Analyse the song "
+                                "again." % name)
+    stem, stem_rate = tracks.decode(name)
+    if (stem.shape[1], stem_rate) != (wave.shape[1], rate):
+        raise ValueError(
+            "[Music Video] The vocals file (%d samples at %d Hz) does not "
+            "match the song (%d at %d Hz) sample for sample, so the lips "
+            "would be out of time. Analyse the song again."
+            % (stem.shape[1], stem_rate, wave.shape[1], rate))
+
+
+def _check_shots(plan, rows, todo):
+    """What each shot needs, checked before anything loads, so a song does
+    not stop halfway over a missing picture."""
+    from . import nexus_models as models
+    from . import nexus_pipeline as pipe
+    from .nexus_refs import input_path
+    shots = {s["id"]: s for s in plan["shots"]}
+    empty = [r["id"] for r in todo
+             if not str(shots[r["id"]].get("prompt") or "").strip()]
+    if empty:
+        raise ValueError("[Music Video] %s: no prompt yet. Write the prompts "
+                         "first." % labels(rows, empty))
+    for r in todo:
+        for name in _refs(plan, shots[r["id"]]):
+            if not input_path(name):
+                raise FileNotFoundError(
+                    "[Music Video] %s needs the picture %s, which is not in "
+                    "the input folder any more." % (label(rows, r["id"]), name))
+    _check_sound(plan, [shots[r["id"]] for r in todo])
+    st = state_for(plan, todo[0], shots[todo[0]["id"]], rows)
+    pipe.check_sigmas(pipe.settings(st))
+    models.preflight(models.adapt(st), need_audio_vae=True)
+
+
+def pick_rows(rows, now, shots):
+    """The rows a job makes, in order. A continuation of a shot that is made
+    again has to be made again too, for "all" and "changed"."""
+    if shots in ("all", "changed"):
+        want = (MISSING, HARD, LOOK) if shots == "changed" else (MISSING, HARD)
+        todo, again = [], False
+        for r in rows:
+            again = now[r["id"]][0] in want or (again and not r["first"])
+            if again:
+                todo.append(r)
+        return todo
+    if not isinstance(shots, (list, tuple)):
+        raise ValueError("[Music Video] Unknown choice of shots.")
+    ids = {str(s) for s in shots}
+    gone = ids - {r["id"] for r in rows}
+    if gone or not ids:
+        raise ValueError("[Music Video] That shot is not in the list any "
+                         "more. Reload the shot list." if gone else
+                         "[Music Video] No shot was picked.")
+    before = None
+    for r in rows:
+        if r["id"] in ids and not r["first"] and before not in ids \
+                and now[before][0] not in USABLE:
+            raise ValueError("[Music Video] %s carries on from %s, which has "
+                             "to be made first." % (label(rows, r["id"]),
+                                                    label(rows, before)))
+        before = r["id"]
+    return [r for r in rows if r["id"] in ids]
+
+
+def _stop_check():
+    """Raises when the user pressed Stop."""
+    try:
+        import comfy.model_management as mm
+        stop = mm.throw_exception_if_processing_interrupted
+    except (ImportError, AttributeError):
+        return
+    stop()
+
+
+def _interrupted():
+    try:
+        import comfy.model_management as mm
+        return mm.InterruptProcessingException
+    except (ImportError, AttributeError):
+        return ()
+
+
+def _clean_up():
+    """What ComfyUI does between two prompts: a song is one prompt, so
+    without it every shot would leave a little behind."""
+    from . import vram
+    vram.between_steps("the next shot")
+    gc.collect()
+    try:
+        import comfy.model_management as mm
+        mm.soft_empty_cache()
+    except (ImportError, AttributeError):
+        pass
+
+
+def _aside(what, work, *args):
+    """Bookkeeping that must not hide the job's own result or error."""
+    try:
+        return work(*args)
+    except Exception:
+        log.warning("[Music Video] could not %s", what, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# render
+# ---------------------------------------------------------------------------
+
+def _check_place(plan, row, rows):
+    """Before sampling: nexus_song will put this clip where the shot list
+    says, from the real lengths of the clips before it."""
+    hold, drop = _holds(plan)
+    if row["first"]:
+        return
+    at = _run_start(plan, row, rows) + tracks.offset(
+        tracks.report(row["chain"]), row["clip"], hold, drop)
+    if at != row["at"]:
+        raise ValueError(
+            "[Music Video] %s would start %d frames away from its place in "
+            "the song: the clip before it is not as long as the shot list "
+            "says. Render the shot before it again."
+            % (label(rows, row["id"]), at - row["at"]))
+
+
+def _made(plan, row, rows, keys, result, prev):
+    """The finished clip's note, after checking the clip on disk against the
+    shot list. keys: its fingerprints, taken before it was made."""
+    hold, drop = _holds(plan)
+    head = 0 if row["first"] else hold
+    got = next((r for r in tracks.report(row["chain"])
+                if r["clip"] == row["clip"]), None)
+    _, entry = _picked(row["chain"], row["clip"])
+    if entry is None or entry["take"] != result["take"]:
+        # another take was picked in the moment since; this one is still there
+        entry = next((t for t in view._index(view.takes_dir(
+            row["chain"], row["clip"]))["takes"]
+            if t["take"] == result["take"]), None)
+    if got is None or entry is None:
+        raise RuntimeError("[Music Video] %s was made, but its files cannot "
+                           "be read back." % label(rows, row["id"]))
+    at = entry.get("song_at")
+    if at is None or abs(at - row["at"] / reg.FPS) > tracks.SAME_PLACE \
+            or entry.get("song") != plan["song"]["name"] \
+            or got["frames"] != row["sampled"] or got["hold"] != head \
+            or got["drop"] != drop:
+        raise RuntimeError(
+            "[Music Video] %s came out in the wrong place: %s frames at "
+            "%ss with %d held, wanted %d at %.3fs with %d. It is not used."
+            % (label(rows, row["id"]), got["frames"], at, got["hold"],
+               row["sampled"], row["at"] / reg.FPS, head))
+    return {
+        "chain": row["chain"], "clip": row["clip"], "take": result["take"],
+        "take_made": entry["made"], "at": row["at"], "head": row["head"],
+        "sampled": row["sampled"], "hold": hold, "geiru": bool(drop),
+        "prev": prev,
+        "frames_size": [int(entry["width"]), int(entry["height"])],
+        "frames": int(entry["frames"]), "last": bool(entry.get("song_last")),
+        "at_time": entry["made"], **keys}
+
+
+def _sign(row, made):
+    """Puts the note into the take's own entry in takes.json."""
+    folder = view.takes_dir(row["chain"], row["clip"])
+    with view._LOCK:
+        idx = view._index(folder, writing=True)
+        for entry in idx["takes"]:
+            if entry["take"] == made["take"]:
+                entry[NOTE] = json.dumps({"shot": row["id"], "made": made})
+        view._write_json(os.path.join(folder, view.INDEX), idx)
+
+
+def _prev_identity(row):
+    """Which take the clip before this one is using, from takes.json; None
+    when that cannot be read."""
+    _, entry = _picked(row["chain"], row["clip"] - 1)
+    return {"take": entry["take"], "take_made": entry.get("made")} \
+        if entry else None
+
+
+def _render_one(plan_id, plan, progress, rows, row, graph, send):
+    from . import mv_project
+    from . import nexus_pipeline as pipe
+    shot = next(s for s in plan["shots"] if s["id"] == row["id"])
+    _own_chain(plan_id, row["chain"])
+    prev = None
+    if not row["first"]:
+        before = rows[rows.index(row) - 1]["id"]
+        state, was = current(plan, progress, rows)[before]
+        if state not in USABLE:
+            raise ValueError("[Music Video] %s carries on from %s, which is "
+                             "not finished any more."
+                             % (label(rows, row["id"]), label(rows, before)))
+        prev = identity(was)
+        seen = _prev_identity(row)
+    _check_place(plan, row, rows)
+    keys = {"hard": hard_key(plan, shot), "look": look_key(plan, shot),
+            "stem_hash": _stem_hash(plan, shot)}
+    result = pipe.make_clip(state_for(plan, row, shot, rows), graph, send)
+    if prev is not None and _prev_identity(row) != seen:
+        # the clip before was changed while this one was made: nobody can
+        # say which one it carried on from, so it counts as out of date
+        prev = None
+    made = _made(plan, row, rows, keys, result, prev)
+    _aside("note the shot in takes.json", _sign, row, made)
+    mv_project.save_made(plan_id, row["id"], made)
+    progress.setdefault("shots", {})[row["id"]] = made
+    return result
+
+
+def _tidy_after(plan_id, plan, row, rows):
+    """tidy, unless the shot list was changed while the job ran: then what is
+    left over is for the next job to say."""
+    from . import mv_project
+    if mv_project.load(plan_id).get("revision") == plan.get("revision"):
+        tidy(plan_id, row, rows)
+
+
+def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
+           ctx=None):
+    """Make the shots' low-res clips, one after the other. shots: "all" (what
+    is missing or no longer fits), "changed" (also what only looks
+    different), or a list of shot ids. The shot list is read once, at the
+    start, and has to be the one the user pressed the button on. Every
+    finished clip is recorded before the next one starts, so a stopped or
+    failed job goes on where it was."""
+    from . import mv_project
+    plan = copy.deepcopy(mv_project.load(plan_id))
+    if revision is None or plan.get("revision") != revision:
+        raise ValueError("[Music Video] The project was changed after this "
+                         "was queued. Check the shot list and press the "
+                         "button again.")
+    if shots in ("all", "changed") and plan.get("approved") != revision:
+        raise ValueError("[Music Video] The shot list is not approved. Look "
+                         "it over and approve it first.")
+    rows = rows_of(plan)
+    progress = mv_project.load_progress(plan_id)
+    now = current(plan, progress, rows)
+    todo = pick_rows(rows, now, shots)
+    _record_picks(plan_id, progress, now)
+    mv_project.set_error(plan_id, None)
+    if not todo:
+        send(stage="render", state="done", note="Every shot is finished.",
+             fraction=1.0, n=0, of=0)
+        return {"kind": "render", "made": [], "of": 0}
+    _check_shots(plan, rows, todo)
+    made = []
+    for n, row in enumerate(todo, 1):
+        def tell(**fields):
+            send(**dict({"shot": row["id"], "n": n, "of": len(todo),
+                         "fraction": (n - 1) / float(len(todo))}, **fields))
+        with _job(plan_id, ctx, row, n, len(todo)):
+            tell(stage="render", state="live", note=label(rows, row["id"]))
+            result = _render_one(plan_id, plan, progress, rows, row, graph,
+                                 tell)
+            made.append(row["id"])
+            _aside("clear out old clips", _tidy_after, plan_id, plan, row,
+                   rows)
+            tell(stage="shot", state="done", note=label(rows, row["id"]),
+                 fraction=n / float(len(todo)), result=result)
+            _clean_up()
+    return {"kind": "render", "made": made, "of": len(todo)}
+
+
+class _job:
+    """One shot of a job: says it is running, checks for Stop on both sides,
+    and keeps an error with the shot it happened on. Stop is not an error."""
+
+    def __init__(self, plan_id, ctx, row, n, of):
+        self.plan_id, self.shot = plan_id, row["id"]
+        self.mark = {"prompt_id": (ctx or {}).get("prompt_id"),
+                     "shot": row["id"], "n": n, "of": of}
+
+    def __enter__(self):
+        from . import mv_project
+        _stop_check()
+        _aside("mark the shot as running", mv_project.set_running,
+               self.plan_id, self.mark)
+
+    def __exit__(self, kind, error, tb):
+        from . import mv_project
+        _aside("clear the running mark", mv_project.set_running,
+               self.plan_id, None)
+        if error is None:
+            _stop_check()
+        elif isinstance(error, Exception) \
+                and not isinstance(error, _interrupted()):
+            _aside("save the error", mv_project.set_error, self.plan_id,
+                   {"shot": self.shot, "text": str(error)[:2000]})
+        return False
+
+
+# ---------------------------------------------------------------------------
+# upscale
+# ---------------------------------------------------------------------------
+
+def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None):
+    """Upscale every finished shot, in order within each run. Chain Upscale
+    itself skips what is already current. Shots that are not finished, and
+    so the rest of their run, are left out and named in the answer."""
+    from . import mv_project
+    from . import nexus_pipeline as pipe
+    plan = copy.deepcopy(mv_project.load(plan_id))
+    rows = rows_of(plan)
+    progress = mv_project.load_progress(plan_id)
+    now = current(plan, progress, rows)
+    shots = {s["id"]: s for s in plan["shots"]}
+    todo = [r for r in rows if now[r["id"]][0] in USABLE]
+    skipped = [r["id"] for r in rows if now[r["id"]][0] not in USABLE]
+    if not todo:
+        raise ValueError("[Music Video] No shot is finished yet, so there is "
+                         "nothing to upscale.")
+    _record_picks(plan_id, progress, now)
+    mv_project.set_error(plan_id, None)
+    done = []
+    for n, row in enumerate(todo, 1):
+        def tell(**fields):
+            send(**dict({"shot": row["id"], "n": n, "of": len(todo),
+                         "fraction": (n - 1) / float(len(todo))}, **fields))
+        with _job(plan_id, ctx, row, n, len(todo)):
+            _own_chain(plan_id, row["chain"])
+            tell(stage="upscale", state="live", note=label(rows, row["id"]))
+            result = pipe.run_upscale(
+                state_for(plan, row, shots[row["id"]], rows), graph=graph,
+                unique_id=unique_id, clip=row["clip"], send=tell)
+            done.append(row["id"])
+            tell(stage="shot", state="done", note=label(rows, row["id"]),
+                 fraction=n / float(len(todo)), result=result)
+            _clean_up()
+    notes = [] if not skipped else [
+        "%s not upscaled: render first." % labels(rows, skipped)]
+    return {"kind": "upscale", "made": done, "of": len(todo),
+            "skipped": skipped, "notes": notes}

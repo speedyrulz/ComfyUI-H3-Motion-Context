@@ -237,6 +237,73 @@ def file_checks(S, root):
           and S.clean({"song": "a", "song_start": float("nan")})["start"] == 0)
 
 
+def sync_checks(S, root):
+    """song_sync: H3 hears another file, the clip still gets the track."""
+    inp = os.path.join(root, "input")
+    vox = track(12)[::-1] * 0.5
+    write_audio(os.path.join(inp, "vox.wav"), vox, "pcm_s16le")
+    write_audio(os.path.join(inp, "vox48.wav"), track(12, 48000),
+                "pcm_s16le", 48000)
+    write_audio(os.path.join(inp, "short.wav"), vox[:, :-RATE // 5],
+                "pcm_s16le")
+    s = {"song": S.clean({"song": "a.wav", "song_start": 2, "song_end": 6}),
+         "chain": "sync_test", "clip": 1, "frames": 73, "hold": 5,
+         "geiru": False}
+    plain = S.prepare(s)
+    wave, rate = S.heard(plain)
+    check("without song_sync H3 hears the track, and nothing else changes",
+          wave is plain["wave"] and rate == RATE and "sync" not in plain
+          and len(plain["key"]) == 4
+          and S.prepare(dict(s, song_sync=""))["key"] == plain["key"],
+          plain["key"])
+    got = S.prepare(dict(s, song_sync="vox.wav"))
+    wave, rate = S.heard(got)
+    own = S.decode("vox.wav")[0]
+    check("song_sync: H3 hears the other file from the same place, up to End",
+          np.array_equal(S.cut(wave, rate, got["at"], 1.0),
+                         own[:, 2 * RATE:3 * RATE])
+          and not S.cut(wave, rate, 6.0, 1.0).any())
+    check("song_sync: the clip still gets the track itself",
+          np.array_equal(got["wave"], plain["wave"])
+          and got["at"] == plain["at"] and S.record(got) == S.record(plain))
+    wave, rate = S.heard(S.prepare(dict(s, song_sync="vox48.wav")))
+    check("song_sync: a file at its own rate is read at its own rate",
+          rate == 48000 and np.array_equal(
+              S.cut(wave, rate, 2.0, 1.0),
+              S.decode("vox48.wav")[0][:, 96000:144000]))
+    quiet = S.prepare(dict(s, song_sync="silence"))
+    wave, rate = S.heard(quiet)
+    check("song_sync: silence is silence, for the clip's whole length",
+          S.cut(wave, rate, 2.0, 1.0).shape == (2, RATE)
+          and not S.cut(wave, rate, 2.0, 1.0).any()
+          and np.array_equal(quiet["wave"], plain["wave"]))
+    got_silence = []
+
+    def vae(node, audio=None, vae=None):
+        got_silence.append(audio["waveform"][0])
+        n = int(round(got_silence[-1].shape[1] / RATE * 40))
+        return {"samples": t(np.zeros((1, 32, 2, n)))}
+    z = S.encode("vae", wave, rate, 2.0, 124, vae)
+    check("song_sync: silence goes through the encode at the clip's length",
+          z.shape == (1, 32, 2, 207) and not got_silence[0].any()
+          and got_silence[0].shape[1] > 5 * RATE,
+          (z.shape, got_silence[0].shape))
+    free = S.prepare(dict(s, song_sync="free"))
+    check("song_sync: free locks nothing", S.heard(free) is None
+          and np.array_equal(free["wave"], plain["wave"]))
+    write_audio(os.path.join(inp, "vox.wav"), vox * 0.5, "pcm_s16le")
+    os.utime(os.path.join(inp, "vox.wav"), (1, 1))
+    keys = [json.dumps(x["key"]) for x in (
+        plain, got, quiet, free, S.prepare(dict(s, song_sync="vox.wav")))]
+    check("song_sync: every choice, and a changed file, is its own clip",
+          len(set(keys)) == 5, keys)
+    err = raises(ValueError, S.prepare, dict(s, song_sync="short.wav"))
+    check("song_sync: a file of another length is refused by name",
+          "short.wav is 11.80s" in err, err)
+    check("song_sync: a missing file is named", "gone.wav" in raises(
+        FileNotFoundError, S.prepare, dict(s, song_sync="gone.wav")))
+
+
 def lock_checks(S):
     heard = []
 
@@ -386,6 +453,7 @@ def main(root):
     import nxsong_pkg.upscale_plan as plan
     timeline_checks(S, plan)
     file_checks(S, root)
+    sync_checks(S, root)
     lock_checks(S)
     movie_checks(S, view, root)
     print()
