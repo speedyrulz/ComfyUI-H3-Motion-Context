@@ -242,7 +242,8 @@ def _lyrics(plan, value):
                      if w.get("score", 1.0)]
             words, lines = mv_lyrics.apply_text(
                 text, heard, analysis.get("vocal") or [],
-                (plan.get("song") or {}).get("duration") or 0.0)
+                (plan.get("song") or {}).get("duration") or 0.0,
+                old.get("text") or "")
         out.update(words=words, lines=lines)
     return out
 

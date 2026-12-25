@@ -559,6 +559,27 @@ def typed_checks(w):
           and sum(b - a for a, b in vocal) < sang + 2.5, (out[:4], vocal))
 
 
+def language_checks(w):
+    """Words heard in the wrong language are heard again."""
+    w.start("language", settings=TINY)
+    w.listened = 0
+    w.run("analyse")
+    text = w.plan()["lyrics"]["text"]
+    w.run("analyse")
+    check("a second analyse does not listen again", w.listened == 1)
+    w.ask("save", patch={"lyrics": {"text": text, "language": "fr"}})
+    w.run("analyse")
+    ly = w.plan()["lyrics"]
+    check("another language does", w.listened == 2 and ly["heard"] == "fr"
+          and ly["text"] == text, ly)
+    mine = text.replace(text.split()[1], "Mine", 1)
+    w.ask("save", patch={"lyrics": {"text": mine, "language": "en"}})
+    w.run("analyse")
+    ly = w.plan()["lyrics"]
+    check("and keeps what the user corrected", w.listened == 3
+          and ly["text"] == mine and ly["heard"] == "en", ly["text"][:80])
+
+
 def own_checks(w):
     """The user's own vocals file, at another rate and a little shorter."""
     from scipy.signal import resample_poly
@@ -594,7 +615,8 @@ def main(root):
     load = install(root)
     w = Flow(root, load)
     for part in (analyse_checks, edit_checks, render_checks, redo_checks,
-                 move_checks, geiru_checks, typed_checks, own_checks):
+                 move_checks, geiru_checks, typed_checks, language_checks,
+                 own_checks):
         part(w)
     print()
     print("FAILED: %s" % ", ".join(FAILS) if FAILS

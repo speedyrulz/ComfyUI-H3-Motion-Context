@@ -139,9 +139,7 @@ def _phrase(text):
 # who is sent
 # ---------------------------------------------------------------------------
 
-def _singers(text):
-    return [n.strip().casefold() for n in re.split(r"[,&/+]", str(text or ""))
-            if n.strip()]
+_singers = mv_shots.singers
 
 
 def refs_for(plan, shot):
@@ -160,8 +158,7 @@ def refs_for(plan, shot):
         wanted = set(_singers(shot.get("singer")))
         for piece in mv_shots.shot_words(plan, shot):
             wanted.update(_singers(piece["singer"]))
-        named = [c for c in out
-                 if str(c.get("who") or "").strip().casefold() in wanted]
+        named = [c for c in out if wanted.intersection(_singers(c.get("who")))]
         out = named or out
     out += [c for c in cast if c.get("role") == "scene"]
     return out[:PICTURES]
@@ -429,8 +426,8 @@ def template(plan, shot):
               if c.get("role") != "performer"]
     labels = ["<Subject %d>" % n for n, _ in performers]
     lead = labels[0] if labels else "the singer"
-    names = {str(c.get("who") or "").strip().casefold(): "<Subject %d>" % n
-             for n, c in performers if c.get("who")}
+    names = {name: "<Subject %d>" % n for n, c in reversed(performers)
+             for name in _singers(c.get("who"))}
     cont = shot.get("join") == "continue"
     preset = _preset(shot, 0, 1)
     setting = _phrase(shot.get("setting") or preset["setting"])
@@ -543,8 +540,12 @@ def write_all(plan, only=None):
     """A copy of the plan with a fresh prompt on every shot the user has not
     written themselves; `only`: a list of shot ids."""
     p = copy.deepcopy(plan)
+    inside = False
     for shot in p.get("shots") or []:
-        if only is not None and shot.get("id") not in only:
+        # what carries on from a shot is in the same place, so it follows
+        inside = only is None or shot.get("id") in only or (
+            inside and shot.get("join") == "continue")
+        if not inside:
             continue
         if not shot.get("prompt_edited"):
             shot["prompt"] = template(p, shot)

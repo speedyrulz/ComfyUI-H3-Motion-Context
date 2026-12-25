@@ -149,6 +149,16 @@ def template_checks():
           ["ann.png", "bo.png", "roof.png"])
     check("no singer shown sends the scene alone",
           [c["name"] for c in W.refs_for(p, shot["e"])] == ["roof.png"])
+    told = copy.deepcopy(p)
+    told["cast"] = [dict(ANN, who="Ann, the lead singer"),
+                    dict(BO, who="Bo, the drummer"), ROOF]
+    check("a name with a description is still that singer",
+          [c["name"] for c in W.refs_for(told, shot["b"])] ==
+          ["bo.png", "roof.png"], W.refs_for(told, shot["b"]))
+    both = dict(shot["b"], singer="Ann & Bo")
+    check("and sings their own line when both are on screen",
+          "<Subject 2> (S1) sings: <d>[en]and you follow me</d>."
+          in W.template(told, both), W.template(told, both))
     a = W.template(p, shot["a"])
     check("the words are written in H3's speech notation",
           "<Subject 1> (S1) sings: <d>[en]I walk the line tonight</d>." in a
@@ -207,6 +217,10 @@ def template_checks():
     check("write_all with only writes those",
           [bool(s["prompt"]) for s in one["shots"]] ==
           [False, False, True, False, False])
+    two = W.write_all(p, only=["a"])
+    check("and the shot that carries on from it",
+          [bool(s["prompt"]) for s in two["shots"]] ==
+          [True, True, False, False, False])
     said = W.check(q, q["shots"][0])
     check("check warns of missing fields and words",
           any("missing: subject_definitions" in w for w in said)

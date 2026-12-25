@@ -334,30 +334,38 @@ def analyse(pid, job, report):
     lyrics = dict(plan.get("lyrics") or {})
     text = str(lyrics.get("text") or "").strip()
     words = list(lyrics.get("words") or [])
-    # typed lyrics nobody has listened for yet: a time guessed before the song
-    # was analysed says nothing about where the singing is
-    typed = bool(text) and not (lyrics.get("heard") and any(
-        w.get("score", 1.0) for w in words))
-    if typed or not words:
+    language = lyrics.setdefault("language", "en")
+    # Listened to already, in this language? A time guessed before that says
+    # nothing about where the singing is.
+    before = lyrics.get("heard")
+    heard = before == language and any(w.get("score", 1.0) for w in words)
+    # words nobody has touched since they were heard are simply heard again
+    typed = bool(text) and not heard and text != lyrics.get("auto")
+    if not heard:
         report(0.35, "Finding the singing")
         vocal = mv_audio.analyse(mix, rate, stem, []).get("vocal") or []
         check()
-        words = _transcribe(plan, mix, rate, stem, vocal, report, notes,
-                            typed)
-        lyrics["heard"] = bool(words)
+        got = _transcribe(plan, mix, rate, stem, vocal, report, notes, typed)
+        if got:
+            lyrics["heard"] = language
+            text = text if typed else ""
+        if got or not (text and before):
+            words = got
+        else:
+            typed = False               # nothing better than what was there
     check()
     report(0.7, "Finding beats and song sections")
     if typed:
         # the user's words, at the times they were heard
         duration = plan["song"].get("duration") or mix.shape[1] / float(rate)
-        words, lines = mv_lyrics.apply_text(text, words, vocal, duration)
+        words, lines = mv_lyrics.apply_text(text, words, vocal, duration,
+                                            text if before else "")
         lyrics.update(words=words, lines=lines)
     analysis = mv_audio.analyse(mix, rate, stem, words)
     if words and not text:
         lines = mv_lyrics.lines_from_words(words)
-        lyrics.update(words=words, lines=lines,
-                      text=mv_lyrics.to_text(lines))
-    lyrics.setdefault("language", "en")
+        text = mv_lyrics.to_text(lines)
+        lyrics.update(words=words, lines=lines, text=text, auto=text.strip())
     plan.update(stem=stem_info, analysis=analysis, lyrics=lyrics)
     plan = _shot_list(plan, job, report, notes)
     check()

@@ -371,11 +371,13 @@ def _place(lengths, t0, t1, spans, fill, from_right):
     return out
 
 
-def apply_text(text, words, vocal_spans, duration):
+def apply_text(text, words, vocal_spans, duration, before=""):
     """(words, lines) for the user's text, timed from the old words: unchanged
     words keep their time, the rest are fitted into the singing around them. A
-    changed [mm:ss.xx] moves its line."""
+    changed [mm:ss.xx] moves its line; before is the text as it was, so a time
+    that already stood there is not taken for a change."""
     rows = _parse(text)
+    stood = {round(r[0], 2) for r in _parse(before) if r[0] is not None}
     spans = [(float(s), float(e)) for s, e in (vocal_spans or [])]
     old = [w for w in (words or []) if _norm(w["w"])]
     duration = float(duration or 0) or max(
@@ -407,6 +409,9 @@ def apply_text(text, words, vocal_spans, duration):
     pinned = set()
     for (stamp, _, _), (a, b) in zip(rows, heads):
         if stamp is None or a == b:
+            continue
+        if round(stamp, 2) in stood and any(
+                start[j] is not None for j in range(a, b)):
             continue
         stamp = min(max(0.0, stamp), duration)
         if start[a] is not None and abs(start[a] - stamp) <= 0.15:

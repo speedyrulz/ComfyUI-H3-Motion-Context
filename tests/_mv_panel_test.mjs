@@ -578,6 +578,12 @@ async function scenario() {
     await wait(300);
     check("the movie is there to watch", $$("video").length === 1 && /neon_00001\.mp4/.test(text()), text());
 
+    // ---- a job of another project -------------------------------------------------------------
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: "other-000000", request_id: "r-other",
+      prompt_id: "p77", kind: "render", stage: "render", state: "live", shot: "x", n: 1, of: 3 });
+    await wait(100);
+    check("a job of another project does not show here", $('[data-act="stop"]').hidden);
+
     // ---- what is typed or lost before a render -------------------------------------------------
     delete S.made.s05;
     S.plan.approved = null;

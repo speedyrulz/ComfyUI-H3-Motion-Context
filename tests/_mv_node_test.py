@@ -186,7 +186,7 @@ def _transcribe(stem, rate, language, spans, device, report, check):
     return _words("la di da")
 
 
-def _apply_text(text, words, spans, duration):
+def _apply_text(text, words, spans, duration, before=""):
     CALLS.append(("apply_text", text, len(words), duration))
     return _words(text), [{"text": text, "start": 0, "end": 1, "singer": ""}]
 

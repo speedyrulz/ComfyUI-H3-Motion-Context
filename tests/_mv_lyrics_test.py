@@ -191,6 +191,19 @@ def test_apply():
         words, spans, 60)
     check("a nudged time shifts the whole line", [w["start"] for w in got[-3:]]
           == [20.5, 20.7, 21.0], got[-3:])
+    was = "[00:10.00] the mourning light is falling\n[00:20.00] I will go"
+    got, _ = mv_lyrics.apply_text(
+        "[00:10.00] mourning light is falling\n[00:20.00] so I will go",
+        words, spans, 60, was)
+    check("a word taken out or put in first leaves the others at their times",
+          [w["start"] for w in got[:4]] == [10.2, 10.8, 11.2, 11.4]
+          and [w["start"] for w in got[-3:]] == [20.0, 20.2, 20.5]
+          and ordered(got, 60), got)
+    got, _ = mv_lyrics.apply_text(
+        "[00:10.00] the mourning light is falling\n[00:20.50] I will go",
+        words, spans, 60, was)
+    check("and a time that was changed still moves its line",
+          [w["start"] for w in got[-3:]] == [20.5, 20.7, 21.0], got[-3:])
     got, out = mv_lyrics.apply_text("[00:15.00] go", words, spans, 60)
     check("an earlier time wins over the heard one", got[0]["start"] == 15.0
           and got[0]["end"] > 15.0, got)

@@ -28,6 +28,7 @@ No torch, no ComfyUI.
 import bisect
 import copy
 import math
+import re
 import uuid
 
 from . import nexus_registry as reg
@@ -127,6 +128,12 @@ def markers(plan):
 # ---------------------------------------------------------------------------
 # layout
 # ---------------------------------------------------------------------------
+
+def singers(text):
+    """The names in "Ann & Ben", or in "Ann, the lead singer"."""
+    return [n.strip().casefold() for n in re.split(r"[,&/+]", str(text or ""))
+            if n.strip()]
+
 
 def _runs(shots):
     """The shots as runs: a cut, then the continuations after it."""
@@ -623,7 +630,7 @@ def problems(plan):
     if not cast and any(s.get("show_singer") for s in shots):
         add(None, "There is no performer picture, so H3 makes up a singer, "
                   "who may look different from shot to shot.")
-    names = {str(c.get("who") or "").strip().casefold() for c in cast}
+    names = {n for c in cast for n in singers(c.get("who"))}
     words = all_words(plan)
     stem = (plan.get("stem") or {}).get("source") or "none"
     for i, (shot, row) in enumerate(zip(shots, rows)):
@@ -645,9 +652,9 @@ def problems(plan):
                      "sync.")
         if shot.get("sings") and not shot.get("show_singer"):
             add(sid, "This shot sings but does not show the singer.")
-        singer = str(shot.get("singer") or "").strip().casefold()
+        singer = singers(shot.get("singer"))
         if shot.get("show_singer") and len(cast) > 1 and singer \
-                and singer not in names:
+                and not names.intersection(singer):
             add(sid, "No performer in the cast is called %s." % shot["singer"])
         if shot.get("sound") == "vocals" and stem == "none":
             add(sid, "There is no vocal stem, so H3 hears the full mix.")

@@ -365,7 +365,13 @@ function createPanel(node) {
       }
       const sent = { kind, project: projectId, revision: data?.plan?.revision ?? null, request_id: mine.request_id, ...extra };
       keep[key].inputs[WIDGET] = JSON.stringify({ version: 1, io_id: ensureIoId(), project: projectId, job: sent });
+      if (job !== mine) return;          // Stop was pressed meanwhile
       const result = await api.queuePrompt(0, { output: keep, workflow: p.workflow });
+      if (mine.cancelled && result?.prompt_id) {
+        await api.fetchApi("/queue", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: [result.prompt_id] }) });
+        await api.fetchApi("/interrupt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt_id: result.prompt_id }) });
+        return;
+      }
       if (!result?.prompt_id) throw new Error("ComfyUI did not take the run.");
       if (Object.keys(result.node_errors || {}).length) throw new Error("ComfyUI says this node has an error.");
       if (job !== mine) return;          // it has already finished
@@ -384,7 +390,7 @@ function createPanel(node) {
     const running = job;
     if (!running) return;
     const id = running.prompt_id || data?.active?.prompt_id;
-    if (!id) { job = null; stopPoll(); return say("info", "Cancelled before it started."); }
+    if (!id) { running.cancelled = true; job = null; stopPoll(); return say("info", "Cancelled before it started."); }
     try {
       const q = await call("/queue");
       const waiting = (q.queue_pending || []).some((item) => item[1] === id);
@@ -421,6 +427,8 @@ function createPanel(node) {
   function onStatus({ detail }) {
     if (!detail || detail.stage === "idle") return;
     if (detail.io_id !== ioId && !(projectId && detail.project === projectId)) return;
+    // this panel may have started it and moved on to another project since
+    if (detail.project && detail.project !== projectId) return;
     if (!job) {
       if (detail.final) return void load();
       job = { request_id: detail.request_id, kind: detail.kind, prompt_id: detail.prompt_id, since: ++seq };
@@ -1013,6 +1021,9 @@ function createPanel(node) {
   }
 
   // ---------------------------------------------------------------- actions
+  // unsaved text goes with the project it belongs to
+  const mayLeave = () => !Object.keys(drafts).length
+    || window.confirm("Some of what you typed is not saved yet. Leave this project without it?");
   function open(id) {
     projectId = id;
     data = null; drafts = {}; job = null; notice = null; notes = []; shotId = "";
@@ -1048,6 +1059,7 @@ function createPanel(node) {
         const name = await upload(good[0]);
         if (await patch(() => ({ stem: { source: "file", name } }))) say("info", "Vocals file set. Press Analyse so it is used.");
       } else {
+        if (!mayLeave()) return;
         say("info", "Copying the song...");
         const name = await upload(good[0]);
         const view = await call(`${BASE}/create`, { song: name, name: good[0].name.replace(/\.[^.]+$/, "") });
@@ -1143,7 +1155,9 @@ function createPanel(node) {
     rebuild: () => {
       if (shots().length && !window.confirm("Make the shot list again from the lyrics, beats and pace? Shots whose times stay the same keep their video. Other changes you made to shots may be lost.")) return;
       drafts = Object.fromEntries(Object.entries(drafts).filter(([k]) => !k.startsWith("shot:")));
-      return change("rebuild", () => ({}));
+      return change("rebuild", () => ({}), () => {
+        if (settings().use_llm) notice = { kind: "info", text: "New shots got built-in ideas. Press New ideas on a shot to have the LLM write them." };
+      });
     },
     "shot-save": () => saveShot(),
     "auto-prompt": () => {
@@ -1183,7 +1197,7 @@ function createPanel(node) {
     if (d.step) return go(d.step);
     if (d.act?.startsWith("go:")) return go(d.act.slice(3));
     if (d.act) { e.stopPropagation(); return void ACTS[d.act]?.(); }
-    if (d.open) return open(d.open);
+    if (d.open) return void (mayLeave() && open(d.open));
     if (d.shot) { shotId = d.shot; return render(); }
     if (d.goshot) { shotId = d.goshot; return go("shots"); }
     if (d.redo) return void redo(d.redo);
@@ -1215,7 +1229,12 @@ function createPanel(node) {
   });
   root.addEventListener("change", (e) => {
     const el = e.target, d = el.dataset;
-    if (el === projectEl) { const id = el.value; el.blur(); step = "song"; return open(id); }
+    if (el === projectEl) { const id = el.value;
+      el.blur();
+      if (!mayLeave()) { projectEl.value = projectId; return; }
+      step = "song";
+      return open(id);
+    }
     if (d.zoom !== undefined) { zoom = Number(el.value) || 1; el.blur(); return render(); }
     if (d.set) {
       let v = el.type === "checkbox" ? el.checked : el.value;
