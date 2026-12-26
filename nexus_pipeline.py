@@ -616,8 +616,9 @@ def _prepare_sample(s, cfg, key, stage, timings, track=None):
     return ready, positive, latent, (plain, trim, drop)
 
 
-def make_clip(st, graph=None, send=lambda **kw: None):
+def make_clip(st, graph=None, send=lambda **kw: None, watch=None):
     """Make one clip. send(**fields) reports progress to the panel.
+    watch(model) -> model is the last to touch the sampling model.
     Returns what the panel shows about the finished clip."""
     from . import nodes as mc
 
@@ -663,7 +664,7 @@ def make_clip(st, graph=None, send=lambda **kw: None):
             s, cfg, key, stage, timings, track)
         out, protected = _sample_stages(st, s, cfg, ready, positive, latent,
                                         record, main_key, final_key, stage,
-                                        timings)
+                                        timings, watch)
         vae, audio_vae = ready["vae"], ready["audio_vae"]
     plain, trim, drop = record
 
@@ -772,7 +773,7 @@ def _sampler_model(ready, cfg, s, trim):
 
 
 def _sample_stages(st, s, cfg, ready, positive, latent, record, main_key,
-                   final_key, stage, timings):
+                   final_key, stage, timings, watch=None):
     """6, 7: the model and the sampling, skipping the main pass when an
     earlier run with the same fingerprint kept it. Returns (finished clip,
     names of the plugins that ran) and keeps both stages for later runs."""
@@ -792,6 +793,8 @@ def _sample_stages(st, s, cfg, ready, positive, latent, record, main_key,
     try:
         model = _sampler_model(ready, cfg, s, trim)
         model, latent, protected = protect(st, model, latent)
+        if watch is not None:
+            model = watch(model)
         t0 = time.perf_counter()
         if main is not None:
             stage("sample", "done", "reused")

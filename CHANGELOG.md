@@ -8,6 +8,20 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.2.0 - 2026-12-26
+
+Requires ComfyUI 0.34.0 or newer.
+
+**New in H3 Music Video: a live preview of the shot being rendered**, as a
+moving picture after every step. It needs
+[KJNodes](https://github.com/kijai/ComfyUI-KJNodes) and uses its Model Preview
+Override; nothing has to be wired.
+
+- **Try a new seed** gives up a bad shot after the current step and starts it
+  again. **Skip this shot** goes on with the next one.
+- With a small H3 decoder in `models/vae_approx` the preview is sharp enough
+  to see faces. Without one it is coarse.
+
 ## 1.1.1 - 2026-12-25
 
 Requires ComfyUI 0.34.0 or newer.

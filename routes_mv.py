@@ -509,6 +509,16 @@ def delete(data, active=None):
     return {"deleted": pid}
 
 
+def drop(data):
+    """Gives up the shot being rendered: "again" makes it once more with a new
+    seed, "skip" goes on with the next. Stop is ComfyUI's own interrupt."""
+    from . import mv_preview
+    pid = project_id(data.get("id"))
+    mv_preview.ask(pid, data.get("shot"), data.get("attempt"),
+                   data.get("how"))
+    return {"asked": data["how"]}
+
+
 def register_mv_routes():
     try:
         from aiohttp import web
@@ -602,6 +612,14 @@ def register_mv_routes():
             return bad("Bad request body.")
         return await answer(delete, data,
                             queued_job(queue(), str(data.get("id"))))
+
+    @routes.post(PREFIX + "/drop")
+    @require_same_origin
+    async def _drop(request):
+        data = await body(request)
+        if data is None:
+            return bad("Bad request body.")
+        return await answer(drop, data)
 
     def changer(name):
         @require_same_origin

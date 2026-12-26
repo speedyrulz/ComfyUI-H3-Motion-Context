@@ -277,6 +277,24 @@ def save(plan, based_on):
     return new
 
 
+def reseed(pid, shot_id, was, seed):
+    """Gives a shot another seed, so it does not come out the same again. An
+    approved list stays approved. -> the plan as saved, or None when the shot
+    is gone or the user gave it another seed than `was` already."""
+    with LOCK:
+        plan = load(pid)
+        shot = next((s for s in plan.get("shots") or []
+                     if s.get("id") == shot_id), None)
+        if shot is None or shot.get("seed") != was:
+            return None
+        shot["seed"] = seed
+        current = plan.get("approved") == plan["revision"]
+        plan["revision"] += 1
+        plan["approved"] = plan["revision"] if current else None
+        _write(os.path.join(project_dir(pid), PLAN_FILE), plan)
+    return plan
+
+
 def set_approved(pid, revision):
     """Marks this revision approved. Not a save: the revision stays."""
     with LOCK:
@@ -334,7 +352,7 @@ def save_made(pid, shot_id, made):
 
 
 def set_running(pid, running=None):
-    """running: {prompt_id, shot, n, of}, or None when the job is over."""
+    """running: {prompt_id, shot, n, of, attempt, preview}, or None when the job is over."""
     return _progress(pid, lambda p: p.update(running=running))
 
 

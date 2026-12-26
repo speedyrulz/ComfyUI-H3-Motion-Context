@@ -611,7 +611,7 @@ async def route_checks():
     paths = sorted("%s %s" % (r.method, r.path.rsplit("/", 1)[1]) for r in routes)
     check("routes registered once", paths == sorted([
         "GET projects", "GET project", "GET models", "POST create",
-        "POST delete", "POST save", "POST edit", "POST rebuild",
+        "POST delete", "POST drop", "POST save", "POST edit", "POST rebuild",
         "POST downbeat", "POST approve"]), paths)
 
     app = web.Application()
@@ -636,6 +636,19 @@ async def route_checks():
         status, got = await post("save", {"id": "v-111111", "revision": 1,
                                           "patch": {"style": "neon"}},
                                  {"Sec-Fetch-Site": "cross-site"})
+        import mvnode_pkg.mv_preview as V
+        V.begin("v-111111", "s1", 4)
+        ask = {"id": "v-111111", "shot": "s1", "attempt": 4, "how": "skip"}
+        far, _ = await post("drop", ask, {"Sec-Fetch-Site": "cross-site"})
+        late, said = await post("drop", dict(ask, attempt=3))
+        free = V.asked("v-111111")
+        good, _ = await post("drop", ask)
+        check("a shot is given up by its own number only",
+              (far, late, free, good, V.asked("v-111111"))
+              == (403, 400, None, 200, "skip")
+              and "not being rendered" in said["error"],
+              (far, late, free, good, said))
+        V.end("v-111111")
         check("a change from another site is refused",
               status == 403 and P.plans["v-111111"]["style"] == "")
 

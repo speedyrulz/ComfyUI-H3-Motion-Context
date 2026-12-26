@@ -127,7 +127,7 @@ class Flow(movies.Movies):
         self.P.no_plugin_node(graph)
         assert "7" in self.P.upscale_graph(st, graph)
 
-    def make_clip(self, st, graph=None, send=lambda **kw: None):
+    def make_clip(self, st, graph=None, send=lambda **kw: None, watch=None):
         self.graph(st, graph)
         return movies.Movies.make_clip(self, st, graph, send)
 

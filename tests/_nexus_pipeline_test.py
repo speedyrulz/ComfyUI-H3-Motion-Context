@@ -614,6 +614,13 @@ def run_checks(P, R):
     del CALLS[:]
     P.models.CACHE.calls = []
     P.make_clip(base(seed=6), graph={})
+    seen = []
+    P.make_clip(base(seed=61), graph={},
+                watch=lambda m: seen.append(m) or "watched")
+    used = [c[2]["model"] for c in CALLS
+            if c[0] == "node" and c[1] == "BasicGuider"][-1]
+    check("a caller can put its own watch on the sampling model",
+          len(seen) == 1 and used == "watched", (seen, used))
     check("new seed: prompt reused, text encoder not loaded",
           not nodes_named("MiniMaxH3ImageToVideo")
           and P.models.CACHE.calls[0] == ("get", False, True))
