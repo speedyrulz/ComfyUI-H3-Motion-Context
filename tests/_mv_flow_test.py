@@ -16,6 +16,7 @@ MV_SEED and MV_ROUNDS change the random changes of undo_checks.
 import json
 import os
 import random
+import shutil
 import sys
 import tempfile
 import types
@@ -551,6 +552,32 @@ def geiru_checks(w):
           end["result"]["frames"] == 240, end)
 
 
+def resize_checks(w):
+    """The user deletes the videos, picks another size and renders again."""
+    w.start("resize", settings=dict(TINY), song={"start": 0, "end": 240})
+    w.run("analyse")
+    w.ask("approve")
+    w.run("render", shots="all")
+    size = {"settings": {"width": 128}}
+    check("resize: the panel is told the size is fixed",
+          w.look()["fixed"] is True)
+    check("resize: it cannot change while the videos are there",
+          "cannot change" in raises(ValueError, w.ask, "save", patch=size))
+    shutil.rmtree(os.path.join(sys.modules["folder_paths"]
+        .get_output_directory(), "Nexus", "MusicVideo", w.id))
+    view = w.look()
+    check("resize: deleted videos release it", view["fixed"] is False
+          and set(view["status"].values()) == {"missing"}, view["status"])
+    w.ask("save", patch=size)
+    w.ask("approve")
+    w.run("render", shots="all")
+    check("resize: every shot is made again at the new size",
+          len(w.heard) == len(w.plan()["shots"])
+          and {s["width"] for _, s, _, _ in w.heard} == {128}
+          and set(w.look()["status"].values()) == {"done"})
+    check("resize: and fixes it again", w.look()["fixed"] is True)
+
+
 def typed_checks(w):
     """Lyrics typed before the song was analysed have no times yet."""
     w.start("typed", settings=TINY)
@@ -795,8 +822,8 @@ def main(root):
     load = install(root)
     w = Flow(root, load)
     for part in (analyse_checks, edit_checks, render_checks, redo_checks,
-                 move_checks, geiru_checks, typed_checks, language_checks,
-                 own_checks, undo_checks):
+                 move_checks, geiru_checks, resize_checks, typed_checks,
+                 language_checks, own_checks, undo_checks):
         part(w)
     print()
     print("FAILED: %s" % ", ".join(FAILS) if FAILS

@@ -281,7 +281,8 @@ function createPanel(node) {
   // ---------------------------------------------------------------- facts
   const plan = () => data?.plan || null;
   const shots = () => plan()?.shots || [];
-  const made = () => Object.keys(data?.progress?.shots || {}).length > 0;
+  // the server looks for the files: videos the user deleted fix nothing
+  const made = () => !!data?.fixed;
   // the size of a project is fixed from its first shot on, also while that is made
   const sized = () => made() || ["render", "upscale"].includes(job?.kind);
   const status = (id) => data?.status?.[id] || "missing";
@@ -690,7 +691,7 @@ function createPanel(node) {
         }).join("")}
       </div>
       <div class="card"><h3>Picture and sampling</h3>
-        ${made() ? '<p class="warn small">Size, overlap and Geiru drop are fixed: shots are already rendered. Make a new project to change them.</p>'
+        ${made() ? '<p class="warn small">Size, overlap and Geiru drop are fixed: shots are already rendered. Make a new project to change them, or delete this project\u2019s videos and refresh the page.</p>'
           : sized() ? '<p class="warn small">Size, overlap and Geiru drop cannot change while shots are being made.</p>' : ""}
         <div class="grid2">${num("width", "Width", "A multiple of 32", 32, fixed)}${num("height", "Height", "A multiple of 32", 32, fixed)}</div>
         <div class="grid2">${num("steps", "Steps")}${num("seed", "Seed", "The same seed and settings give the same video")}</div>

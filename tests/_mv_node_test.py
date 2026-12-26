@@ -162,7 +162,8 @@ def _setting(settings, key):
 
 P = Project()
 module("mvnode_pkg.mv_project", Conflict=Conflict, LOCKED=(
-    "width", "height", "context_length", "geiru_drop"), _setting=_setting, **{
+    "width", "height", "context_length", "geiru_drop"), _setting=_setting,
+    fixed=lambda progress: bool(progress.get("shots")), **{
     n: getattr(P, n) for n in (
         "load", "load_progress", "save", "set_error", "set_running",
         "set_approved", "create", "listing", "delete", "file_hash")})
