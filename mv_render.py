@@ -41,6 +41,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import shutil
 
@@ -776,7 +777,8 @@ def _prev_identity(row):
         if entry else None
 
 
-def _render_one(plan_id, plan, progress, rows, row, graph, send):
+def _render_one(plan_id, plan, progress, rows, row, graph, send, tag=""):
+    from . import mv_preview
     from . import mv_project
     from . import nexus_pipeline as pipe
     shot = next(s for s in plan["shots"] if s["id"] == row["id"])
@@ -794,7 +796,14 @@ def _render_one(plan_id, plan, progress, rows, row, graph, send):
     _check_place(plan, row, rows)
     keys = {"hard": hard_key(plan, shot), "look": look_key(plan, shot),
             "stem_hash": _stem_hash(plan, shot)}
-    result = pipe.make_clip(state_for(plan, row, shot, rows), graph, send)
+
+    def tell(**fields):
+        mv_preview.check(plan_id)
+        send(**fields)
+    result = pipe.make_clip(
+        state_for(plan, row, shot, rows), graph, tell,
+        watch=lambda model: mv_preview.watch(model, plan_id, tag,
+                                             row["sampled"]))
     if prev is not None and _prev_identity(row) != seen:
         # the clip before was changed while this one was made: nobody can
         # say which one it carried on from, so it counts as out of date
@@ -816,6 +825,24 @@ def _tidy_after(plan_id, plan, row, rows):
             tidy(plan_id, row, rows)
 
 
+def _new_seed(plan_id, plan, shot_id):
+    """The same seed would give the clip that was just given up."""
+    from . import mv_project
+    seed = random.randrange(1, 2 ** 31)
+    next(s for s in plan["shots"] if s["id"] == shot_id)["seed"] = seed
+    saved = mv_project.reseed(plan_id, shot_id, seed)
+    if saved is not None and saved["revision"] == plan["revision"] + 1:
+        plan["revision"] = saved["revision"]    # nobody else changed it
+
+
+def _blocked(plan, progress, rows, row):
+    """Whether the shot this one carries on from has no clip to go on from."""
+    if row["first"]:
+        return False
+    before = rows[rows.index(row) - 1]["id"]
+    return current(plan, progress, rows)[before][0] not in USABLE
+
+
 def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
            ctx=None):
     """Make the shots' low-res clips, one after the other. shots: "all" (what
@@ -823,7 +850,9 @@ def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
     different), or a list of shot ids. The shot list is read once, at the
     start, and has to be the one the user pressed the button on. Every
     finished clip is recorded before the next one starts, so a stopped or
-    failed job goes on where it was."""
+    failed job goes on where it was. The panel can drop the shot being made:
+    it is made again with another seed, or left out until the next job."""
+    from . import mv_preview
     from . import mv_project
     plan = copy.deepcopy(mv_project.load(plan_id))
     if revision is None or plan.get("revision") != revision:
@@ -844,32 +873,66 @@ def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
              fraction=1.0, n=0, of=0)
         return {"kind": "render", "made": [], "of": 0}
     _check_shots(plan, rows, todo)
-    made = []
-    for n, row in enumerate(todo, 1):
+    made, skipped = [], []
+    tag = "h3mv-%s" % ((ctx or {}).get("request_id") or plan_id)
+    attempt = n = 0
+    while n < len(todo):
+        row = todo[n]
+        n += 1
+        if skipped and _blocked(plan, progress, rows, row):
+            skipped.append(row["id"])
+            continue
+        # counted over the whole job, so no two tries share a number
+        attempt += 1
+        extra = {"attempt": attempt, "preview": mv_preview.available()}
+        again = None
+
         def tell(**fields):
             send(**dict({"shot": row["id"], "n": n, "of": len(todo),
-                         "fraction": (n - 1) / float(len(todo))}, **fields))
-        with _job(plan_id, ctx, row, n, len(todo)):
-            tell(stage="render", state="live", note=label(rows, row["id"]))
-            result = _render_one(plan_id, plan, progress, rows, row, graph,
-                                 tell)
+                         "fraction": (n - 1) / float(len(todo))},
+                        **dict(extra, **fields)))
+        with _job(plan_id, ctx, row, n, len(todo), extra):
+            mv_preview.begin(plan_id, row["id"], attempt)
+            try:
+                tell(stage="render", state="live", note=label(rows, row["id"]))
+                result = _render_one(plan_id, plan, progress, rows, row, graph,
+                                     tell, tag)
+            except mv_preview.Dropped:
+                again = mv_preview.asked(plan_id) == mv_preview.AGAIN
+            finally:
+                mv_preview.end(plan_id)
+            if again is not None:
+                _new_seed(plan_id, plan, row["id"])
+                tell(stage="shot", state="dropped",
+                     note=label(rows, row["id"]))
+                _clean_up()
+                if again:
+                    n -= 1          # the same shot once more
+                else:
+                    skipped.append(row["id"])
+                    again = None
+                continue
             made.append(row["id"])
             _aside("clear out old clips", _tidy_after, plan_id, plan, row,
                    rows)
             tell(stage="shot", state="done", note=label(rows, row["id"]),
                  fraction=n / float(len(todo)), result=result)
             _clean_up()
-    return {"kind": "render", "made": made, "of": len(todo)}
+    notes = [] if not skipped else [
+        "%s skipped. Press Render to make what is still missing; a shot you "
+        "gave up gets a new seed." % labels(rows, skipped)]
+    return {"kind": "render", "made": made, "of": len(todo),
+            "skipped": skipped, "notes": notes}
 
 
 class _job:
     """One shot of a job: says it is running, checks for Stop on both sides,
     and keeps an error with the shot it happened on. Stop is not an error."""
 
-    def __init__(self, plan_id, ctx, row, n, of):
+    def __init__(self, plan_id, ctx, row, n, of, extra=None):
         self.plan_id, self.shot = plan_id, row["id"]
         self.mark = {"prompt_id": (ctx or {}).get("prompt_id"),
-                     "shot": row["id"], "n": n, "of": of}
+                     "shot": row["id"], "n": n, "of": of, **(extra or {})}
 
     def __enter__(self):
         from . import mv_project

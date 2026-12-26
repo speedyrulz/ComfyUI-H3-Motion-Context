@@ -93,6 +93,7 @@ function createPanel(node) {
   let ioId = "", projectId = "", data = null, projects = [], models = [];
   let step = "song", shotId = "", zoom = 1;
   let job = null, notice = null, notes = [], ended = "";
+  let live = { key: "", url: "", step: 0, total: 0, asked: "" };       // the preview of the shot being made
   let seq = 0, applied = 0, removed = false, attached = false, poll = null;
   let drafts = {}, lists = null, listsAsked = false;
   let songName = "", songInfo = null;
@@ -118,6 +119,14 @@ function createPanel(node) {
     <nav class="steps" data-steps></nav>
     <div class="next-bar" data-next></div>
     <div class="banner" data-banner role="alert" hidden></div>
+    <div class="card live" data-live hidden>
+      <div class="screen"><video data-livevideo muted loop autoplay playsinline hidden></video><img data-liveimg alt="" hidden><span class="dim" data-livewait></span></div>
+      <div class="stack"><h3 data-livetitle></h3><span class="dim" data-livestep></span>
+        <div class="bar wide" data-livebar><i></i></div>
+        <div class="words" data-livewords></div>
+        <div class="row"><button class="btn primary" data-act="live-again" title="Gives up this try and starts the same shot again with a new seed">Try a new seed</button>
+          <button class="btn" data-act="live-skip" title="Gives up this shot and goes on with the next one. Render makes it later, with a new seed.">Skip this shot</button></div>
+        <span class="dim small" data-liveask></span></div></div>
     <div class="view" data-view></div>
     <input type="file" data-file hidden>`;
   const $ = (q) => root.querySelector(q);
@@ -203,7 +212,11 @@ function createPanel(node) {
       startPoll();
       job.waiting = !active.running;
       const running = view.progress?.running;
-      if (running && active.running) Object.assign(job, { shot: running.shot, n: running.n, of: running.of });
+      if (running && active.running) {
+        const { shot, n, of, attempt, preview } = running;
+        // a status event may be ahead of this answer
+        if (!(attempt < job.attempt)) Object.assign(job, { shot, n, of, attempt, preview });
+      }
       track();
     } else if (job && !job.queuing && job.since < asked) {
       job = null;                 // ComfyUI no longer has it
@@ -434,7 +447,7 @@ function createPanel(node) {
     else if (detail.state === "stopped") notice = { kind: "info", text: "Stopped. Finished shots are kept." };
     else {
       notes = [].concat(detail.result?.notes || [], detail.result?.warnings || []);
-      const nothing = kind === "render" && detail.result?.made && !detail.result.made.length;
+      const nothing = kind === "render" && detail.result?.made && !detail.result.made.length && !detail.result.skipped?.length;
       notice = { kind: "info", text: [nothing ? "Every shot was already rendered." : DONE[kind] || "Finished.", ...notes].join("\n") };
     }
     render();
@@ -453,9 +466,80 @@ function createPanel(node) {
     if (detail.final) return finish(detail);
     job.prompt_id = detail.prompt_id || job.prompt_id;
     job.waiting = false;
-    for (const k of ["stage", "note", "fraction", "shot", "n", "of"]) if (detail[k] !== undefined && detail[k] !== null) job[k] = detail[k];
+    if (detail.state === "dropped") {
+      seen = { shot: null, at: 0, clean: false };       // not a time to go by
+      track();
+      load();                            // the shot has a new seed
+    }
+    for (const k of ["stage", "note", "fraction", "shot", "n", "of", "attempt", "preview"]) if (detail[k] !== undefined && detail[k] !== null) job[k] = detail[k];
     track();
     render();
+  }
+  // ---- the shot being made, step by step (KJNodes' Model Preview Override) ----
+  function clearLive(key = "") {
+    if (live.url) URL.revokeObjectURL(live.url);
+    live = { key, url: "", step: 0, total: 0, asked: "" };
+    const video = $("[data-livevideo]"), img = $("[data-liveimg]");
+    video.hidden = img.hidden = true;
+    if (video.src) { video.removeAttribute("src"); video.load(); }
+    img.removeAttribute("src");
+  }
+  function onPreview({ detail }) {
+    if (removed || job?.kind !== "render" || !job.attempt || detail?.node_id !== `h3mv-${job.request_id}`) return;
+    renderLive();                        // a new shot starts empty
+    live.step = detail.step || 0;
+    live.total = detail.total || 0;
+    // step 0 is only noise
+    if (live.step && detail.image) {
+      const raw = Uint8Array.from(atob(detail.image), (c) => c.charCodeAt(0));
+      const old = live.url, video = $("[data-livevideo]"), img = $("[data-liveimg]");
+      const film = /^video\//.test(detail.mime || "");
+      live.url = URL.createObjectURL(new Blob([raw], { type: detail.mime || "image/jpeg" }));
+      video.hidden = !film; img.hidden = film;
+      if (film) {
+        const at = video.currentTime || 0;       // goes on where it was
+        video.onloadedmetadata = () => { if (at < video.duration) video.currentTime = at; };
+        video.src = live.url;
+        video.play()?.catch(() => {});
+      } else img.src = live.url;
+      if (old) URL.revokeObjectURL(old);
+    }
+    renderLive();
+  }
+  function renderLive() {
+    // an older server names no attempt: then there is nothing to show or drop
+    const on = job?.kind === "render" && !!job.attempt && !!job.shot;
+    const key = on ? `${job.request_id}|${job.attempt}` : "";
+    if (key !== live.key) clearLive(key);
+    const box = $("[data-live]");
+    box.hidden = !on || !["shots", "render"].includes(step);
+    if (!on) return;
+    const s = shots().find((x) => x.id === job.shot), sampling = ["sample", "refine"].includes(job.stage);
+    $("[data-livetitle]").textContent = `Shot ${number(job.shot) || "?"} is being rendered`;
+    $("[data-livestep]").textContent = live.total && sampling
+      ? `${job.stage === "refine" ? "Refining, step" : "Step"} ${live.step} of ${live.total}`
+      : { save: "Saving", decode: "Making the video" }[job.stage] || "Getting ready";
+    $("[data-livebar]").firstElementChild.style.width = `${live.total ? Math.round(live.step / live.total * 100) : 0}%`;
+    $("[data-livewords]").textContent = s ? shotWords(s) || s.action || "" : "";
+    const wait = $("[data-livewait]");
+    wait.hidden = !!live.url;
+    wait.textContent = job.preview ? "The picture appears after the first step"
+      : "Install the KJNodes pack to see the shot while it is made";
+    for (const b of box.querySelectorAll("button")) b.disabled = !!live.asked;
+    $("[data-liveask]").textContent = live.asked === "again" ? "Starting over after the current step..."
+      : live.asked === "skip" ? "Skipping after the current step..." : "";
+  }
+  async function dropShot(how) {
+    if (job?.kind !== "render" || !job.attempt || live.asked) return;
+    const mine = live;
+    live.asked = how;
+    renderLive();
+    try {
+      await call(`${BASE}/drop`, { id: projectId, shot: job.shot, attempt: job.attempt, how });
+    } catch (e) {
+      mine.asked = "";
+      if (!removed && live === mine) say("error", e.message);
+    }
   }
   const mineRun = (detail) => job?.prompt_id && detail?.prompt_id === job.prompt_id;
   const onSuccess = ({ detail }) => { if (mineRun(detail)) finish({ kind: job.kind }); };
@@ -552,6 +636,7 @@ function createPanel(node) {
     renderHead();
     renderSteps();
     renderBanner();
+    renderLive();
     let html;
     if (step === "settings" && plan()) html = settingsView();
     else if (step === "song") html = songView();
@@ -1148,6 +1233,8 @@ function createPanel(node) {
       try { await call(`${BASE}/delete`, { id: projectId }); open(""); step = "song"; render(); } catch (e) { say("error", e.message); }
     },
     stop: stopJob,
+    "live-again": () => dropShot("again"),
+    "live-skip": () => dropShot("skip"),
     analyse: async () => {
       if (shots().length && !window.confirm("Analyse again? The shot list is made again. Shots whose times stay the same keep their video and ideas; other changes you made to shots are lost.")) return;
       step = "song"; render();
@@ -1391,7 +1478,7 @@ function createPanel(node) {
 
   // ---------------------------------------------------------------- lifecycle
   const API_EVENTS = [[EVENT, onStatus], ["execution_success", onSuccess], ["execution_error", onError],
-    ["execution_interrupted", onStopped], ["reconnected", onReconnect]];
+    ["execution_interrupted", onStopped], ["reconnected", onReconnect], ["kj_preview_override", onPreview]];
   function attach() {
     if (attached) return;
     attached = true; removed = false;
@@ -1412,6 +1499,7 @@ function createPanel(node) {
     for (const ev of ["play", "pause", "seeked"]) audio.removeEventListener(ev, onPlaying);
     sizer?.disconnect();
     audio.pause(); audio.removeAttribute("src");
+    clearLive();
     for (const v of root.querySelectorAll("video")) { v.pause(); v.removeAttribute("src"); v.load(); }
     if (PANELS.get(ioId) === self) PANELS.delete(ioId);
   }

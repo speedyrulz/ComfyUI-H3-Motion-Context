@@ -168,6 +168,7 @@ function fakes() {
         else { apply(body); if (S.plan.approved !== null) S.plan.approved = null; }
         return reply(200, view());
       }
+      if (path === "music_video/drop") return S.dropFails ? reply(400, { error: "That shot is not being rendered any more." }) : reply(200, { asked: body.how });
       if (path === "music_video/delete") return reply(200, { deleted: body.id });
       if (path === "nexus/models") {
         return reply(200, { diffusion: ["minimax_h3_fl2va.safetensors", "minimax_h3_ref2va.safetensors"], gguf: [],
@@ -519,6 +520,55 @@ async function scenario() {
     check("after one shot there is an estimate", /to render the \d+ shots left/i.test($(".tiles").innerText.replace(/\s+/g, " ")), $(".tiles").innerText);
 
     // ---- reload in the middle of a render ------------------------------------------------
+    // ---- the live preview, and giving the shot up ----
+    const liveOn = () => !$("[data-live]").hidden;
+    const tag = "h3mv-" + jobOf(0).request_id;
+    const jpeg = btoa("not really a picture");
+    await click('.step[data-step="render"]');
+    check("a server that names no attempt gets no live strip", !liveOn());
+    const second = S.plan.shots[1].id;
+    S.running = { prompt_id: "p1", shot: second, n: 2, of: 10, attempt: 3, preview: true };
+    event({ stage: "sample", shot: second, n: 2, of: 10, attempt: 3, preview: true });
+    await wait(100);
+    check("the shot being made shows on the Render step", liveOn() && /Shot 2 is being rendered/.test($("[data-live]").innerText)
+      && /after the first step/.test($("[data-livewait]").innerText), $("[data-live]").innerText);
+    S.emit("kj_preview_override", { node_id: tag, step: 0, total: 8, image: jpeg, mime: "image/jpeg" });
+    check("the noise before step 1 is not shown", $("[data-liveimg]").hidden && !$("[data-livewait]").hidden);
+    S.emit("kj_preview_override", { node_id: "7", step: 5, total: 8, image: jpeg, mime: "image/jpeg" });
+    check("another node's preview is not ours", $("[data-liveimg]").hidden);
+    S.emit("kj_preview_override", { node_id: tag, step: 2, total: 8, image: jpeg, mime: "image/webp" });
+    check("a step's picture and number are shown", !$("[data-liveimg]").hidden && /^blob:/.test($("[data-liveimg]").src)
+      && /Step 2 of 8/.test($("[data-livestep]").innerText) && $("[data-livewait]").hidden, $("[data-livestep]").innerText);
+    S.emit("kj_preview_override", { node_id: tag, step: 3, total: 8, image: jpeg, mime: "video/mp4" });
+    const film = $("[data-livevideo]");
+    check("a film plays in the player", !film.hidden && /^blob:/.test(film.src) && $("[data-liveimg]").hidden);
+    await click('.step[data-step="shots"]');
+    check("it stays on the shot list, the same player", liveOn() && $("[data-livevideo]") === film);
+    await click('.step[data-step="lyrics"]');
+    check("and is away on the other steps", !liveOn());
+    await click('.step[data-step="render"]');
+    await click('[data-act="live-again"]');
+    await wait(50);
+    const drops = () => S.log.filter((r) => r.path === "music_video/drop");
+    check("Try a new seed names the shot and the try", drops().length === 1 && drops()[0].body.how === "again"
+      && drops()[0].body.shot === second && drops()[0].body.attempt === 3 && drops()[0].body.id === S.plan.id, drops());
+    check("both buttons wait then", $('[data-act="live-again"]').disabled && $('[data-act="live-skip"]').disabled
+      && /Starting over/.test($("[data-liveask]").innerText));
+    event({ stage: "shot", state: "dropped", shot: second, n: 2, of: 10, attempt: 3, preview: true });
+    S.running.attempt = 4;
+    event({ stage: "render", shot: second, n: 2, of: 10, attempt: 4, preview: true });
+    await wait(100);
+    check("the next try starts empty", film.hidden && !film.getAttribute("src") && !$('[data-act="live-skip"]').disabled
+      && !/Step 3/.test($("[data-livestep]").innerText));
+    S.dropFails = true;
+    await click('[data-act="live-skip"]');
+    await wait(100);
+    check("a refused Skip says why and can be pressed again", /not being rendered/.test($("[data-banner]").innerText)
+      && !$('[data-act="live-skip"]').disabled, $("[data-banner]").innerText);
+    event({ stage: "render", shot: second, n: 2, of: 10, attempt: 5, preview: false });
+    check("without KJNodes it says what to install", /Install the KJNodes/.test($("[data-livewait]").innerText));
+    S.running = { prompt_id: "p1", shot: "s02", n: 2, of: 10 };
+
     const kept = node.widget.getValue();
     window.dropNode(node);
     check("removing the node takes its listeners away", Object.values(S.listeners).every((set) => set.size === 0),
@@ -617,7 +667,7 @@ async function scenario() {
     S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: S.plan.id, request_id: jobOf(0).request_id,
       prompt_id: "p1", kind: "movie", stage: "movie", state: "done", final: true, result: { warnings: [] } });
     await wait(300);
-    check("the movie is there to watch", $$("video").length === 1 && /neon_00001\.mp4/.test(text()), text());
+    check("the movie is there to watch", $$(".view video").length === 1 && /neon_00001\.mp4/.test(text()), text());
 
     // ---- a job of another project -------------------------------------------------------------
     S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: "other-000000", request_id: "r-other",
@@ -707,7 +757,7 @@ async function scenario() {
     }
     if (name === "render") {
       S.active = { prompt_id: "p9", kind: "render", request_id: "r9", running: true };
-      S.running = { prompt_id: "p9", shot: "s05", n: 2, of: 8 };
+      S.running = { prompt_id: "p9", shot: "s05", n: 2, of: 8, attempt: 2, preview: true };
     }
     if (name.startsWith("big")) {
       const base = S.plan.shots;

@@ -152,6 +152,13 @@ const CSS = `
 .h3mv .editor video{max-height:200px;}
 
 /* approve, render, movie */
+.h3mv .live{flex-direction:row;gap:14px;flex-shrink:0;align-items:stretch;}
+.h3mv .live[hidden]{display:none;}
+.h3mv .live .screen{flex:0 0 auto;width:520px;height:292px;display:flex;align-items:center;justify-content:center;text-align:center;background:var(--stage);border-radius:var(--rs);overflow:hidden;}
+.h3mv .live .screen>*{max-width:100%;}
+.h3mv .live video,.h3mv .live img{width:100%;height:100%;max-height:none;object-fit:contain;}
+.h3mv .live [hidden]{display:none;}
+.h3mv .live .stack{flex:1;justify-content:center;}
 .h3mv .tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;}
 .h3mv .tile{background:var(--panel);border:1px solid var(--edge-soft);border-radius:var(--r);padding:12px 14px;}
 .h3mv .tile b{display:block;font-size:1.9em;font-weight:700;line-height:1.2;}

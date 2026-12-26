@@ -1368,6 +1368,25 @@ button.
    rendered again on its own.
 7. **Movie** joins the shots over your song, low-res or upscaled.
 
+### Watching a shot while it is made
+
+With [KJNodes](https://github.com/kijai/ComfyUI-KJNodes) installed, the Render
+and Shot list steps show the shot being rendered as a moving picture, new after
+every step. It has no sound, and the first steps are blurry.
+
+- **Try a new seed** gives the shot up and starts it again at once.
+- **Skip this shot** goes on with the next one. Shots that carry on from it
+  are left out too. Render makes them later; the skipped shot has a new seed.
+- **Stop**, at the top, ends the whole job.
+
+All three take effect after the current step.
+
+**For a sharper preview** put `taeh3.safetensors` (9.8 MB, Apache-2.0) from
+[Kijai/MiniMax-H3-TAE](https://huggingface.co/Kijai/MiniMax-H3-TAE/tree/main/vae_approx)
+in `ComfyUI/models/vae_approx/`. Any file there whose name starts with `taeh3`
+is used from the next shot on. Without one the preview has one dot for every
+16 pixels: enough for framing and light, not for faces.
+
 ### How shots are made
 
 A shot starts with a **cut** to a new picture, or **carries on** from the one

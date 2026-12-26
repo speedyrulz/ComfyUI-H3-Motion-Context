@@ -202,7 +202,7 @@ class World:
         self.events = events
         return out
 
-    def make_clip(self, st, graph=None, send=lambda **kw: None):
+    def make_clip(self, st, graph=None, send=lambda **kw: None, watch=None):
         P, S, view = self.P, self.S, self.view
         s = P.settings(st)
         P.models.check_loras(P.models.adapt(st))
@@ -547,7 +547,8 @@ def stop_checks(w):
     check("the clip that was just finished is kept", w.status()["s4"] == "done"
           and w.made() == ["prompt 3", "prompt 4"])
     check("the running mark says which prompt, shot and how many",
-          seen[0] == {"prompt_id": "p1", "shot": "s3", "n": 1, "of": 6}, seen)
+          seen[0] == {"prompt_id": "p1", "shot": "s3", "n": 1, "of": 6,
+                      "attempt": 1, "preview": False}, seen)
     w.after = lambda st, s: None
 
     def inside(st, s):
@@ -594,6 +595,91 @@ def stop_checks(w):
     err = raises(ValueError, w.render, ["s2"])
     check("a clip that would land in the wrong place is refused before it is "
           "sampled", "away from its place" in err and w.calls == [], err)
+
+
+def drop_checks(w):
+    """Giving up the shot being made, from the panel's two buttons."""
+    from importlib import import_module
+    V, J = import_module(PKG + ".mv_preview"), w.J
+    want = {}
+
+    def before(st, s):
+        live = V._LIVE[w.id]
+        how = want.pop((live["shot"], live["attempt"]), None)
+        if how:
+            V.ask(w.id, live["shot"], live["attempt"], how)
+            V.ask(w.id, live["shot"], live["attempt"], "again")  # a 2nd click
+
+    def seeds():
+        return {s["id"]: s["seed"] for s in J.load(w.id)["shots"]}
+    w.project(CUTS)
+    old, rev = seeds(), J.load(w.id)["revision"]
+    w.before = before
+    want.update({("s1", 1): "again", ("s1", 2): "again"})
+    out = w.render()
+    new, plan = seeds(), J.load(w.id)
+    check("Try a new seed makes the same shot again until it is kept",
+          w.made()[:4] == ["prompt 1"] * 3 + ["prompt 2"]
+          and len({st["seed"] for st in w.calls[:3]}) == 3
+          and out["made"] == ["s%d" % k for k in range(1, 9)]
+          and out["skipped"] == [], w.made())
+    check("the new seed is saved, the other shots keep theirs and the list "
+          "stays approved", new["s1"] == w.calls[2]["seed"] != old["s1"]
+          and {k for k in old if old[k] != new[k]} == {"s1"}
+          and plan["approved"] == plan["revision"] == rev + 2)
+    check("and every shot counts as done",
+          set(w.status().values()) == {"done"}, w.status())
+    check("each try has its own number", [e["attempt"] for e in w.events
+          if e.get("stage") == "render"] == list(range(1, 11)))
+
+    w.project(CUTS)
+    old = seeds()
+    want[("s2", 2)] = "skip"
+    out = w.render()
+    st = w.status()
+    check("Skip leaves the shot and what carries on from it, and goes on",
+          out["skipped"] == ["s2", "s3"] and "prompt 3" not in w.made()
+          and (st["s1"], st["s2"], st["s3"], st["s4"], st["s8"])
+          == ("done", "missing", "missing", "done", "done"), (out, st))
+    check("the note names them", out["notes"][0].startswith(
+        "Shots 2 and 3 skipped"), out["notes"])
+    p = J.load_progress(w.id)
+    check("a skipped shot is not an error", p["last_error"] is None
+          and p["running"] is None and seeds()["s2"] != old["s2"])
+    w.render()
+    check("the next Render makes just those", w.made()
+          == ["prompt 2", "prompt 3"] and set(w.status().values()) == {"done"})
+
+    was = J.load_progress(w.id)["shots"]["s4"]["take_made"]
+    want[("s4", 1)] = "skip"
+    w.render(["s4"])
+    check("skipping a new take keeps the old clip", w.status()["s4"] == "look"
+          and J.load_progress(w.id)["shots"]["s4"]["take_made"] == was)
+    w.before = lambda st, s: None
+    late = raises(ValueError, V.ask, w.id, "s4", 1, "skip")
+    V.begin(w.id, "s5", 2)
+    wrong = raises(ValueError, V.ask, w.id, "s5", 1, "skip")
+    other = raises(ValueError, V.ask, w.id, "s5", 2, "stop")
+    V.check(w.id)
+    V.end(w.id)
+    check("a late click, or one for another try, drops nothing",
+          late and wrong and other)
+
+    # the user changes the project while the shot is being made
+    w.project(CUTS)
+
+    def edit(st, s):
+        if st["user_prompt"] == "prompt 4":
+            plan = J.load(w.id)
+            plan["style"] = "changed meanwhile"
+            J.save(plan, plan["revision"])
+            V.ask(w.id, "s4", 1, "skip")
+    w.before = edit
+    w.render(["s4"])
+    w.before = lambda st, s: None
+    check("a change made meanwhile is kept",
+          J.load(w.id)["style"] == "changed meanwhile"
+          and J.load(w.id)["approved"] is None)
 
 
 def tree(folder):
@@ -754,7 +840,7 @@ def main(root):
     load = install(root)
     w = World(root, load)
     for part in (state_checks, render_checks, gate_checks, stale_checks,
-                 take_checks, stop_checks, clean_checks, upscale_checks,
+                 take_checks, stop_checks, drop_checks, clean_checks, upscale_checks,
                  change_checks):
         part(w)
     print()
