@@ -8,6 +8,14 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.1.1 - 2026-12-25
+
+Requires ComfyUI 0.34.0 or newer.
+
+**Fixed: H3 Music Video** kept the picture size, overlap and Geiru drop locked
+after the rendered videos were deleted. They can be changed again when none of
+the project's finished shots are left on disk.
+
 ## 1.1.0 - 2026-12-25
 
 Requires ComfyUI 0.34.0 or newer. Existing nodes, chains and settings work as

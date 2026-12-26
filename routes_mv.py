@@ -174,6 +174,8 @@ def project_view(pid, active=None):
                     lambda: mv_project.load_progress(pid)) or {}
     out = {"plan": plan, "progress": progress, "status": {}, "layout": [],
            "problems": [], "cost": None}
+    out["fixed"] = part("Looking for finished shots", True,
+                        lambda: mv_project.fixed(progress))
     if plan.get("shots"):
         def status():
             from . import mv_render

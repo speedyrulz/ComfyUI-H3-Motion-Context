@@ -1394,8 +1394,9 @@ A change that would cost finished shots, such as a new End, asks first. Put
 the old value back before you render again and the same shots fit again.
 Rendering in between clears away the videos of shots that left the list.
 
-Picture size, overlap and Geiru drop are fixed once a shot is rendered. Start
-a new project to change them.
+Picture size, overlap and Geiru drop are fixed once a shot is rendered. To
+change them, start a new project, or delete the project's folder in
+`output/Nexus/MusicVideo/` and refresh the page.
 
 ### The two audio models
 

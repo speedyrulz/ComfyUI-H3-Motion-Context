@@ -108,7 +108,7 @@ function fakes() {
   const layout = () => S.plan.shots.map((s, i) => ({ id: s.id, chain: "MusicVideo/x/r_" + s.id, clip: 1, kept: s.end - s.start,
     head: 8, sampled: s.end - s.start + 22, start: s.start, end: s.end, first: true, last_in_run: true, at: s.start - 8 }));
   const view = () => clone({
-    plan: S.plan, progress: { shots: S.made, last_error: S.last_error, running: S.running },
+    plan: S.plan, fixed: Object.keys(S.made).length > 0, progress: { shots: S.made, last_error: S.last_error, running: S.running },
     status: Object.fromEntries(S.plan.shots.map((s) => [s.id, S.made[s.id] ? S.stale[s.id] || "done" : "missing"])),
     layout: layout(), problems: [{ shot: null, text: "There is no second performer picture." },
       { shot: "s10", text: "This shot sings but does not show the singer." }],

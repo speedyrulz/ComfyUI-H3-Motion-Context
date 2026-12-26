@@ -204,6 +204,37 @@ def main():
     check("the same values written another way are not a change",
           raises(ValueError, P.save, q, q["revision"]) == "")
 
+    out = os.path.join(ROOT, "output")
+    folder = os.path.join(out, "Nexus", "MusicVideo", pid, "r_a")
+    os.makedirs(folder)
+    fp.get_output_directory = lambda: out
+    from mvproj_pkg import nexus_view as view
+    note = {"chain": "MusicVideo/%s/r_a" % pid, "clip": 1, "take": 1}
+    P.save_made(pid, "a", note)
+    files = [os.path.join(folder, "clip_00001.safetensors"),
+             view.clip_video(note["chain"], 1)]
+    for path in files:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").close()
+
+    def resize(width):
+        q = P.load(pid)
+        q["settings"]["width"] = width
+        return raises(ValueError, P.save, q, q["revision"])
+    check("a clip on disk locks the size", "cannot change" in resize(864))
+    fp.get_output_directory = lambda: os.path.join(ROOT, "unplugged")
+    check("so does one on a drive that is not there",
+          "cannot change" in resize(864))
+    fp.get_output_directory = lambda: out
+    os.remove(files[1])
+    check("the size is free again once the video is deleted",
+          resize(864) == "" and P.load(pid)["settings"]["width"] == 864)
+    P.save_made(pid, "b", {"clip": 1})
+    check("a note without a place still locks it",
+          "cannot change" in resize(640))
+    P.save_made(pid, "b", None)
+    check("and the size can be put back", resize(640) == "")
+
     threads = [threading.Thread(target=P.save_made,
                                 args=(pid, "s%d" % i, {"take": i}))
                for i in range(16)]

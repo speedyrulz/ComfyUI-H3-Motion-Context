@@ -226,6 +226,27 @@ def _renders(plan):
     return out
 
 
+def fixed(progress):
+    """Whether a finished clip still holds the project to its LOCKED settings.
+    Clips the user deleted do not. A note whose files cannot be looked for
+    counts as a clip."""
+    from . import nexus_view as view
+    for made in (progress.get("shots") or {}).values():
+        try:
+            chain, clip = made["chain"], int(made["clip"])
+            if not os.path.isdir(view.output_dir()):
+                return True
+            slot = os.path.join(view.output_dir(),
+                                *reg.chain_rel(chain).split("/"),
+                                "clip_%05d.safetensors" % clip)
+            if os.path.isfile(slot) and os.path.isfile(
+                    view.clip_video(chain, clip)):
+                return True
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            return True
+    return False
+
+
 def save(plan, based_on):
     """Writes a plan made from revision `based_on`. -> the plan as saved,
     with its new revision. The plan's own "revision" and "approved" are not
@@ -239,13 +260,14 @@ def save(plan, based_on):
         new = copy.deepcopy(plan)
         for shot in new.get("shots") or []:
             check_shot_id(shot.get("id"))
-        if load_progress(pid)["shots"]:
+        if fixed(load_progress(pid)):
             for key in LOCKED:
                 if _setting(new.get("settings"), key) != \
                         _setting(old.get("settings"), key):
                     raise ValueError(
                         "%s cannot change once a shot is made. Start a new "
-                        "project copy for other settings."
+                        "project copy for other settings, or delete this "
+                        "project's videos."
                         % key.replace("_", " ").capitalize())
         current = old.get("approved") == old["revision"]
         new.update(version=VERSION, id=pid, revision=old["revision"] + 1)
