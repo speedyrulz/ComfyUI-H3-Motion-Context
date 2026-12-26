@@ -798,6 +798,8 @@ def _render_one(plan_id, plan, progress, rows, row, graph, send, tag=""):
             "stem_hash": _stem_hash(plan, shot)}
 
     def tell(**fields):
+        if fields.get("stage") == "decode" and fields.get("state") == "done":
+            mv_preview.seal(plan_id)    # nothing more is sent before saving
         mv_preview.check(plan_id)
         send(**fields)
     result = pipe.make_clip(
@@ -829,8 +831,9 @@ def _new_seed(plan_id, plan, shot_id):
     """The same seed would give the clip that was just given up."""
     from . import mv_project
     seed = random.randrange(1, 2 ** 31)
-    next(s for s in plan["shots"] if s["id"] == shot_id)["seed"] = seed
-    saved = mv_project.reseed(plan_id, shot_id, seed)
+    shot = next(s for s in plan["shots"] if s["id"] == shot_id)
+    was, shot["seed"] = shot.get("seed"), seed
+    saved = mv_project.reseed(plan_id, shot_id, was, seed)
     if saved is not None and saved["revision"] == plan["revision"] + 1:
         plan["revision"] = saved["revision"]    # nobody else changed it
 
@@ -896,7 +899,7 @@ def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
             try:
                 tell(stage="render", state="live", note=label(rows, row["id"]))
                 result = _render_one(plan_id, plan, progress, rows, row, graph,
-                                     tell, tag)
+                                     tell, "%s-%d" % (tag, attempt))
             except mv_preview.Dropped:
                 again = mv_preview.asked(plan_id) == mv_preview.AGAIN
             finally:

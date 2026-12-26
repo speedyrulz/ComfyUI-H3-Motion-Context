@@ -277,15 +277,15 @@ def save(plan, based_on):
     return new
 
 
-def reseed(pid, shot_id, seed):
+def reseed(pid, shot_id, was, seed):
     """Gives a shot another seed, so it does not come out the same again. An
     approved list stays approved. -> the plan as saved, or None when the shot
-    is no longer in it."""
+    is gone or the user gave it another seed than `was` already."""
     with LOCK:
         plan = load(pid)
         shot = next((s for s in plan.get("shots") or []
                      if s.get("id") == shot_id), None)
-        if shot is None:
+        if shot is None or shot.get("seed") != was:
             return None
         shot["seed"] = seed
         current = plan.get("approved") == plan["revision"]

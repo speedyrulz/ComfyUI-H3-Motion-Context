@@ -485,7 +485,7 @@ function createPanel(node) {
     img.removeAttribute("src");
   }
   function onPreview({ detail }) {
-    if (removed || job?.kind !== "render" || !job.attempt || detail?.node_id !== `h3mv-${job.request_id}`) return;
+    if (removed || job?.kind !== "render" || !job.attempt || detail?.node_id !== `h3mv-${job.request_id}-${job.attempt}`) return;
     renderLive();                        // a new shot starts empty
     live.step = detail.step || 0;
     live.total = detail.total || 0;

@@ -1372,7 +1372,8 @@ button.
 
 With [KJNodes](https://github.com/kijai/ComfyUI-KJNodes) installed, the Render
 and Shot list steps show the shot being rendered as a moving picture, new after
-every step. It has no sound, and the first steps are blurry.
+every step. It has no sound, and the first steps are blurry. The
+picture only reaches the browser tab that started the render.
 
 - **Try a new seed** gives the shot up and starts it again at once.
 - **Skip this shot** goes on with the next one. Shots that carry on from it

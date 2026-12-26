@@ -522,7 +522,7 @@ async function scenario() {
     // ---- reload in the middle of a render ------------------------------------------------
     // ---- the live preview, and giving the shot up ----
     const liveOn = () => !$("[data-live]").hidden;
-    const tag = "h3mv-" + jobOf(0).request_id;
+    const tag = "h3mv-" + jobOf(0).request_id + "-3";
     const jpeg = btoa("not really a picture");
     await click('.step[data-step="render"]');
     check("a server that names no attempt gets no live strip", !liveOn());
@@ -560,6 +560,8 @@ async function scenario() {
     await wait(100);
     check("the next try starts empty", film.hidden && !film.getAttribute("src") && !$('[data-act="live-skip"]').disabled
       && !/Step 3/.test($("[data-livestep]").innerText));
+    S.emit("kj_preview_override", { node_id: tag, step: 8, total: 8, image: jpeg, mime: "image/jpeg" });
+    check("a late picture of the try before is not shown", $("[data-liveimg]").hidden && !/Step 8/.test($("[data-livestep]").innerText));
     S.dropFails = true;
     await click('[data-act="live-skip"]');
     await wait(100);

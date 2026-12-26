@@ -150,6 +150,7 @@ class World:
         self.after = lambda st, s: None
         self.frames = None                  # writes the clip's video
         self.P.make_clip = self.make_clip
+        self.saving = lambda st, s: None
 
     def project(self, cuts, settings=None, start=0, stem=True, **song):
         """cuts: [(start frame, "cut" | "continue", more fields)]."""
@@ -215,6 +216,8 @@ class World:
             raise FileNotFoundError("no clip before")
         drop = 17 if s["geiru"] else 0
         send(stage="sample", state="live", note="1 of 8", total=8)
+        send(stage="decode", state="done")
+        self.saving(st, s)
         kept = s["frames"] - hold - (0 if tr["last"] else drop)
         with tempfile.TemporaryDirectory(dir=self.root) as work:
             lat = os.path.join(work, "clip_%05d.safetensors" % clip)
@@ -664,6 +667,29 @@ def drop_checks(w):
     V.end(w.id)
     check("a late click, or one for another try, drops nothing",
           late and wrong and other)
+
+    # the clip is made and being saved
+    w.project(CUTS)
+    got = []
+    w.saving = lambda st, s: got.append(raises(
+        ValueError, V.ask, w.id, "s4", 1, "again"))
+    out = w.render(["s4"])
+    w.saving = lambda st, s: None
+    check("a click while the clip is being saved is told it is too late",
+          got and got[0] and out["made"] == ["s4"]
+          and w.status()["s4"] == "done", got)
+
+    # a seed of the user's own, saved while the shot is being made
+    w.project(CUTS)
+
+    def own(st, s):
+        plan = J.load(w.id)
+        next(x for x in plan["shots"] if x["id"] == "s4")["seed"] = 777
+        J.save(plan, plan["revision"])
+        V.ask(w.id, "s4", 1, "skip")
+    w.before = own
+    w.render(["s4"])
+    check("a seed the user set meanwhile stays", seeds()["s4"] == 777)
 
     # the user changes the project while the shot is being made
     w.project(CUTS)

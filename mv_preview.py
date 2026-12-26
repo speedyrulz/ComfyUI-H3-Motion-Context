@@ -68,6 +68,18 @@ def check(pid):
         raise Dropped()
 
 
+def seal(pid):
+    """The clip is made and is about to be saved: the last look at the
+    panel's choice. From here on a click is told it came too late."""
+    with _LOCK:
+        live = _LIVE.get(pid)
+        if live is None:
+            return
+        if live["how"]:
+            raise Dropped()
+        live["attempt"] = None
+
+
 # ---------------------------------------------------------------------------
 # the sampling model
 # ---------------------------------------------------------------------------
