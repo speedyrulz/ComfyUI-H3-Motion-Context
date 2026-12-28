@@ -277,11 +277,13 @@ def _render(pid, shots, revision, graph, send, ctx):
 COST = {"shots": 0}
 module("mvnode_pkg.mv_render", render=_render,
        recut=lambda old, new, progress: COST["shots"],
-       upscale=lambda pid, graph, uid, send, ctx=None: CALLS.append(
-           ("upscale", pid, uid, ctx["request_id"])) or {"clips": 2},
+       upscale=lambda pid, graph, uid, send, ctx=None, shots=None,
+       revision=None: CALLS.append(("upscale", pid, uid, ctx["request_id"],
+                                    shots, revision)) or {"clips": 2},
        status=lambda plan, progress: {"s1": "done", "s2": "missing"})
 module("mvnode_pkg.mv_movie", build=lambda pid, up, send: CALLS.append(
-    ("movie", pid, up)) or {"path": "C:/secret/x.mp4", "filename": "x.mp4"})
+    ("movie", pid, up)) or {"path": "C:/secret/x.mp4", "filename": "x.mp4"},
+       upscales=lambda plan, progress: {"s1": "mark"})
 
 import mvnode_pkg.mv_node as N               # noqa: E402
 
@@ -513,8 +515,15 @@ def node_checks():
     RENDER["raise"] = None
 
     run("upscale")
-    check("upscale gets the graph node and the panel",
-          of("upscale") == [("upscale", "p-000001", "9", "r1")], of("upscale"))
+    check("upscale gets the graph node and the panel, and does every shot",
+          of("upscale") == [("upscale", "p-000001", "9", "r1", "all", None)],
+          of("upscale"))
+    run("upscale", shots=["s1"], revision=3)
+    check("or the shots it is given",
+          of("upscale")[-1][-2:] == (["s1"], 3), of("upscale"))
+    run("upscale", shots=[], revision=3)
+    check("an empty list is not every shot",
+          of("upscale")[-1][-2] == [], of("upscale"))
     run("movie", upscaled=True)
     check("movie: the server's own path is not sent to the browser",
           of("movie") == [("movie", "p-000001", True)]
@@ -771,6 +780,11 @@ async def route_checks():
               status == 409 and P.plans["v-111111"]["approved"] is None, got)
         status, got = await post("approve", {"id": "v-111111", "revision": 5})
         check("approve", status == 200 and got["plan"]["approved"] == 5, got)
+
+        status, got = await get("project?id=v-111111")
+        check("the panel is not told about upscales", "upscaled" not in got)
+        status, got = await get("project?id=v-111111&upscaled=1")
+        check("a program that asks is", got["upscaled"] == {"s1": "mark"}, got)
 
         CALLS.clear()
         status, got = await post("rebuild", {"id": "v-111111", "revision": 5})

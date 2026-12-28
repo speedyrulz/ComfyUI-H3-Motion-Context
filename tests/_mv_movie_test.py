@@ -242,6 +242,39 @@ def frame_checks(w):
     w.fast = "24"
 
 
+def list_checks(w):
+    """Upscaling by a list of shots, as two servers share the work."""
+    J, R = w.J, w.R
+    plan = J.load(w.id)
+
+    def marks():
+        return w.M.upscales(J.load(w.id), J.load_progress(w.id))
+
+    def some(*shots):
+        return R.upscale(w.id, shots=list(shots), revision=plan["revision"])
+    was = marks()
+    check("every upscaled shot has a mark, and it stays",
+          None not in was.values() and len(set(was.values())) == len(was)
+          and marks() == was, was)
+    some("s1")
+    now = marks()
+    check("an upscale made again has another mark, and the shot that was "
+          "refined onto the old one has none", now["s1"] not in (None, was["s1"])
+          and now["s2"] is None and all(now[k] == was[k] for k in was
+                                        if k not in ("s1", "s2")), now)
+    said = raises(ValueError, some, "s3")
+    check("a shot waits for the upscale it carries on from",
+          "Shot 3 carries on from Shot 2, which has to be upscaled first"
+          in said and marks() == now, said)
+    some("s2")
+    some("s3")
+    check("one after the other they are whole again",
+          None not in marks().values(), marks())
+    movie_check(w, "upscaled shot by shot", True)
+    check("a project without a shot list has none",
+          w.M.upscales(dict(plan, shots=[]), J.load_progress(w.id)) == {})
+
+
 def refuse_checks(w):
     J, R = w.J, w.R
     folder = os.path.join(R.project_dir(w.id), "movie")
@@ -277,6 +310,7 @@ def refuse_checks(w):
     check("an upscale onto a clip that was redone is refused",
           "Shot 2 not upscaled" in err, err)
     w.R.upscale(w.id)
+    list_checks(w)
 
     before = sorted(os.listdir(folder))
     w.change(lambda p: w.shot(p, "s4").update(prompt="brighter 4"))

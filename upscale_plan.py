@@ -290,11 +290,20 @@ def read_json(path):
         return {}
 
 
-def write_json(path, data):
+def write_json(path, data, tries=5):
+    """The replace is tried again for a moment when Windows says the file is
+    in use: a second server may be reading it."""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(data, handle, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
 
 
 # ===========================================================================
