@@ -633,6 +633,19 @@ def _check_shots(plan, rows, todo):
     models.preflight(models.adapt(st), need_audio_vae=True)
 
 
+def _named(rows, shots):
+    """The shot ids in a job's own list, checked against the shot list."""
+    if not isinstance(shots, (list, tuple)):
+        raise ValueError("[Music Video] Unknown choice of shots.")
+    ids = {str(s) for s in shots}
+    gone = ids - {r["id"] for r in rows}
+    if gone or not ids:
+        raise ValueError("[Music Video] That shot is not in the list any "
+                         "more. Reload the shot list." if gone else
+                         "[Music Video] No shot was picked.")
+    return ids
+
+
 def pick_rows(rows, now, shots):
     """The rows a job makes, in order. A continuation of a shot that is made
     again has to be made again too, for "all" and "changed"."""
@@ -644,14 +657,7 @@ def pick_rows(rows, now, shots):
             if again:
                 todo.append(r)
         return todo
-    if not isinstance(shots, (list, tuple)):
-        raise ValueError("[Music Video] Unknown choice of shots.")
-    ids = {str(s) for s in shots}
-    gone = ids - {r["id"] for r in rows}
-    if gone or not ids:
-        raise ValueError("[Music Video] That shot is not in the list any "
-                         "more. Reload the shot list." if gone else
-                         "[Music Video] No shot was picked.")
+    ids = _named(rows, shots)
     before = None
     for r in rows:
         if r["id"] in ids and not r["first"] and before not in ids \
@@ -960,19 +966,50 @@ class _job:
 # upscale
 # ---------------------------------------------------------------------------
 
-def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None):
-    """Upscale every finished shot, in order within each run. Chain Upscale
-    itself skips what is already current. Shots that are not finished, and
-    so the rest of their run, are left out and named in the answer."""
+def _pick_upscales(rows, now, shots):
+    """The rows an upscale job does, in order: every finished shot, or the
+    shots in a list. A shot is refined onto the upscale of the one it carries
+    on from, so that one has to be there or in the list too."""
+    if shots == "all":
+        return [r for r in rows if now[r["id"]][0] in USABLE]
+    from . import mv_movie
+    ids, before = _named(rows, shots), None
+    for r in rows:
+        if r["id"] in ids:
+            if now[r["id"]][0] not in USABLE:
+                raise ValueError("[Music Video] %s is not finished. Render "
+                                 "it first." % label(rows, r["id"]))
+            if not r["first"] and before["id"] not in ids and \
+                    mv_movie.upscaled(before, now[before["id"]][1]) is None:
+                raise ValueError(
+                    "[Music Video] %s carries on from %s, which has to be "
+                    "upscaled first." % (label(rows, r["id"]),
+                                         label(rows, before["id"])))
+        before = r
+    return [r for r in rows if r["id"] in ids]
+
+
+def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None,
+            shots="all", revision=None):
+    """Upscale the finished shots, in order within each run. Chain Upscale
+    itself skips what is already current. shots: "all", where shots that are
+    not finished, and so the rest of their run, are left out and named in the
+    answer; or a list of shot ids, so that two servers with a graphics card
+    each can share the work. A list is part of a bigger job, so the project
+    has to be the one that job was started with (revision)."""
     from . import mv_project
     from . import nexus_pipeline as pipe
     plan = copy.deepcopy(mv_project.load(plan_id))
+    if shots != "all" and plan.get("revision") != revision:
+        raise ValueError("[Music Video] The project was changed after this "
+                         "was queued. Start the upscale again.")
     rows = rows_of(plan)
     progress = mv_project.load_progress(plan_id)
     now = current(plan, progress, rows)
-    shots = {s["id"]: s for s in plan["shots"]}
-    todo = [r for r in rows if now[r["id"]][0] in USABLE]
-    skipped = [r["id"] for r in rows if now[r["id"]][0] not in USABLE]
+    todo = _pick_upscales(rows, now, shots)
+    skipped = [r["id"] for r in rows if now[r["id"]][0] not in USABLE] \
+        if shots == "all" else []
+    by_id = {s["id"]: s for s in plan["shots"]}
     if not todo:
         raise ValueError("[Music Video] No shot is finished yet, so there is "
                          "nothing to upscale.")
@@ -987,7 +1024,7 @@ def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None):
             _own_chain(plan_id, row["chain"])
             tell(stage="upscale", state="live", note=label(rows, row["id"]))
             result = pipe.run_upscale(
-                state_for(plan, row, shots[row["id"]], rows), graph=graph,
+                state_for(plan, row, by_id[row["id"]], rows), graph=graph,
                 unique_id=unique_id, clip=row["clip"], send=tell)
             done.append(row["id"])
             tell(stage="shot", state="done", note=label(rows, row["id"]),

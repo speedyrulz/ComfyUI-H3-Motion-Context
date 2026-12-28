@@ -811,6 +811,26 @@ def upscale_checks(w):
                           ("r_s6", 1, "7", False)]
           and out["skipped"] == ["s2", "s3", "s5", "s7", "s8"]
           and "Shots 2, 3, 5, 7 and 8" in out["notes"][0], (seen, out))
+    revision = w.J.load(w.id)["revision"]
+
+    def some(shots, **kw):
+        del seen[:]
+        return w.R.upscale(w.id, {"g": 1}, "7", shots=shots,
+                           **dict({"revision": revision}, **kw))
+    out = some(["s6", "s1"])
+    check("a list: only those shots, in the list's order, and no word about "
+          "the others", [s[0] for s in seen] == ["r_s1", "r_s6"]
+          and out["made"] == ["s1", "s6"] and out["of"] == 2
+          and out["skipped"] == [] and out["notes"] == [], (seen, out))
+    for shots, more, word in ((["s2"], {}, "Shot 2 is not finished"),
+                              (["zz"], {}, "not in the list any more"),
+                              ([], {}, "No shot was picked"),
+                              ("changed", {}, "Unknown choice"),
+                              (["s1"], {"revision": revision - 1}, "changed"),
+                              (["s1"], {"revision": None}, "changed")):
+        said = raises(ValueError, some, shots, **more)
+        check("a list is refused before anything runs: %s %s" % (shots, more),
+              word in said and not seen, said)
 
 
 def change_checks(w):

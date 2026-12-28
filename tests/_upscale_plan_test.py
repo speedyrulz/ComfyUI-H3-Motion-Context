@@ -210,6 +210,26 @@ def test_json_roundtrip():
         assert plan.read_json(p) == {"a": [1, 2]}
         assert not os.path.exists(p + ".tmp")
         assert plan.stamp(p) and plan.stamp(p + "x") is None
+        # Windows, while another program reads the file
+        real, left = os.replace, [2]
+
+        def busy(a, b):
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError("in use")
+            real(a, b)
+        os.replace = busy
+        try:
+            plan.write_json(p, {"a": 3})
+            assert plan.read_json(p) == {"a": 3} and left == [0]
+            left[0] = 99
+            try:
+                plan.write_json(p, {"a": 4})
+                assert False, "should have given up"
+            except PermissionError:
+                assert plan.read_json(p) == {"a": 3}
+        finally:
+            os.replace = real
 
 
 def write_header(path, header):

@@ -94,7 +94,7 @@ def _runs(rows):
     return runs
 
 
-def _upscaled(row, made):
+def upscaled(row, made):
     """(video, frames at 24 fps, 1 or 2) of a shot's upscale, or None when
     there is none, or it was made from another take or another clip before
     it."""
@@ -116,9 +116,26 @@ def _upscaled(row, made):
     return video, int(m["frames"]), 2 if m.get("fps") == 2 * FPS else 1
 
 
+def upscales(plan, progress):
+    """{shot id: a mark, or None}. None means that the shot is not finished,
+    not upscaled, or changed since. The mark is another one when the upscale
+    was made again: it is the stamp of Chain Upscale's record, which is
+    written last. Settings are not compared: only Chain Upscale knows which of
+    them make a clip out of date."""
+    from . import mv_shots
+    rows, out = mv_shots.layout(plan), {}
+    now = mv_render.current(plan, progress, rows)
+    for r in rows:
+        state, made = now[r["id"]]
+        got = upscaled(r, made) if state in mv_render.USABLE else None
+        out[r["id"]] = None if got is None else plan_of.stamp(os.path.join(
+            os.path.dirname(got[0]), "manifest.json"))
+    return out
+
+
 def up_pieces(rows, made, hold, drop):
     """(pieces, 1 or 2 for 48 fps) of the upscaled movie."""
-    found = {r["id"]: _upscaled(r, made[r["id"]]) for r in rows}
+    found = {r["id"]: upscaled(r, made[r["id"]]) for r in rows}
     none = [k for k, v in found.items() if v is None]
     if none:
         raise ValueError("[Music Video] %s not upscaled, or changed since. "

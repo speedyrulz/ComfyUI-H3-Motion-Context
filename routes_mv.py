@@ -154,9 +154,11 @@ def model_cards():
     return out
 
 
-def project_view(pid, active=None):
+def project_view(pid, active=None, upscaled=False):
     """Everything the panel draws for one project. A part that fails says so
-    in "trouble" and the rest still loads."""
+    in "trouble" and the rest still loads. upscaled: also which shots have an
+    upscale (mv_movie.upscales), for a program that shares an upscale between
+    servers; that it is there says that this version takes a list of shots."""
     from . import mv_project
     plan = mv_project.load(project_id(pid))
     plan.pop("undo", None)      # what edits put back; the panel has no use
@@ -199,6 +201,11 @@ def project_view(pid, active=None):
                     for text in mv_prompts.check(plan, s)]
         out["problems"] = list(out["problems"]) + part(
             "Checking your prompts", [], own_prompts)
+    if upscaled:
+        def upscales():
+            from . import mv_movie
+            return mv_movie.upscales(plan, progress)
+        out["upscaled"] = part("Checking the upscaled shots", {}, upscales)
     out["models"] = part("Looking for the audio models", [], model_cards)
     out["movies"] = movies(pid)
     out["active"] = active
@@ -590,7 +597,8 @@ def register_mv_routes():
             pid = project_id(request.rel_url.query.get("id"))
         except ValueError as e:
             return bad(e)
-        return await answer(project_view, pid, queued_job(queue(), pid))
+        return await answer(project_view, pid, queued_job(queue(), pid),
+                            request.rel_url.query.get("upscaled") == "1")
 
     @routes.get(PREFIX + "/models")
     async def _models(request):

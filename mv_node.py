@@ -534,7 +534,10 @@ class MiniMaxH3MusicVideo:
         ctx = {"io_id": io_id, "unique_id": unique_id, "prompt_id": prompt_id,
                "request_id": job.get("request_id")}
         if kind == "upscale":
-            return mv_render.upscale(pid, prompt, unique_id, report, ctx=ctx)
+            shots = job.get("shots")
+            return mv_render.upscale(pid, prompt, unique_id, report, ctx=ctx,
+                                     shots="all" if shots is None else shots,
+                                     revision=job.get("revision"))
         shots = job.get("shots") or "all"
         if not isinstance(shots, list) and shots not in ("all", "changed"):
             raise ValueError("[Music Video] Unknown choice of shots.")
