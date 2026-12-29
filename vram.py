@@ -32,6 +32,8 @@ UNLOAD_ALL = 1e32     # the same, for a model's own partially_unload
 # The panel's two settings. "" is the main card; otherwise the card's UUID as
 # text. Never its number: numbers change with ComfyUI's start flags.
 GPU_KEYS = ("text_encoder_gpu", "vae_gpu")
+MAIN = 0              # ComfyUI's main card is the first one it sees. Not the
+                      # current device: that is another one inside on_card
 _CARDS = [None]       # read once: the cards do not change while ComfyUI runs
 _UNKNOWN = set()      # saved cards that are not there, each said once
 
@@ -52,7 +54,7 @@ def _scan():
         import torch
         if not torch.cuda.is_available():
             return []
-        main = torch.cuda.current_device()
+        main = MAIN
         found = []
         for i in range(torch.cuda.device_count()):
             p = torch.cuda.get_device_properties(i)
@@ -101,12 +103,7 @@ def elsewhere(device):
     index = getattr(device, "index", None)
     if index is None or getattr(device, "type", None) in ("cpu", "mps"):
         return False
-    try:
-        import comfy.model_management as mm
-        main = mm.get_torch_device()
-        return index != (getattr(main, "index", None) or 0)
-    except Exception:
-        return False
+    return index != MAIN
 
 
 @contextlib.contextmanager
