@@ -751,6 +751,14 @@ async function scenario() {
     check("each GPU has a chip with its state", $$(".chip.gpu").map((c) => c.innerText.split(" · ").pop()).join() === "ready,ready,cannot be used,offline,busy", $$(".chip.gpu").map((c) => c.innerText));
     check("and why it cannot be used is there to read", /Old PC: has another version "<b id=why>old<\/b>"/.test(inView()), inView());
     check("names and reasons from other computers are text, not HTML", !window.XSS && !root.querySelector("#why") && inView().includes(evil), inView());
+    const kept = S.gpus;
+    S.gpus = { ...kept, gpus: [master, { id: "w5", name: "Loft", type: "remote", state: "ready", why: "It cannot upscale: the upscale model is not there" }] };
+    await click('[data-act="gpus-refresh"]');
+    await wait(100);
+    check("a ready GPU that cannot upscale says so", /Loft: It cannot upscale: the upscale model is not there/.test(inView()), inView());
+    S.gpus = kept;
+    await click('[data-act="gpus-refresh"]');
+    await wait(100);
     let gpuAsked = gpuGets();
     S.emit("reconnected", {});
     await wait(300);
@@ -914,6 +922,13 @@ async function scenario() {
       && cards().every((c) => c.querySelector(".screen").hidden && c.querySelector("[data-livebtns]").hidden
         && c.querySelector("[data-livebar]").classList.contains("busy")) && /Upscaling/.test(cards()[0].innerText), cards().map((c) => c.innerText));
     check("and marks the shots it works on", marked().length === 2 && /Upscaling/.test(marked()[1].innerText) && !window.XSS, marked().map((m) => m.innerText));
+    tell({ done: 2, gpus: 2, n: 4, of: 6, shot: null, gpu: null, stage: "upscale", running: [], note: "Waiting: Attic is busy with other work." }, "upscale");
+    await wait(50);
+    check("a job that waits for a GPU says so, with no cards", !cards().length
+      && /2 of 6 done\. Waiting: Attic is busy with other work\.$/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    tell({ done: 2, gpus: 2, n: 4, of: 6, shot: ids[1], gpu: "Attic", stage: "upscale", running: [
+      { shot: ids[1], attempt: null, gpu: "Attic", stage: "load", note: "Loading models", preview: false }] }, "upscale");
+    await wait(50);
     check("its bar counts finished shots", /Upscaling · 2 of 6 done, 2 GPUs working$/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
     await end("upscale");
     URL.createObjectURL = make;

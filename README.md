@@ -1463,8 +1463,12 @@ makes shots for it, one for each graphics card.
   saved. Such a run is made one shot after the other, so a song with few cuts
   gains little from more cards.
 - Upscaling follows the same rule.
-- Each running shot has its own card with its picture, **Try a new seed** and
-  **Skip this shot**. The time left is a rough guess.
+- While rendering, each running shot has its own card with its picture, **Try a
+  new seed** and **Skip this shot**. The time left is a rough guess.
+- **Keep upscaled frames** only works for shots upscaled on this PC. Workers send
+  back the finished video, not its single pictures.
+- If your workflow has another pack's node that guards the upscale, the whole
+  upscale stays on this PC.
 - If the master is switched off in the Distributed panel, the workers make the
   shots. Shots upscaled before version 1.4.0, and shots where only the video
   settings changed (codec, quality, 48 fps, sharpening), are still handled on
@@ -1474,10 +1478,11 @@ makes shots for it, one for each graphics card.
 
 Your song, the vocals, the cast pictures and the clips it needs to carry on from
 or to upscale are sent to the worker. It keeps copies in its
-`output/Nexus/_worker` and `input/h3_music_video/worker` folders; those in
-`_worker` are deleted when they have not been used for 7 days. Use only computers
-and cloud services you trust with your files. An `http://` address does not hide
-files on their way.
+`output/Nexus/_worker` and `input/h3_music_video/worker` folders. Copies that were
+not used for 7 days are deleted, but only when that worker is sent its next shot.
+Delete both folders yourself on a worker you stop using. Use only computers and
+cloud services you trust with your files. An `http://` address does not hide files
+on their way.
 
 **Stop, and when something goes wrong**
 

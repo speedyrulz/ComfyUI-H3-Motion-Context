@@ -1248,6 +1248,7 @@ class _Upscale(_Job):
             if clip > 1:
                 parcel.keep("prev_latent", plan_of.clip_latent(root, clip - 1))
             parcel.stamps = self._stamps(row, root)
+            parcel.there = plan_of.stamp(self._paths(row)[1])
             entry = _picked(chain, clip)[1] or {}
         parcel.set_state(self.state(row))
         parcel.seed = parcel.job["seed"] = seed
@@ -1260,7 +1261,8 @@ class _Upscale(_Job):
     def store(self, row, parcel, files, result, gpu):
         """Called with the farm's lock held. The stamps of a clip's files
         differ from PC to PC, so the manifest gets the ones of this PC's
-        files, but only if those are still the files that were sent."""
+        files, but only if those are still the files that were sent, and
+        nobody else upscaled the clip meanwhile."""
         from . import mv_farm
         from . import upscale_pass as up
         clip = row["clip"]
@@ -1299,7 +1301,8 @@ class _Upscale(_Job):
         folder = os.path.dirname(path)
         target = plan_of.clip_video(root, clip, ext[1:])
         with up._SOURCE_LOCK, view._LOCK:
-            if self._stamps(row, root) != parcel.stamps:
+            if self._stamps(row, root) != parcel.stamps \
+                    or plan_of.stamp(path) != parcel.there:
                 raise mv_farm.Changed()
             old = plan_of.clip_video(root, clip)
             # puts every file back when one cannot be replaced

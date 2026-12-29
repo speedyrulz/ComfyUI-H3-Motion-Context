@@ -425,11 +425,13 @@ function createPanel(node) {
     if (job.shared && detail.stage === "shot" && ["done", "dropped"].includes(detail.state)) (job.gone ||= new Set()).add(tryOf(detail));
     // an event sent late by another GPU does not bring a finished one back
     const now = list.filter((e) => !job.gone?.has(tryOf(e)));
-    if (now.length || job.shared) job.running = now;
+    // no shot in the event: the job waits for a GPU, and the note says for which
+    job.idle = detail.shot === null && !now.length ? detail.note || "" : "";
+    if (now.length || job.shared || job.idle) job.running = now;
   }
   // "3 of 24 done, 2 GPUs working"
   const tally = () => (job?.shared && job.of && job.done != null
-    ? `${job.done} of ${job.of} done${job.gpus ? `, ${many(job.gpus, "GPU")} working` : ""}` : "");
+    ? `${job.done} of ${job.of} done${job.idle ? `. ${job.idle}` : job.gpus ? `, ${many(job.gpus, "GPU")} working` : ""}` : "");
 
   // ---------------------------------------------------------------- queueing
   function pathOf(graph, prefix, seenGraphs) {
@@ -1122,7 +1124,7 @@ function createPanel(node) {
         <button class="btn sm" data-act="gpus-refresh" title="Ask every GPU again"${farm.busy ? " disabled" : ""}>Refresh</button>
         ${farm.busy ? '<span class="dim small">Checking...</span>' : ""}<span class="sp"></span>
         <span class="seg" role="group" aria-label="Which GPUs make the shots">${side("all", "All GPUs", "Render and upscale share the shots between the GPUs")}${side("this", "Only this one", "Only this ComfyUI renders and upscales")}</span></div>
-      ${list.filter((g) => g.state !== "ready" && g.why).map((g) => `<p class="small why ${g.state === "out" ? "warn" : "dim"}">${esc(g.name)}: ${esc(g.why)}</p>`).join("")}`;
+      ${list.filter((g) => g.why).map((g) => `<p class="small why ${g.state === "out" ? "warn" : "dim"}">${esc(g.name)}: ${esc(g.why)}</p>`).join("")}`;
   }
   function renderView() {
     if (!shots().length) return emptyView("There is nothing to render yet.", "go:song", "Open Song");

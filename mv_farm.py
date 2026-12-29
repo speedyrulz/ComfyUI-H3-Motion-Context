@@ -156,7 +156,7 @@ class Client:
         if port:
             host += ":%d" % port
         self.base = urllib.parse.urlunsplit(
-            (parts.scheme, host, parts.path.rstrip("/"), "", ""))
+            (parts.scheme, host, parts.path.rstrip("/") + "/api", "", ""))
         self.head = {"User-Agent": "h3-music-video"}
         if parts.username is not None or parts.password is not None:
             login = "%s:%s" % (urllib.parse.unquote(parts.username or ""),

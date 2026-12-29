@@ -1061,6 +1061,23 @@ def upscale_checks(m, a, b):
           and x["source"] == m.plan_of.stamp(m.R._slot(chain, clip)),
           (log, out))
 
+    # somebody else upscales the same clip meanwhile, on a server that
+    # shares the folders
+    m.change(lambda p: p["settings"].update(upscale_steps=4))
+    a.reset()
+    a.set(hold=["prompt 4"])
+
+    def other(e):
+        m.plan_of.write_json(os.path.join(
+            m.plan_of.clip_dir(root, clip), "manifest.json"),
+            dict(manifest(m, "s4")[2], elsewhere=True))
+        a.set(hold=[])
+    on(m, starts("s4"), other)
+    m.job("upscale", shots=["s4"])
+    log = [e for e in a.set()["log"] if e[0] == "start"]
+    check("an upscale finished elsewhere meanwhile is not replaced by the "
+          "late one", len(log) == 2, log)
+
     # a result that is not what was asked for
     m.change(lambda p: p["settings"].update(upscale_steps=6))
     a.reset()

@@ -350,7 +350,10 @@ def serve(root):
 
     async def main():
         app = web.Application(client_max_size=100 << 20)
+        # as ComfyUI does; the old addresses are for the test itself
         app.add_routes(routes)
+        app.add_routes([web.route(r.method, "/api" + r.path, r.handler)
+                        for r in routes])
         runner = web.AppRunner(app, shutdown_timeout=0.1)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
