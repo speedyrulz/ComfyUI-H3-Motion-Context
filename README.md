@@ -1495,9 +1495,10 @@ does one or the other: a worker on a card that holds them is left out.
      shows how. Runpod Serverless workers are not used for Music Video.
 3. Give every worker the **same version of this pack** and the **same models**:
    H3, text encoder, both VAEs, your LoRAs and, for upscaling, the upscale and
-   smoothing models. If you use speed patches from other node packs, install
-   those packs too. For the live picture a worker needs KJNodes. A worker does
-   not need ComfyUI-Distributed itself.
+   smoothing models. H3 and the text encoder can be another quant: see "Another
+   quant on a worker" below. If you use speed patches from other node packs,
+   install those packs too. For the live picture a worker needs KJNodes. A worker
+   does not need ComfyUI-Distributed itself.
 4. Open the **Render** step. The **GPUs** row shows each card as *ready*, *busy*,
    *offline* or *cannot be used*, with the reason. **Refresh** asks again. **All
    GPUs** or **Only this one** says whether the workers are used; your browser
@@ -1520,6 +1521,24 @@ does one or the other: a worker on a card that holds them is left out.
   shots. Shots upscaled before version 1.4.0, and shots where only the video
   settings changed (codec, quality, 48 fps, sharpening), are still handled on
   this PC.
+
+**Another quant on a worker**
+
+Is one card smaller than the other? A worker can use its own H3 model and its own
+text encoder, such as a GGUF or fp8 file that fits its card.
+
+- Put the files in that worker's model folders. Then open **Settings**: under the
+  models, each worker has its own **Video model** and **Text encoder**. *Same as
+  this PC* uses the project's file.
+- Pick another quant of the **same** model. A different finetune would make shots
+  look different. Two quants differ slightly in look too.
+- The VAEs, LoRAs, upscale and smoothing models must still be the same files.
+- A shot that carries on stays with a card that has the same H3 model as the shot
+  before it, so a run does not change its look halfway. It waits for such a card
+  while that card makes another shot. If no such card can be used, or it is busy
+  with other work, another card makes the shot. The same goes for upscales with
+  the refine pass.
+- Changing these files never makes a finished shot count as changed.
 
 **What is copied to a worker**
 

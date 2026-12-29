@@ -13,6 +13,13 @@ one before it is finished and recorded. Runs do not wait for each other. A
 free GPU gets the next shot of the run with the most frames left, so that no
 long run is left over at the end.
 
+A worker can have a video model and a text encoder of its own (the project's
+gpu_models): another quant of the same model, for a smaller card. Only what
+is sent to that worker, and what it is checked for, has these names in it.
+What counts as finished is about the project's settings alone, so such a shot
+is as current as any other. A shot that carries on from another stays on the
+model that one was made with; see Farm._fits for when it does not.
+
 The master makes its shots in the prompt's own thread with the same code as
 ever. Each worker has a thread here that sends a shot's files, queues it,
 asks how it is doing, and fetches the result (mv_worker.py is the other end).
@@ -323,6 +330,42 @@ ROUTE = "/h3_motion_context/music_video/worker/"
 
 
 # ---------------------------------------------------------------------------
+# a worker's own video model and text encoder
+# ---------------------------------------------------------------------------
+
+# the settings a worker can have a value of its own for -> what
+# mv_worker.weights calls the file
+OWN = {"model_file": "model", "clip_file": "text encoder"}
+
+
+def own_files(settings, worker):
+    """{setting: file} of what the project sets for this worker alone."""
+    every = (settings or {}).get("gpu_models")
+    entry = every.get(str(worker)) if isinstance(every, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    return {k: entry[k].strip() for k in OWN
+            if isinstance(entry.get(k), str) and entry[k].strip()}
+
+
+def with_own(st, own):
+    """The state with a worker's own files in it. How its model is loaded
+    goes by that file's ending, not by the kind of the project's."""
+    from . import nexus_registry as reg
+    st = dict(st, **own)
+    if "model_file" in own:
+        st["source_type"] = reg.SOURCE_GGUF if own["model_file"].lower() \
+            .endswith(".gguf") else reg.SOURCE_DIFFUSION
+    return st
+
+
+def video_model(weights):
+    """(name, size) of the video model in an answer of mv_worker.weights, or
+    None: an upscale without refine uses none."""
+    return next(((w[1], w[2]) for w in weights or [] if w[0] == "model"),
+                None)
+
+
+# ---------------------------------------------------------------------------
 # which GPUs there are, and whether they can be used
 # ---------------------------------------------------------------------------
 
@@ -363,14 +406,18 @@ def _names(workers):
     return out
 
 
-def needs(st, kind):
-    """What a job wants of every GPU, as this PC has it."""
-    st = mv_worker.known(st)
+def needs(st, kind, own=None):
+    """What a job wants of every GPU, as this PC has it. own: a worker's own
+    files (own_files). Whether one of those is the right one cannot be seen
+    from here, also when this PC has a file of that name: only that it is
+    there."""
+    st = with_own(mv_worker.known(st), own or {})
     mine = mv_worker.clean_state(st)
+    free = {OWN[k] for k in own or ()}
     return {"state": st, "kind": kind,
-            "weights": mv_worker.weights(mine, kind),
+            "weights": [[what, name, None if what in free else size]
+                        for what, name, size in mv_worker.weights(mine, kind)],
             "patches": mv_worker.patches(mine, kind)}
-
 
 
 def held(st, kind):
@@ -439,8 +486,21 @@ def greet(client, seen, name):
     return "", got
 
 
+def _lists(client):
+    """The video models and text encoders a worker has, for the panel."""
+    try:
+        got = client.once(ROUTE + "models", timeout=ASK)
+    except (NoAnswer, Refused):
+        got = None
+    got = got if isinstance(got, dict) else {}
+    return {k: [n for n in got[k][:5000] if isinstance(n, str)
+                and 0 < len(n) <= 400] if isinstance(got.get(k), list)
+            else [] for k in ("models", "clips")}
+
+
 def gpus(pid=None):
-    """For the panel: every GPU, and whether a job could use it now."""
+    """For the panel: every GPU, and whether a job could use it now. A worker
+    is judged with its own files, and also says which it has."""
     found = participants()
     here = found is None or found["master"]
     out = [{"id": "master", "name": MASTER, "type": "master",
@@ -448,7 +508,7 @@ def gpus(pid=None):
             "Switched off in the Distributed panel."}]
     if found is None:
         return {"installed": False, "master": True, "gpus": out}
-    want, cards = [], {}
+    states, cards, settings = [], {}, {}
     if pid:
         from . import mv_project
         from . import mv_render
@@ -457,15 +517,16 @@ def gpus(pid=None):
         for kind in mv_worker.KINDS:
             st = {k: settings[k] for k in mv_render.CLIP_KEYS
                   + mv_render.UPSCALE_KEYS if k in settings}
-            want.append(needs(_smooth(st), kind))
+            states.append((_smooth(st), kind))
     rows, seen, threads = [], {}, []
 
-    def ask(worker, row):
+    def ask(worker, row, want):
         try:
             client = Client(worker)
             why, hello = greet(client, seen, row["name"])
             if hello is None:
                 return
+            there = not why
             why = why or taken(hello, cards)
             state = "out" if why else \
                 "busy" if hello.get("queue") else "ready"
@@ -478,6 +539,8 @@ def gpus(pid=None):
                 if bad:
                     why = "It cannot upscale: " + bad
             row.update(state=state, why=why)
+            if there:       # last: the state does not wait for the lists
+                row.update(_lists(client))
         except NoAnswer:
             pass
         except Exception as e:
@@ -486,10 +549,13 @@ def gpus(pid=None):
     for worker, name in zip(found["workers"], _names(found["workers"])):
         row = {"id": str(worker["id"]), "name": name,
                "type": worker.get("type"), "state": "offline",
-               "why": "it does not answer"}
+               "why": "it does not answer", "models": [], "clips": []}
         rows.append(row)
-        threads.append(threading.Thread(target=ask, args=(worker, row),
-                                        daemon=True))
+        own = own_files(settings, row["id"])
+        threads.append(threading.Thread(
+            target=ask, args=(worker, row, [needs(st, kind, own)
+                                            for st, kind in states]),
+            daemon=True))
         threads[-1].start()
     end = time.monotonic() + ASK
     for t in threads:
@@ -538,6 +604,7 @@ class Parcel:
     def __init__(self, what, row, folder):
         self.folder, self.items = folder, []
         self.song = self.length = None
+        self.model = None       # [name, size] of a worker's own video model
         self.job = {"kind": "worker", "what": what, "clip": row["clip"],
                     "frames": row["sampled"]}
 
@@ -546,6 +613,11 @@ class Parcel:
         self.job["state"] = st = mv_worker.known(_smooth(st))
         if st.get("song_sync") not in ("", tracks.SILENCE, tracks.FREE):
             st["song_sync"] = ""        # a file, which is sent
+
+    def use(self, gpu):
+        """For this worker: with its own files, when it has any."""
+        self.job["state"] = with_own(self.job["state"], gpu.own)
+        self.model = gpu.record
 
     def keep(self, role, path, n=None):
         """A clip, as it is at this moment: it may be replaced meanwhile."""
@@ -588,7 +660,7 @@ class _Gpu:
     def __init__(self, name, kind="master", client=None):
         self.name, self.kind, self.client = name, kind, client
         self.out = ""           # why it is not used
-        self.ready = client is None     # a worker says so itself first
+        self.ready = kind == "master"   # a worker says so itself first
         self.busy = False
         self.ask_at = 0.0       # not before this time
         self.strikes = 0        # errors in a row
@@ -596,6 +668,12 @@ class _Gpu:
         self.preview = False
         self.length = None      # the song's, once it was found the same there
         self.instance = None
+        self.own = {}           # own_files()
+        self.want = None        # needs(), with those in it
+        # (name, size) of the video model it makes the job's shots with. The
+        # size of a worker's own one is known when it is ready.
+        self.model = None
+        self.record = None      # the same as [name, size], only of an own one
 
 
 class _Shot:
@@ -637,6 +715,7 @@ class Farm:
         self.takes_part = True
         self.seen = {}
         self.held = {}          # held(): cards a worker may not render on
+        self.quants = False     # some worker has a video model of its own
         self.waiting = None
         self.client_id = None
 
@@ -704,10 +783,17 @@ class Farm:
         st = self.job.needs()
         # read before needs(), which drops the two card settings
         self.held = held(st, self.job.kind)
-        self.want = needs(st, self.job.kind)
+        want = needs(st, self.job.kind)
+        self.master.model = video_model(want["weights"])
         for w, name in zip(found["workers"], _names(found["workers"])):
             gpu = _Gpu(name, w.get("type"))
             self.workers.append(gpu)
+            gpu.own = own_files(self.job.plan.get("settings"), w.get("id"))
+            gpu.want = needs(st, self.job.kind, gpu.own) if gpu.own else want
+            gpu.model = video_model(gpu.want["weights"])
+            self.quants = self.quants or (
+                "model_file" in gpu.own and gpu.model is not None
+                and self.master.model is not None)
             try:
                 gpu.client = Client(w, self.stop)
             except Refused as e:
@@ -865,14 +951,45 @@ class Farm:
         if self.error is not None or self.closed:
             return None
         ready = [s for s in ready if gpu in self._others(s)]
-        if not ready:
-            return None
         if any(s.first for s in ready):
             return next(s for s in ready if s.first)
-        if not self._shared():
-            return ready[0]
-        return max(ready, key=lambda s: sum(
-            o.row["sampled"] for o in chains[s.row["chain"]]))
+        if self._shared():
+            # equals stay in the list's order
+            ready.sort(key=lambda s: -sum(
+                o.row["sampled"] for o in chains[s.row["chain"]]))
+        return next((s for s in ready if self._fits(gpu, s)), None)
+
+    def _fits(self, gpu, shot):
+        """Whether this GPU may make the shot, as far as its video model
+        goes: a shot that carries on is made with the model of the one before
+        it, or the join shows. It is left to a GPU with that model as long as
+        one will come for it: one that can still get this shot, and is not at
+        work for somebody else. One that makes another shot of this job is
+        waited for, and so is one that has not said yet whether it is ready;
+        both end, or put it out of the job. With no such GPU anyone may, and
+        so may anyone when the shot failed. (A shot the user gave up is handed
+        out before this is asked.)"""
+        if not self.quants or shot.failed or shot.row["first"]:
+            return True
+        want = self._model_before(shot)
+        return self._has(gpu, want) or not any(
+            self._has(g, want) and not g.busy for g in self._others(shot))
+
+    @staticmethod
+    def _has(gpu, model):
+        """Before a worker is ready only the name of its own file is known."""
+        return gpu.model == model or (
+            not gpu.ready and gpu.model[0] == model[0])
+
+    def _model_before(self, shot):
+        """(name, size) of the video model that made the clip this one
+        carries on from: a worker's own one when that was written down, else
+        the project's."""
+        try:
+            name, size = self.job.model_before(shot.row)
+            return str(name).replace("\\", "/"), size
+        except Exception:       # nothing written down, or not readable now
+            return self.master.model
 
     def _where(self, shot):
         try:
@@ -1009,7 +1126,10 @@ class Farm:
                     if self.closed or gpu.out:
                         return
                     left = gpu.ask_at - time.monotonic()
-                    if left > 0 or self._next(gpu) is None:
+                    # a busy one is asked again also without a shot for it:
+                    # _fits has to know when it is free
+                    if left > 0 or self._next(gpu) is None \
+                            and not (self.quants and gpu.busy):
                         self.lock.wait(left if left > 0 else AGAIN)
                         continue
                 if self._free(gpu):
@@ -1032,13 +1152,19 @@ class Farm:
         why, hello = greet(gpu.client, self.seen, gpu.name)
         why = why or taken(hello or {}, self.held)
         if not why:
-            why = differences(self.want, gpu.client.ours("check", {
-                "state": self.want["state"], "kind": self.want["kind"]}))
+            got = gpu.client.ours("check", {
+                "state": gpu.want["state"], "kind": gpu.want["kind"]})
+            why = differences(gpu.want, got)
         if why:
             return self._leave_out(gpu, why)
         with self.lock:
             gpu.ready, gpu.preview = True, bool(hello.get("preview"))
             gpu.instance = hello["instance"]
+            if gpu.model is not None and "model_file" in gpu.own:
+                size = video_model(got["weights"])[1]
+                gpu.model = (gpu.model[0], size if type(size) is int else None)
+                gpu.record = list(gpu.model)
+            self.lock.notify_all()      # who waited for its model, see _fits
 
     def _free(self, gpu):
         """Whether the worker has nothing of its own to do."""
@@ -1049,6 +1175,7 @@ class Farm:
             gpu.busy = bool(hello.get("queue"))
             if gpu.busy:
                 gpu.ask_at = time.monotonic() + AGAIN
+                self.lock.notify_all()  # nobody waits for its model now
         return not gpu.busy
 
     def _recall(self, this, tries=2):
@@ -1069,6 +1196,7 @@ class Farm:
                 # outside Nexus/, where no chain can see it
                 staging = tempfile.mkdtemp(prefix=".nexus-", dir=root)
                 parcel = self.job.pack(this.shot.row, self.lock, staging)
+                parcel.use(gpu)
                 files = parcel.seal()
             except Exception as e:
                 # this PC's own trouble: another GPU would not help
@@ -1146,7 +1274,7 @@ class Farm:
         if want is None or gpu.length == want:
             return
         got = gpu.client.ours("check", dict(
-            state=self.want["state"], kind=self.want["kind"],
+            state=gpu.want["state"], kind=gpu.want["kind"],
             song=parcel.song), timeout=120.0).get("song")
         if got != want:
             raise Lost("it reads the song differently (%s samples at %s Hz, "

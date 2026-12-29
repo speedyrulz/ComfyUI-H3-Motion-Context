@@ -443,6 +443,56 @@ async function scenario() {
     await choose(enc(), "");
     await setCards(undefined);
 
+    // ---- another GPU's own models ----------------------------------------------------
+    {
+      const again = async () => { await click('.step[data-step="song"]'); await click('.step[data-step="settings"]'); await wait(200); };
+      const own = (id, key) => $$("[data-own]").find((el) => el.dataset.worker === id && el.dataset.own === key);
+      const hint = /Use another quant of the same model\. A different finetune would make shots look different\./;
+      const setGpus = async (...workers) => {
+        S.gpus = { installed: true, master: true, gpus: [{ id: "master", name: "This PC", type: "master", state: "ready", why: "" }, ...workers] };
+        await again();
+      };
+      const project = S.plan.settings.model_file;
+      await again();
+      check("a server without the GPU list: no models for other GPUs", !$("[data-own]") && !hint.test(text()));
+      await setGpus({ id: "problem-0", name: "Broken", type: "", state: "out", why: "has no address" });
+      check("nor without a worker", !$("[data-own]") && !hint.test(text()) && !/Broken/.test(text()));
+      const odd = 'w"<b>1', q4 = 'sub/<img src=x onerror=window.XSS=7>"q4.gguf';
+      const card4060 = { id: odd, name: "<img src=x onerror=window.XSS=8>4060", type: "local", state: "ready", why: "",
+        models: [project, q4], clips: ["te_q4.gguf"] };
+      const away = { id: "w9", name: "Attic", type: "remote", state: "offline", why: "it does not answer", models: [], clips: [] };
+      const gone = { "not-listed": { clip_file: "x.safetensors" } };
+      S.plan.settings.gpu_models = gone;
+      await choose($('[data-set="steps"]'), "9");      // any save brings the plan back
+      await choose($('[data-set="steps"]'), "8");
+      await setGpus(card4060, away);
+      const mo = () => own(odd, "model_file"), te = () => own(odd, "clip_file");
+      check("each worker has a video model and a text encoder, first the project's", $$("[data-gpumodels]").length === 1 && mo().value === "" && te().value === ""
+        && mo().options[0].textContent === `Same as this PC (${project.split("/").pop()})` && mo().options.length === 3 && te().options.length === 2, mo()?.outerHTML);
+      check("with one line about what to pick", text().match(new RegExp(hint, "g")).length === 1);
+      check("its name and files are text, not HTML", !window.XSS && !$("[data-gpumodels] img") && /<img src=x onerror=window\.XSS=8>4060/.test(text())
+        && mo().options[2].value === q4 && mo().options[2].textContent === q4);
+      check("one that is offline with nothing saved is not there, nor one that is not in the list", !/Attic|not-listed/.test(text()));
+      const saved = () => posts("save").at(-1).body.patch;
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      await choose(mo(), q4);
+      check("a choice saves only that setting, and keeps the other workers'", same(saved(), { settings: { gpu_models: { ...gone, [odd]: { model_file: q4 } } } })
+        && mo().value === q4, saved());
+      await choose(te(), "te_q4.gguf");
+      check("the second one is added to the first", same(saved().settings.gpu_models[odd], { model_file: q4, clip_file: "te_q4.gguf" }), saved());
+      await setGpus({ ...card4060, models: [project] }, away);
+      check("a file that is not there any more stays chosen and says so", mo().value === q4 && mo().selectedOptions[0].textContent === `${q4} (not found)`
+        && te().selectedOptions[0].textContent === "te_q4.gguf" && !window.XSS, mo().selectedOptions[0].textContent);
+      await setGpus({ ...card4060, state: "offline", why: "it does not answer", models: [], clips: [] }, away);
+      check("one that is offline with something saved is there, and nobody claims the file is gone", mo()?.value === q4 && !/not found/.test(mo().textContent)
+        && $$("[data-gpumodels]").length === 1);
+      await choose(mo(), "");
+      await choose(te(), "");
+      check("Same as this PC takes the entry out again", same(saved(), { settings: { gpu_models: gone } }) && !mo(), saved());
+      delete S.plan.settings.gpu_models;
+      S.gpus = undefined;
+    }
+
     window.fakeApp.graph._nodes.push({ id: 3, comfyClass: "MiniMaxH3MotionContextNexus", widgets: [{ name: "nexus_ui",
       value: JSON.stringify({ version: 1, io_id: "n", job: null, execState: { steps: 12, model_file: "minimax_h3_ref2va.safetensors",
         user_prompt: "not ours", frames: 124 } }) }] });

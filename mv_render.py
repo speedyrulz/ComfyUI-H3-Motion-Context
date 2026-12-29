@@ -16,6 +16,11 @@ and two fingerprints.
     look   prompt, seed, steps, LoRAs, models, pictures. A shot that differs
            still fits the movie; it only looks like the old settings.
 
+Both are about the project's own settings. A clip that another GPU made with
+a video model of its own (the project's gpu_models) counts as current too:
+its note only says so ("model": [name, size]), for the shot that carries on
+from it (mv_farm).
+
 The note is kept twice: in the project's progress.json, and inside the
 clip's own takes.json entry. So the take in use always says what it is, also
 after another take is picked in the viewer, and a lost progress.json never
@@ -371,8 +376,10 @@ def in_use(row, saved, song):
         same = False
     if not same:
         return None
-    return dict(saved, take=entry["take"], take_made=entry.get("made"),
-                last=bool(entry.get("song_last")))
+    out = dict(saved, take=entry["take"], take_made=entry.get("made"),
+               last=bool(entry.get("song_last")))
+    out.pop("model", None)      # that was about the take before
+    return out
 
 
 def _covers(row, made, hold, drop):
@@ -805,14 +812,17 @@ def _before(plan_id, plan, progress, rows, row):
     return prev, seen, keys
 
 
-def _after(plan_id, plan, progress, rows, row, result, before):
-    """Records the finished clip. before: _before's answer."""
+def _after(plan_id, plan, progress, rows, row, result, before, model=None):
+    """Records the finished clip. before: _before's answer. model: [name,
+    size] of the video model when it was a worker's own, not the project's."""
     from . import mv_project
     prev, seen, keys = before
     if prev is not None and _prev_identity(row) != seen:
         # the clip before was changed while this one was made: nobody can
         # say which one it carried on from, so it counts as out of date
         prev = None
+    if model:
+        keys = dict(keys, model=model)
     made = _made(plan, row, rows, keys, result, prev)
     _aside("note the shot in takes.json", _sign, row, made)
     mv_project.save_made(plan_id, row["id"], made)
@@ -889,6 +899,14 @@ class _Job:
         """A state with everything a GPU has to have for this job."""
         return self.state(self.todo[0])
 
+    def model_before(self, row):
+        """[name, size] of the video model that made what this shot carries
+        on from, when it was a worker's own one; else None."""
+        raise NotImplementedError
+
+    def _row_before(self, row):
+        return self.rows[self.rows.index(row) - 1]
+
 
 class _Render(_Job):
     kind = "render"
@@ -900,6 +918,12 @@ class _Render(_Job):
 
     def blocked(self, row):
         return _blocked(self.plan, self.progress, self.rows, row)
+
+    def model_before(self, row):
+        before = self._row_before(row)
+        made = in_use(before, self.progress["shots"].get(before["id"]),
+                      self.plan["song"]["name"])
+        return (made or {}).get("model")
 
     def again(self, row):
         """The shot was given up: the next try needs another seed."""
@@ -984,7 +1008,7 @@ class _Render(_Job):
                    latent=os.path.basename(_slot(row["chain"], row["clip"])),
                    size_bytes=os.path.getsize(path))
         _after(self.plan_id, self.plan, self.progress, self.rows, row, out,
-               parcel.before)
+               parcel.before, parcel.model)
         return out
 
 
@@ -1060,7 +1084,9 @@ class _Upscale(_Job):
     to load the models to find out. So a clip that was upscaled gets two
     notes of our own in its manifest: mv_key, everything it was made with,
     and mv_latent_key, the same without what only changes the video. mv_gpu
-    names the PC when it was another one."""
+    names the PC when it was another one, and mv_model is the video model it
+    was refined with when that was the other PC's own. Neither key knows of
+    it: they are about the project's settings."""
     kind = "upscale"
 
     # ---- what is there ----
@@ -1151,6 +1177,10 @@ class _Upscale(_Job):
                      if r["clip"] == row["clip"]), None)
 
     # ---- the farm's questions ----
+    def model_before(self, row):
+        return plan_of.read_json(
+            self._paths(self._row_before(row))[1]).get("mv_model")
+
     def alone(self):
         """Another pack's node that guards the upscale works on this PC's
         own graph."""
@@ -1314,7 +1344,7 @@ class _Upscale(_Job):
                 change.install(video, target)
                 if os.path.normcase(old) != os.path.normcase(target):
                     change.install(None, old)
-                plan_of.write_json(path, {
+                plan_of.write_json(path, dict({
                     "latent_done": True, "mp4_done": True, "settings": s,
                     "source": parcel.stamps[0], "previous": parcel.stamps[1],
                     "blended": joined, "mp4_key": want,
@@ -1323,7 +1353,8 @@ class _Upscale(_Job):
                     "encoder": m.get("encoder"), "cut_at": m.get("cut_at"),
                     "keyframes": m.get("keyframes") or [],
                     "decode": m["decode"], "mv_latent_key": latent_key,
-                    "mv_key": key, "mv_gpu": gpu})
+                    "mv_key": key, "mv_gpu": gpu},
+                    **{"mv_model": parcel.model} if parcel.model else {}))
             # the pictures of the upscale that was replaced
             shutil.rmtree(os.path.join(folder, "frames"), ignore_errors=True)
         return {"kind": "upscale", "clip": clip, "chain": row["chain"],

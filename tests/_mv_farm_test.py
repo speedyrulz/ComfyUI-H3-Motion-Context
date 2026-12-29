@@ -344,6 +344,9 @@ def out_checks(m, a, b):
          dict(instance=uuid.uuid4().hex), "this PC's own"),
     ]
     now = m.W.VERSION
+    # the first answer takes seconds (it loads torch, which a real ComfyUI has
+    # done long before), and this PC would have made both shots by then
+    a.ask(wt.WORKER + "hello")
     for text, wrong, fine, word in cases:
         if "version" in fine:
             fine["version"] = now
@@ -1248,6 +1251,509 @@ def card_checks(m, a, b):
         a.set(card=""), b.set(card="")
 
 
+# a model and an encoder that only worker A has, under the id use() gives it
+Q4 = {"0": {"model_file": "q4.safetensors", "clip_file": "te.safetensors"}}
+MINE = ["q4.safetensors", 5]
+# two runs, the first with the most frames
+RUN2 = [(0, CUT, {}), (80, ON, {}), (150, CUT, {}), (200, ON, {})]
+
+
+def record(m, shot):
+    """The model written down with a render: the same in both places."""
+    entry = m.R._picked(*m.slot(shot))[1]
+    both = [m.R._note(entry)[1].get("model"),
+            m.J.load_progress(m.id)["shots"][shot].get("model")]
+    return both[0] if both[0] == both[1] else both
+
+
+def busy(w):
+    w.set(foreign=True)
+    w.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+    w.until(lambda s: s["queue"] == [1, 0])
+
+
+def free(w):
+    w.set(foreign=False)
+    w.until(lambda s: s["queue"] == [0, 0])
+
+
+def quant_checks(m, a, b):
+    """A worker with a video model and a text encoder of its own."""
+    F = m.F
+    try:
+        a.reset(), b.reset()
+        a.set(models={"q4.safetensors": 5, "te.safetensors": 6})
+        plan = m.project(TWO, {"gpu_models": Q4})
+        m.use(a, b, master=False)
+        for w in (a, b):
+            w.set(hold=["*"])
+        seen = set()
+
+        def both(e):
+            if e.get("stage") == "sample":
+                seen.add(e["gpu"])
+                if len(seen) == 2:
+                    a.set(hold=[]), b.set(hold=[])
+        m.on = both
+        out = m.job()
+        used = [w.set()["used"] for w in (a, b)]
+        check("a worker is told to use its own files, another one the "
+              "project's", out["gpus"] == {"GPU A": 1, "GPU B": 1}
+              and [u[0][1:] for u in used] == [
+                  ["q4.safetensors", "te.safetensors", "diffusion"],
+                  ["h3.safetensors", "qwen.safetensors", "diffusion"]],
+              (out, used))
+        spans = m.spans()
+        theirs = next(s for s in spans if spans[s][2] == "GPU A")
+        other = next(s for s in spans if s != theirs)
+        check("the note says which model made it when it was the worker's own",
+              record(m, theirs) == MINE and record(m, other) is None,
+              (record(m, theirs), record(m, other)))
+        check("such a shot is as finished as any other",
+              set(m.status().values()) == {"done"}, m.status())
+        a.reset(), b.reset()
+        m.use(a, b)
+        out = m.job()
+        changed = m.job(shots="changed")
+        check("a second Render makes nothing", out["of"] == changed["of"] == 0
+              and a.set()["log"] == b.set()["log"] == [], out)
+        for now in ({}, {"0": {"model_file": "x"}},
+                    dict(Q4, **{"1": {"model_file": "y"}})):
+            old = m.J.load(m.id)
+            m.J.save(dict(old, settings=dict(old["settings"], gpu_models=now)),
+                     old["revision"])
+            new = m.J.load(m.id)
+            check("other files for the workers change no shot, nor the "
+                  "approval: %s" % list(now), set(m.status().values())
+                  == {"done"} and new["approved"] == new["revision"],
+                  m.status())
+
+        # upscaled with it
+        m.change(lambda p: p["settings"].update(gpu_models=Q4))
+        a.reset(), b.reset()
+        m.use(a, master=False)
+        out = m.job("upscale")
+        marks = m.M.upscales(m.J.load(m.id), m.J.load_progress(m.id))
+        check("an upscale is refined with the worker's own model, and says "
+              "so", out["gpus"] == {"GPU A": 2} and all(
+                  u[1] == "q4.safetensors" for u in a.set()["used"])
+              and all(manifest(m, s)[2]["mv_model"] == MINE
+                      for s in ("s1", "s2")) and all(marks.values()), out)
+        for text, now in (("a second Upscale", Q4), ("without its own files",
+                                                     {})):
+            m.change(lambda p: p["settings"].update(gpu_models=now))
+            a.reset()
+            out = m.job("upscale")
+            check("%s makes nothing" % text, out["gpus"] == {}
+                  and did(m)[0] == {} and a.set()["log"] == [], out)
+        m.use(master=None)
+        m.job("upscale")
+        check("nor does Chain Upscale here",
+              set(did(m)[0].values()) == {"nothing"}, did(m)[0])
+        m.change(lambda p: p["settings"].update(crf=20))
+        m.job("upscale")
+        check("another quality only makes the videos again, and the record "
+              "keeps the model", set(did(m)[0].values()) == {"video"}
+              and manifest(m, "s1")[2]["mv_model"] == MINE, did(m)[0])
+        m.change(lambda p: p["settings"].update(upscale_steps=7))
+        m.job("upscale")
+        check("an upscale made again here has no such record",
+              set(did(m)[0].values()) == {"latent"}
+              and "mv_model" not in manifest(m, "s1")[2], did(m)[0])
+
+        # only the encoder
+        m.project(TWO, {"gpu_models": {"0": {"clip_file": "te.safetensors"}}})
+        a.reset()
+        m.use(a, master=False)
+        out = m.job()
+        check("only a text encoder of its own: the video model is the "
+              "project's", [u[1:3] for u in a.set()["used"]]
+              == [["h3.safetensors", "te.safetensors"]] * 2
+              and record(m, "s1") is None, a.set()["used"])
+
+        # what is there, and what is not
+        for own, word in (
+                ({"model_file": "gone.gguf"}, "model gone.gguf is not there"),
+                ({"clip_file": "sub\\te9.safetensors"},
+                 "text encoder sub/te9.safetensors is not there")):
+            m.project(TWO, {"gpu_models": {"0": own}})
+            a.reset()
+            m.use(a)
+            out = m.job()
+            check("a file of its own that is missing leaves it out, by name: "
+                  "%s" % word, out["gpus"] == {"This PC": 2} and word
+                  in out["notes"][0] and a.set()["log"] == [], out)
+            row = m.F.gpus(m.id)["gpus"][1]
+            check("the panel's list says the same, and what it has instead",
+                  row["state"] == "out" and word in row["why"]
+                  and "q4.safetensors" in row["models"]
+                  and "te.safetensors" in row["clips"], row)
+        # the master has other files of these names
+        for n in ("q4", "te"):
+            with open(os.path.join(m.root, "models", n + ".safetensors"),
+                      "wb") as f:
+                f.write(b"another size")
+        m.project([(0, CUT, {})], {"gpu_models": Q4})
+        a.reset()
+        m.use(a, master=False)
+        listed = m.F.gpus(m.id)["gpus"][1]
+        out = m.job()
+        check("its size is not compared with a file of that name here",
+              listed["state"] == "ready" and out["gpus"] == {"GPU A": 1}
+              and record(m, "s1") == MINE, (listed, out))
+        a.set(models={"turbo.safetensors": 9})
+        m.project([(0, CUT, {})], {"gpu_models": Q4})
+        out = m.job()
+        a.set(models={"turbo.safetensors": 7})
+        check("a LoRA still has to be the same", "LoRA turbo.safetensors is "
+              "another file there" in out["notes"][0], out)
+
+        # GGUF goes by the file's ending
+        a.set(models={"q4.gguf": 4})
+        own = {"0": {"model_file": "q4.gguf"}}
+        m.project([(0, CUT, {})], {"gpu_models": own})
+        out = m.job()
+        check("a GGUF model on a worker without its loader: left out, with "
+              "the reason", "GGUF model needs ComfyUI-GGUF"
+              in out["notes"][0], out)
+        a.set(nodes=["UnetLoaderGGUF"])
+        a.reset()
+        m.project([(0, CUT, {})], {"gpu_models": own})
+        out = m.job()
+        check("with it, a GGUF model next to the project's safetensors",
+              a.set()["used"] == [["prompt 1", "q4.gguf", "qwen.safetensors",
+                                   "gguf"]], (out, a.set()["used"]))
+        project = {"source_type": "gguf", "model_file": "h3.gguf",
+                   "clip_file": "c.gguf"}
+        check("and the other way round; without a model of its own the kind "
+              "stays the project's",
+              F.with_own(project, {"model_file": "Q8.safetensors"})
+              == {"source_type": "diffusion", "model_file": "Q8.safetensors",
+                  "clip_file": "c.gguf"} and F.with_own(project, {
+                      "clip_file": "t.safetensors"})["source_type"] == "gguf"
+              and F.with_own({"model_file": "a.sft"}, {"model_file": "B.GGUF"})
+              ["source_type"] == "gguf")
+        check("a setting that is damaged is no file", [F.own_files(
+            {"gpu_models": g}, "0") for g in (
+                None, [], {"0": 5}, {"0": {"model_file": 5}},
+                {"0": {"model_file": " ", "vae_file": "v"}},
+                {"1": {"model_file": "x"}})] == [{}] * 6)
+
+        # an upscale without refine uses no video model at all
+        m.project(RUN2, {"gpu_models": {"0": {"model_file": "gone"}},
+                         "refine": False})
+        m.use(master=None)
+        m.job()
+        a.reset()
+        m.use(a, master=False)
+        out = m.job("upscale")
+        check("without refine a missing model of its own does not matter, "
+              "and none is written down", out["gpus"] == {"GPU A": 4}
+              and "mv_model" not in manifest(m, "s1")[2], out)
+
+        # Stop, a new seed and a failure are as ever
+        m.project([(0, CUT, {}), (60, ON, {})], {"gpu_models": Q4})
+        a.reset()
+        a.set(hold=["prompt 1"])
+
+        def again(e):
+            m.V.ask(m.id, e["shot"], e["attempt"], "again")
+            threading.Thread(target=lambda: (a.until(
+                lambda s: ["ended"] in s["log"]), a.set(hold=[])),
+                daemon=True).start()
+        on(m, starts("s1"), again)
+        out = m.job()
+        log = [e for e in a.set()["log"] if e[0] == "start"]
+        check("Try a new seed makes the shot again with another seed",
+              out["made"] == ["s1", "s2"] and len(log) == 3
+              and log[0][3] != log[1][3] and record(m, "s1") == MINE
+              and set(m.status().values()) == {"done"}, (out, log))
+        m.project([(0, CUT, {}), (60, ON, {})], {"gpu_models": Q4})
+        a.reset()
+        a.set(hold=["*"])
+
+        def halt(e):
+            base.STOP[0] = True
+        on(m, starts("s1"), halt)
+        m.job(error=True)
+        base.STOP[0] = False
+        now = a.until(lambda s: s["queue"] == [0, 0])
+        check("Stop ends the job, and stops that shot",
+              type(m.error) is base.Interrupted and len(now["interrupts"])
+              == 1 and set(m.status().values()) == {"missing"}
+              and m.temp() == [], m.error)
+    finally:
+        a.reset(), b.reset()
+        a.set(models={"q4.safetensors": None, "te.safetensors": None,
+                      "q4.gguf": None})
+        for n in ("q4", "te"):
+            path = os.path.join(m.root, "models", n + ".safetensors")
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def stay_checks(m, a, b):
+    """A shot that carries on stays on the model of the one before it."""
+    def two_runs(**settings):
+        """Run one was made here, run two on A with its own model: only
+        their first shots so far."""
+        m.project(RUN2, dict({"gpu_models": Q4}, **settings))
+        a.reset(), b.reset()
+        m.use(master=None)
+        m.job(shots=["s1"])
+        m.use(a, master=False)
+        m.job(shots=["s3"])
+        a.reset()
+
+    def gpu_of(shot):
+        return m.spans()[shot][2]
+    a.reset(), b.reset()
+    a.set(models={"q4.safetensors": 5, "te.safetensors": 6})
+    try:
+        # one job: this PC has nothing else to do and still waits for A
+        m.project(RUN2, {"gpu_models": Q4})
+        m.use(a)
+        a.set(hold=["*"])
+
+        def hook(what, st, send):
+            if st["user_prompt"] == "prompt 1":
+                a.until(lambda s: any(e[0] == "start" for e in s["log"]))
+            if st["user_prompt"] == "prompt 2":
+                # this PC is free while A still makes the third one
+                threading.Timer(0.5, lambda: a.set(hold=[])).start()
+        m.hook = hook
+        out = m.job()
+        m.hook = lambda what, st, send: None
+        check("in one job each run stays where it was started",
+              [gpu_of(s) for s in ("s1", "s2", "s3", "s4")]
+              == ["This PC"] * 2 + ["GPU A"] * 2, m.spans())
+        check("and every shot is finished", set(m.status().values())
+              == {"done"} and [record(m, s) for s in ("s1", "s2", "s3", "s4")]
+              == [None, None, MINE, MINE] and m.right("s4"), out)
+
+        # across two jobs
+        two_runs()
+        m.use(a)
+        out = m.job()
+        check("also in a later job, though this PC is free before A has "
+              "even answered", (gpu_of("s2"), gpu_of("s4"))
+              == ("This PC", "GPU A") and set(m.status().values())
+              == {"done"}, m.spans())
+        two_runs()
+        m.use(a, b, master=False)
+        out = m.job()
+        check("a worker with the project's files counts as this PC does",
+              (gpu_of("s2"), gpu_of("s4")) == ("GPU B", "GPU A"), m.spans())
+
+        # busy with a shot of this job: waited for
+        m.project(RUN2, {"gpu_models": Q4})
+        a.reset()
+        m.use(a, master=False)
+        m.job(shots=["s1", "s3"])
+        m.use(a, b)
+        a.reset()
+        a.set(hold=["*"])
+        on(m, starts("s2"), lambda e: threading.Timer(
+            0.5, lambda: a.set(hold=[])).start())
+        on_first = m.on
+        m.on = lambda e: (on_first(e), on_first(dict(e, shot="s2"))
+                          if e.get("shot") == "s4" else None)
+        out = m.job()
+        check("a GPU that makes another shot of this job is waited for, with "
+              "two others free", out["gpus"] == {"GPU A": 2}, m.spans())
+
+        # nobody has it any more
+        for text, setup in (
+                ("its own file is gone", lambda: a.set(
+                    models={"q4.safetensors": None})),
+                ("it has another own model now", lambda: (
+                    a.set(models={"q5.safetensors": 5}),
+                    m.change(lambda p: p["settings"].update(gpu_models={
+                        "0": {"model_file": "q5.safetensors"}})), busy(a))),
+                ("another file has that name now", lambda: (
+                    a.set(models={"q4.safetensors": 8}), busy(a))),
+                ("it is busy with work of its own", lambda: busy(a)),
+                ("it fails there", lambda: a.set(fail={"prompt 4": 1}))):
+            two_runs()
+            setup()
+            m.use(a)
+            out = m.job(shots=["s4"])
+            free(a)
+            a.set(models={"q4.safetensors": 5, "q5.safetensors": None}
+                  if "another own" in text else {"q4.safetensors": 5})
+            check("%s: this PC makes the shot" % text,
+                  out["gpus"] == {"This PC": 1} and m.status()["s4"] == "done"
+                  and record(m, "s4") is None, (out, m.error))
+        # it goes away while the shot waits for it
+        two_runs()
+        m.use(a)
+        once, dead = m.F.Client.once, []
+
+        def silent(self, path, *args, **more):
+            if dead or path.endswith("/check"):
+                dead.append(path)       # greeted, and never heard again
+                raise m.F.NoAnswer()
+            return once(self, path, *args, **more)
+        m.F.Client.once = silent
+        out = m.job(shots=["s4"])
+        m.F.Client.once = once
+        check("a worker that is lost before it is ready is not waited for "
+              "any longer", dead and out["gpus"] == {"This PC": 1}
+              and "does not answer" in out["notes"][0], out)
+
+        # a take from somewhere else says nothing about its model
+        two_runs()
+        chain, clip = m.slot("s3")
+        latent, video, join = m.files("s3")
+        entry = m.R._picked(chain, clip)[1]
+        folder = os.path.join(m.root, "taken")
+        os.makedirs(folder, exist_ok=True)
+        new = []
+        for path, name in ((latent, "x.safetensors"), (video, "x.mp4")):
+            new.append(os.path.join(folder, name))
+            with open(path, "rb") as f, open(new[-1], "wb") as g:
+                g.write(f.read())
+        m.view.publish_take(chain, clip, *new, {
+            k: v for k, v in entry.items()
+            if k not in ("take", "made", m.R.NOTE)})
+        m.use(a)
+        before = m.R.in_use(m.row("s3"), m.J.load_progress(m.id)["shots"][
+            "s3"], m.J.load(m.id)["song"]["name"])
+        out = m.job(shots=["s4"])
+        check("after a take of the Nexus panel was picked, the shot goes to "
+              "the project's model", before and "model" not in before
+              and out["gpus"] == {"This PC": 1}, (before, out))
+
+        # upscales
+        m.project(RUN2, {"gpu_models": Q4})
+        m.use(master=None)
+        m.job()
+        m.job("upscale", shots=["s1"])
+        m.use(a, master=False)
+        a.reset()
+        m.job("upscale", shots=["s3"])
+        m.use(a)
+        out = m.job("upscale", shots=["s2", "s4"])
+        check("an upscale is refined with the model of the one before it",
+              (gpu_of("s2"), gpu_of("s4")) == ("This PC", "GPU A"),
+              (out, m.spans()))
+        m.change(lambda p: p["settings"].update(refine=False))
+        m.use(a, master=False)
+        m.job("upscale", shots=["s1", "s3"])
+        busy(a)
+        m.use(a)
+        out = m.job("upscale", shots=["s2", "s4"])
+        free(a)
+        check("without refine the model does not matter",
+              out["gpus"] == {"This PC": 2}, out)
+    finally:
+        a.reset(), b.reset()
+        a.set(models={"q4.safetensors": None, "te.safetensors": None})
+
+
+def rule_checks(m):
+    """Every state the GPUs can be in, without any thread: whoever is asked,
+    there is always one that will come for a shot that waits."""
+    import itertools
+    F = m.F
+    own, theirs = ("q4", 5), ("h3", 7)
+
+    class Job:
+        kind, plan_id, before = "render", "p", None
+        todo = [{"id": "s2", "chain": "r", "clip": 2, "first": False,
+                 "sampled": 56}]
+
+        def where(self, row):
+            return self.at
+
+        def model_before(self, row):
+            return self.before
+
+    def farm(states, takes_part=True, before=None, where=F.ANY, failed=(),
+             first=False, quants=True):
+        """states: one for each worker, the first of which has its own."""
+        job = Job()
+        job.before, job.at = before and list(before), where
+        f = F.Farm(job, {}, lambda **k: None)
+        f.quants, f.takes_part, f.master.model = quants, takes_part, theirs
+        for k, state in enumerate(states):
+            g = F._Gpu("AB"[k], "local")
+            g.model = theirs if k else own if state != "new" else ("q4", None)
+            if state != "new":      # as it is made, it has not said a word
+                g.ready = True
+            g.busy, g.out = state == "busy", "gone" if state == "out" else ""
+            f.workers.append(g)
+        every = [f.master] + f.workers
+        f.shots[0].failed = [every[k] for k in failed]
+        f.shots[0].first = first
+        return f, every
+
+    def takers(f, every):
+        """Who would get the shot if asked now: this PC, A, B."""
+        return [int(f._next(g) is not None) for g in every if not g.out
+                or g is f.master]
+    check("a worker is not ready before it has said so",
+          F._Gpu("This PC").ready and not F._Gpu("A", "local").ready
+          and not F._Gpu("A", None).ready)
+    stuck, count = [], 0
+    for states in itertools.product(("new", "idle", "busy", "out"), repeat=2):
+        for part, before, where, failed, first in itertools.product(
+                (True, False), (None, own, theirs, ("other", 1)),
+                (F.ANY, F.HERE), ((), (0,), (1,), (2,), (1, 2)),
+                (False, True)):
+            f, every = farm(states, part, before, where, failed, first)
+            shot = f.shots[0]
+            shot.where = where
+            if failed and not f._others(shot):
+                continue            # _over() ends the job with its error
+            count += 1
+            # a GPU that is not ready says so soon, or is out; one that is
+            # busy is asked again. Everybody else takes the shot when asked.
+            come = [g for g in f._others(shot) if f._next(g) is shot]
+            idle = [g for g in come if g.ready and not g.busy]
+            soon = [g for g in f._others(shot) if not g.ready]
+            there = [g for g in f._others(shot) if g.ready and not g.busy]
+            if not (idle or soon or come and not there):
+                stuck.append((states, part, before, where, failed, first))
+    check("in none of %d states a shot waits for nobody" % count,
+          count > 500 and not stuck, stuck[:3])
+    for text, more, want in (
+            ("A made the one before: A", dict(before=own), [0, 1, 0]),
+            ("this PC did: this PC and B", {}, [1, 0, 1]),
+            ("a model nobody has: anyone", dict(before=("x", 1)), [1, 1, 1]),
+            ("another file of that name: anyone", dict(before=("q4", 9)),
+             [1, 1, 1]),
+            ("it failed on A: this PC has the last try", dict(
+                before=own, failed=(1,)), [1, 0, 0]),
+            ("the user wants it again: anyone", dict(before=own, first=True),
+             [1, 1, 1]),
+            ("an upscale that only this PC can do", dict(
+                before=own, where=F.HERE), [1, 0, 0]),
+            ("no model of its own in use: as before", dict(
+                before=own, quants=False), [1, 1, 1])):
+        f, every = farm(("idle", "idle"), **more)
+        got = takers(f, every)
+        check("who may make it: " + text, got == want, got)
+    for text, states, want in (
+            ("A is not ready yet: it is waited for", ("new", "idle"),
+             [0, 1, 0]),
+            ("A has other work: anyone", ("busy", "idle"), [1, 1, 1]),
+            ("A is out: this PC and B", ("out", "idle"), [1, 1])):
+        got = takers(*farm(states, before=own))
+        check("who may make it: " + text, got == want, got)
+    f, every = farm(("idle", "idle"), before=own)
+    f.shots[0].row = dict(f.shots[0].row, first=True)
+    check("who may make it: a shot that cuts, anyone",
+          takers(f, every) == [1, 1, 1])
+    f, every = farm(("idle", "idle"), before=("sub\\q4", 5))
+    every[1].model = ("sub/q4", 5)
+    check("who may make it: a folder is written with either slash",
+          takers(f, every) == [0, 1, 0])
+    Job.model_before = lambda self, row: 1 / 0
+    check("a record that cannot be read counts as the project's model",
+          takers(*farm(("idle", "idle"), before=own)) == [1, 0, 1])
+
+
 def main():
     only = sys.argv[1:]
     # a job that never ends says where it hangs
@@ -1267,7 +1773,9 @@ def main():
                     (lost_checks, (a, folder)), (queue_checks, (a,)),
                     (stop_checks, (a, b)), (drop_checks, (a,)),
                     (take_checks, (a,)), (song_checks, (a,)),
-                    (upscale_checks, (a, b)), (card_checks, (a, b))):
+                    (upscale_checks, (a, b)), (card_checks, (a, b)),
+                    (rule_checks, ()), (quant_checks, (a, b)),
+                    (stay_checks, (a, b))):
                 if not only or part.__name__.split("_")[0] in only:
                     t = time.monotonic()
                     part(m, *args)

@@ -595,6 +595,13 @@ def hello():
             "card": vram.main_card()}
 
 
+def models():
+    """What this PC's own panel offers as video model and text encoder."""
+    from .routes_nexus import model_lists
+    got = model_lists()
+    return {"models": got["diffusion"] + got["gguf"], "clips": got["clip"]}
+
+
 def _holds(item, jid):
     """Whether a queued prompt is this job."""
     try:
@@ -715,6 +722,9 @@ def register(routes, prefix, off):
     async def _hello(request):
         return await off(hello)
 
+    async def _models(request):
+        return await off(models)
+
     async def _check(request):
         return await off(check, await body(request))
 
@@ -752,7 +762,8 @@ def register(routes, prefix, off):
         return await off(forget, (await body(request)).get("id"))
 
     for method, name, work in (
-            ("get", "hello", _hello), ("post", "check", _check),
+            ("get", "hello", _hello), ("get", "models", _models),
+            ("post", "check", _check),
             ("post", "blobs/have", _have), ("post", "blob", _add),
             ("get", "job", _job), ("get", "file", _piece),
             ("post", "drop", _drop), ("post", "forget", _forget)):

@@ -35,7 +35,7 @@ SETTINGS = frozenset((
     "loras", "patches", "width", "height", "steps", "sampler_name",
     "scheduler", "seed", "context_length", "geiru_drop", "dense_after",
     "lr_refine", "lr_start_noise", "lr_refine_steps", "memory",
-    "text_encoder_gpu", "vae_gpu",
+    "text_encoder_gpu", "vae_gpu", "gpu_models",
     # the upscale's
     "upscale_model", "scale", "custom_scale", "frame_rate", "smooth_model",
     "refine", "start_noise", "upscale_steps", "token_budget", "codec", "crf",
@@ -49,6 +49,8 @@ SHOT_FIELDS = frozenset((
 OPS = ("set", "split", "merge", "move")
 CAST_ROLES = ("performer", "scene")
 CAST_MAX = 12
+GPUS_MAX = 64
+NAME_MAX = 400          # characters of a model's name with its folders
 PATCH = ("style", "cast", "settings", "lyrics", "stem", "song")
 
 
@@ -240,6 +242,33 @@ def _cast(value):
     return out
 
 
+def _gpu_models(value):
+    """The video model and text encoder of single workers, cleaned up. The
+    files are on those PCs, so whether they are there is only seen when the
+    workers are asked (mv_farm)."""
+    from .mv_farm import OWN
+
+    def text(v, most):
+        if not isinstance(v, str) or len(v) > most \
+                or any(ord(c) < 32 for c in v):
+            raise ValueError("The models of the other GPUs have the wrong "
+                             "shape.")
+        return v.strip()
+    if not isinstance(value, dict) or len(value) > GPUS_MAX:
+        raise ValueError("The models of the other GPUs have the wrong shape.")
+    out = {}
+    for worker, files in value.items():
+        if not text(worker, 200) or not isinstance(files, dict):
+            raise ValueError("The models of the other GPUs have the wrong "
+                             "shape.")
+        files = {k: text(files[k], NAME_MAX) for k in OWN
+                 if files.get(k) is not None}
+        files = {k: v for k, v in files.items() if v}
+        if files:
+            out[worker] = files
+    return out
+
+
 def _lyrics(plan, value):
     if not isinstance(value, dict):
         raise ValueError("The lyrics have the wrong shape.")
@@ -344,6 +373,8 @@ def apply_patch(plan, patch):
         bad = sorted(set(new) - SETTINGS)
         if bad:
             raise ValueError("Unknown setting: %s" % ", ".join(bad)[:200])
+        if "gpu_models" in new:
+            new = dict(new, gpu_models=_gpu_models(new["gpu_models"]))
         old = dict(plan.get("settings") or {})
         plan["settings"] = dict(old, **new)
         timing = any(k in TIMING and old.get(k) != v for k, v in new.items())

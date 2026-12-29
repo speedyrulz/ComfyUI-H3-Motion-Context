@@ -74,6 +74,15 @@ def install(root):
     stub("nodes", _st_load=None, _under_output=under,
          _under_root=lambda out, name: under(name), _write_safetensors=None)
     stub("upscale_join_blend", blend_head=None)
+    models = os.path.join(root, "models")
+
+    def listed(kind):
+        """ComfyUI's own lists: every folder is one here."""
+        if kind not in ("unet", "text_encoders"):
+            raise KeyError(kind)
+        return [os.path.relpath(os.path.join(d, f), models)
+                for d, _, names in os.walk(models) for f in names]
+    sys.modules["folder_paths"].get_filename_list = listed
     # not every PC has the same: "sparse" is a pack's own node
     load("nexus_models").has_node = lambda name: name in NODES
     return load
@@ -240,7 +249,8 @@ def serve(root):
                   "wb") as f:
             f.write(b"weights")
     queue, routes = Queue(), web.RouteTableDef()
-    state = {"hold": [], "fail": {}, "log": [], "interrupts": [], "sent": []}
+    state = {"hold": [], "fail": {}, "log": [], "interrupts": [], "sent": [],
+             "used": []}
     cond = threading.Condition()
     server = types.SimpleNamespace(
         routes=routes, prompt_queue=queue, client_id=None,
@@ -259,6 +269,8 @@ def serve(root):
         jid = st["chain_folder"].split("/")[-1]
         name = st["user_prompt"]
         state["log"].append(["start", what, name, st["seed"]])
+        state["used"].append([name, st["model_file"], st["clip_file"],
+                              st["source_type"]])
         send(stage="sample", state="live", note="step 1 of 8")
         with W._LOCK:
             tag = W._JOBS[jid]["tag"]
@@ -418,7 +430,8 @@ class Worker:
 
     def reset(self):
         return self.set(hold=[], fail={}, foreign=False, lose=0,
-                        own_ids=False, interrupts=[], clear=True, log=[])
+                        own_ids=False, interrupts=[], clear=True, log=[],
+                        used=[])
 
     def until(self, what, seconds=20.0):
         """Waits until what(state) is true. -> the state."""
@@ -476,11 +489,21 @@ def route_checks(w):
                        ({"Origin": "http://evil.example"}, 403),
                        ({"Origin": w.url}, 200)):
         got = [w.ask(WORKER + "hello", **head)[0],
+               w.ask(WORKER + "models", **head)[0],
                w.ask(WORKER + "blobs/have", {"hashes": []}, **head)[0],
                w.ask(WORKER + "forget", {"id": str(uuid.uuid4())},
                      **head)[0]]
         check("another website is refused, a master is not: %s" % head,
-              got == [want] * 3, got)
+              got == [want] * 4, got)
+    w.set(models={"small.gguf": 3})
+    status, got = w.ask(WORKER + "models")
+    w.set(models={"small.gguf": None})
+    here = sorted(f + ".safetensors" for f in ("a", "h3", "qwen", "turbo",
+                                               "v"))
+    check("models lists what this PC's own panel offers, GGUF files too",
+          status == 200 and got == {
+              "models": here + ["small.gguf"],
+              "clips": sorted(here + ["small.gguf"])}, got)
 
     before = files_in(w.root)
     jid, name = str(uuid.uuid4()), "a" * 64
