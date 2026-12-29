@@ -1,0 +1,1211 @@
+"""Sharing a job's shots between several GPUs (mv_farm.py and the two jobs in
+mv_render.py): who makes what and when, what comes back, and what happens
+when a worker fails, is lost, or the user steps in.
+
+The master runs here, the workers are other Pythons with folders of their
+own that serve the real routes over HTTP (_mv_worker_test.py). The project,
+the takes and the scheduler are the real code; only the sampling and Chain
+Upscale's pictures are stand-ins, whose files say what they were made from.
+Nothing here depends on how fast a shot is: a worker stands still until it
+is told to go on.
+
+    python tests/_mv_farm_test.py
+"""
+
+import faulthandler
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location(
+    "h3test_mv_worker_test", os.path.join(HERE, "_mv_worker_test.py"))
+wt = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = wt
+_spec.loader.exec_module(wt)
+base, check, raises, sha = wt.base, wt.check, wt.raises, wt.sha
+
+CUT, ON = "cut", "continue"
+# a run of three, two single shots, a run of two
+CUTS = [(0, CUT, {}), (60, ON, {}), (110, ON, {}),
+        (180, CUT, {"sings": False, "show_singer": False}),
+        (240, CUT, {"sound": "mix"}), (300, CUT, {}), (365, ON, {})]
+TWO = [(0, CUT, {}), (60, CUT, {"sound": "mix"})]
+RUNS = {"s1": None, "s2": "s1", "s3": "s2", "s4": None, "s5": None,
+        "s6": None, "s7": "s6"}
+
+
+class Master(wt.Maker):
+    """The master, with everything the tests look at."""
+
+    def __init__(self, root, load):
+        super().__init__(root, load)
+        base.World.__init__(self, root, load)
+        wt.Maker.__init__(self, root, load)
+        self.calls = []
+        self.F, self.M = load("mv_farm"), load("mv_movie")
+        self.W = load("mv_worker")
+        self.found = None
+        self.previews = []
+        server = types.SimpleNamespace(
+            client_id="tab1", send_sync=lambda event, data, sid=None:
+            self.previews.append((event, data, sid)))
+        self.server = server
+        sys.modules["server"] = types.ModuleType("server")
+        sys.modules["server"].PromptServer = types.SimpleNamespace(
+            instance=server)
+        self.F.POLL = self.F.WAIT = 0.01
+        self.F.AGAIN = 0.05
+        self.F.LOST_ELSE, self.F.LOST = 1.0, {"cloud": 1.0}
+        self.F.JOIN = 10.0
+        self.R._clean_up = lambda: None
+        self.on = lambda e: None
+        self.gate = None
+
+    def use(self, *workers, master=True, problems=(), **urls):
+        """Distributed's answer. No workers and master=None: it is not
+        installed."""
+        if master is None:
+            self.server.__dict__.pop("distributed_participants", None)
+            return
+        listed = [{"id": str(k), "name": "GPU %s" % "AB"[k], "type": "local",
+                   "url": w if isinstance(w, str) else w.url}
+                  for k, w in enumerate(workers)]
+        self.server.distributed_participants = lambda: {
+            "api": 1, "master": master, "workers": listed,
+            "problems": list(problems)}
+
+    def project(self, cuts, settings=None, **song):
+        """The song ends 60 frames after the last cut, so that no shot is
+        too long."""
+        return super().project(cuts, settings, **dict(
+            {"end": cuts[-1][0] + 60 - cuts[0][0]}, **song))
+
+    def job(self, kind="render", shots="all", gpus="all", error=None):
+        """One job from the node's side, with every event kept."""
+        self.events, plan = [], self.J.load(self.id)
+        del self.previews[:], self.log[:], self.calls[:]
+
+        def send(**fields):
+            e = json.loads(json.dumps(fields, default=str))
+            self.events.append(e)
+            self.on(e)
+        ctx = {"prompt_id": "p1", "request_id": "r1", "gpus": gpus}
+        self.error = None
+        try:
+            if kind == "render":
+                return self.R.render(self.id, shots, plan["revision"],
+                                     {"g": {}}, send, ctx)
+            return self.R.upscale(self.id, {"g": {}}, "9", send, ctx,
+                                  shots, plan["revision"])
+        except (Exception, base.Interrupted) as e:
+            self.error = e
+            if error is None:
+                raise
+            return None
+        finally:
+            self.on = lambda e: None
+
+    def spans(self):
+        """{shot: (place of its start, place of its end, its GPU)} in the
+        order of the events."""
+        out = {}
+        for k, e in enumerate(self.events):
+            if e.get("stage") in ("render", "upscale") and e.get("shot") \
+                    and e["state"] == "live" and e["shot"] not in out:
+                out[e["shot"]] = [k, None, e["gpu"]]
+            if e.get("stage") == "shot" and e["state"] == "done":
+                out.setdefault(e["shot"], [k, None, e["gpu"]])[1] = k
+                out[e["shot"]][2] = e["gpu"]
+        return out
+
+    def row(self, shot):
+        return next(r for r in self.R.rows_of(self.J.load(self.id))
+                    if r["id"] == shot)
+
+    def files(self, shot):
+        """(latent, video, join sound) of the shot's take in use."""
+        chain, clip = self.slot(shot)
+        entry = self.R._picked(chain, clip)[1]
+        video = os.path.join(self.view.takes_dir(chain, clip),
+                             "take_%03d.mp4" % entry["take"])
+        return self.R._slot(chain, clip), video, self.view.join_path(video)
+
+    def right(self, shot):
+        """Whether the clip was made from the master's own files, and lies
+        there as its worker made it."""
+        plan = self.J.load(self.id)
+        row, entry = self.row(shot), None
+        latent, video, join = self.files(shot)
+        chain, clip = row["chain"], row["clip"]
+        entry = self.R._picked(chain, clip)[1]
+        with open(video, encoding="utf-8") as f:
+            got = json.load(f)
+        st = self.R.state_for(plan, row, self.shot(plan, shot),
+                              self.R.rows_of(plan))
+        want = dict(self.told(st, clip), at=round(row["at"] / 24.0, 6))
+        slot = os.path.join(self.view.takes_dir(chain, clip),
+                            "take_%03d.safetensors" % entry["take"])
+        return got == want and os.path.isfile(join) \
+            and entry["song"] == "song.wav" and sha(slot) == sha(latent) \
+            and entry["prompt"] == "turbo style, " + st["user_prompt"]
+
+    def temp(self):
+        return [n for n in os.listdir(os.path.join(self.root, "output"))
+                if n.startswith(".nexus-")]
+
+
+def in_order(m):
+    """No shot started before the one it carries on from was done."""
+    s = m.spans()
+    return all(s[b][0] > s[a][1] for b, a in RUNS.items()
+               if a and b in s and a in s)
+
+
+def on(m, when, do):
+    """Calls do(event) once, at the first event that fits."""
+    seen = []
+
+    def look(e):
+        if not seen and when(e):
+            seen.append(1)
+            do(e)
+    m.on = look
+
+
+def starts(shot, gpu=None):
+    return lambda e: e.get("shot") == shot and e.get("stage") == "sample" \
+        and (gpu is None or e["gpu"] == gpu)
+
+
+# ---------------------------------------------------------------------------
+
+def share_checks(m, a, b):
+    m.project(CUTS, {"geiru_drop": True})
+    m.use(a, b)
+    for w in (a, b):
+        w.reset()
+        w.set(hold=["*"])
+    let_go = threading.Event()
+    got = {}
+
+    def hook(what, st, send):
+        """The master stands still too, until all three are at work."""
+        if not let_go.is_set():
+            check("the master's own first shot is the start of the longest "
+                  "run", st["user_prompt"] == "prompt 1", st["user_prompt"])
+            for w in (a, b):
+                w.until(lambda s: any(e[0] == "start" for e in s["log"]))
+            got["mark"] = m.J.load_progress(m.id)["running"]
+            got["running"] = m.events[-1]["running"]
+            for w in (a, b):
+                w.set(hold=[])
+            let_go.set()
+    m.hook = hook
+    out = m.job()
+    m.hook = lambda what, st, send: None
+    run, mark = got["running"], got["mark"]
+    check("three cuts are made at the same time, the longest runs first",
+          {r["shot"] for r in run} == {"s1", "s6", "s5"} or
+          {r["shot"] for r in run} == {"s1", "s6", "s4"}, run)
+    check("each on its own GPU, with a number of its own",
+          {r["gpu"] for r in run} == {"This PC", "GPU A", "GPU B"}
+          and len({r["attempt"] for r in run}) == 3, run)
+    check("the running mark lists them all for a panel opened now",
+          mark["shot"] == "s1" and mark["gpus"] == 3 and mark["done"] == 0
+          and [j["shot"] for j in mark["jobs"]] == [r["shot"] for r in run]
+          and mark["prompt_id"] == "p1" and mark["of"] == 7, mark)
+    spans = m.spans()
+    check("no shot starts before the one it carries on from is done",
+          in_order(m) and len(spans) == 7, spans)
+    check("every shot is done and counts as current",
+          set(m.status().values()) == {"done"}, m.status())
+    check("every clip is made from the master's own files, on any GPU",
+          all(m.right(s) for s in RUNS),
+          [s for s in RUNS if not m.right(s)])
+    theirs = {e[2] for w in (a, b) for e in w.set()["made"]}
+    away = [s for s, v in spans.items() if v[2] != "This PC"]
+    check("and is byte for byte what the worker made", away and all(
+        sha(m.files(s)[0]) in theirs for s in away), away)
+    check("the answer counts the shots of every GPU",
+          sum(out["gpus"].values()) == 7 and out["made"] == list(RUNS)
+          and out["notes"] == [] and set(out["gpus"]) <= {
+              "This PC", "GPU A", "GPU B"} and len(out["gpus"]) == 3, out)
+    fields = {"shot", "n", "of", "fraction", "attempt", "preview", "stage",
+              "state", "gpu", "running", "done", "gpus", "left_out"}
+    about = [e for e in m.events if e.get("shot")]
+    check("every event says all that the panel needs",
+          all(fields <= set(e) for e in about),
+          [fields - set(e) for e in about if not fields <= set(e)][:2])
+    ends = [e for e in about if e["stage"] == "shot"]
+    check("a finished shot says how long it took, on which GPU",
+          all(e["seconds"] >= 0 and e["gpu"] == spans[e["shot"]][2]
+              for e in ends) and [e["done"] for e in ends]
+          == list(range(1, 8)) and ends[-1]["fraction"] == 1.0
+          and ends[-1]["running"] == [], ends[-1])
+    tags = {p[1]["node_id"]: p for p in m.previews}
+    numbers = {"h3mv-r1-%d" % e["attempt"]: e["shot"] for e in about}
+    check("the workers' previews reach the tab that started the job, with "
+          "the number of their shot", tags and all(
+              p[0] == "kj_preview_override" and p[2] == "tab1"
+              and p[1]["image"] == "prompt " + numbers[t][1:]
+              for t, p in tags.items()), list(tags))
+    p = m.J.load_progress(m.id)
+    check("nothing is left running, no file is left over",
+          p["running"] is None and p["last_error"] is None
+          and m.temp() == [], (p["running"], m.temp()))
+    for w in (a, b):
+        w.until(lambda s: s["queue"] == [0, 0])
+        end = time.monotonic() + 10
+        home = os.path.join(w.root, "output", "Nexus", "_worker")
+        while os.listdir(home) != ["blobs"] and time.monotonic() < end:
+            time.sleep(0.01)
+        check("the worker keeps the files it was sent, not the shots",
+              os.listdir(home) == ["blobs"], os.listdir(home))
+    m.job()
+    check("a second press makes nothing", m.events[-1]["of"] == 0)
+
+    # both kinds of note stay: the same shot counts as current without it
+    os.remove(os.path.join(m.J.project_dir(m.id), "progress.json"))
+    check("the note in the take says so too",
+          set(m.status().values()) == {"done"}, m.status())
+
+
+def follow_checks(m, a, b):
+    """One run, whose shots go to whoever is free: here never the same GPU
+    twice, because the other one is busy."""
+    m.project([(0, CUT, {}), (60, ON, {}), (110, ON, {})])
+    m.use(a, b, master=False)
+    a.reset(), b.reset()
+    b.set(foreign=True)
+    b.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+    b.until(lambda s: s["queue"] == [1, 0])
+
+    def turn(e):
+        if e["stage"] == "shot" and e["shot"] == "s1":
+            # from now on A is busy, and B is free
+            a.set(foreign=True)
+            a.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+            b.set(foreign=False)
+    m.on = turn
+    out = m.job()
+    a.set(foreign=False)
+    spans = m.spans()
+    check("a worker with work of its own gets no shot until it is free",
+          [spans[s][2] for s in ("s1", "s2")] == ["GPU A", "GPU B"], spans)
+    check("a shot that carries on over there gets the clips before it",
+          m.right("s2") and m.right("s3") and in_order(m), spans)
+    check("a master that does not take part makes no shot",
+          m.calls == [] and "This PC" not in out["gpus"], out)
+    a.until(lambda s: s["queue"] == [0, 0])
+
+
+def plain_checks(m, a):
+    """Without workers everything is as before."""
+    for text, setup, gpus in (
+            ("Distributed is not installed", dict(master=None), "all"),
+            ("only this PC was asked for", dict(), "this"),
+            ("no worker is switched on", dict(master=True), "all")):
+        m.project(CUTS)
+        a.reset()
+        m.use(*([a] if gpus == "this" else []), **setup)
+        out = m.job(gpus=gpus)
+        check(text + ": this PC makes every shot in the list's order",
+              m.made() == ["prompt %d" % k for k in range(1, 8)]
+              and out["gpus"] == {"This PC": 7} and out["notes"] == []
+              and all(len(e["running"]) <= 1 and e["gpus"] == 1
+                      for e in m.events) and a.set()["log"] == [],
+              (m.made(), out))
+    m.project(TWO)
+    m.use(master=False)
+    out = m.job()
+    check("a master that does not take part works when nobody else is there",
+          out["gpus"] == {"This PC": 2}, out)
+
+
+def out_checks(m, a, b):
+    """Workers that cannot be used, and why."""
+    cases = [
+        ("another version", dict(version="0.9"), dict(version="1.4.0"),
+         "version 0.9"),
+        ("a missing model", dict(models={"h3.safetensors": None}),
+         dict(models={"h3.safetensors": 7}),
+         "model h3.safetensors is not there"),
+        ("another file with the same name",
+         dict(models={"turbo.safetensors": 9}),
+         dict(models={"turbo.safetensors": 7}), "is another file there"),
+        ("the master itself", dict(instance=m.W.INSTANCE),
+         dict(instance=uuid.uuid4().hex), "this PC's own"),
+    ]
+    now = m.W.VERSION
+    for text, wrong, fine, word in cases:
+        if "version" in fine:
+            fine["version"] = now
+        m.project(TWO)
+        a.reset()
+        a.set(**wrong)
+        m.use(a)
+        out = m.job()
+        listed = m.F.gpus(m.id)
+        a.set(**fine)
+        check("%s: left out, with the reason, and this PC makes the shots"
+              % text, out["gpus"] == {"This PC": 2} and "GPU A was not used"
+              in out["notes"][0] and word in out["notes"][0], out["notes"])
+        g = listed["gpus"]
+        check("the panel's list says the same", g[0]["state"] == "ready"
+              and g[1]["state"] == "out" and word in g[1]["why"], g)
+    m.project(TWO, {"patches": {"sparse": {"enabled": True}}})
+    a.set(nodes=["BlockSparseAttention"])
+    kept = set(wt.NODES)
+    m.use(a, master=False)
+    out = m.job()
+    wt.NODES.clear()
+    wt.NODES.update(kept)
+    check("a speed patch that only runs there leaves a worker out",
+          "sparse runs only there" in out["notes"][0], out["notes"])
+    m.use(b, b)
+    out = m.job(shots=["s1"])
+    check("the same ComfyUI listed twice is used once", any(
+        "same ComfyUI" in n for n in out["notes"]) or out["gpus"]
+        == {"This PC": 1}, out)
+    m.use(b, problems=[{"name": "Old one", "text": "it has no address"}])
+    out = m.job(shots=["s1"])
+    check("what Distributed itself says about a worker is passed on",
+          any("Old one was not used: it has no address" in n
+              for n in out["notes"]), out["notes"])
+    got = m.F.gpus(m.id)
+    check("also in the panel's list", got["installed"] and got["master"]
+          and [(g["name"], g["type"], g["state"]) for g in got["gpus"]]
+          == [("This PC", "master", "ready"), ("GPU A", "local", "ready"),
+              ("Old one", "remote", "out")], got)
+    b.set(foreign=True)
+    b.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+    b.until(lambda s: s["queue"] == [1, 0])
+    # somebody takes the call and hangs up at once
+    import socketserver
+    mute = socketserver.TCPServer(("127.0.0.1", 0),
+                                  socketserver.BaseRequestHandler)
+    threading.Thread(target=mute.serve_forever, daemon=True).start()
+    m.use(b, "http://127.0.0.1:%d" % mute.server_address[1], master=False)
+    got = m.F.gpus(m.id)
+    mute.shutdown()
+    b.set(foreign=False)
+    check("busy, offline, and a master that is switched off",
+          [g["state"] for g in got["gpus"]] == ["out", "busy", "offline"]
+          and all(g["why"] for g in got["gpus"][::2]), got)
+    m.use(master=None)
+    check("without Distributed only this PC is listed", m.F.gpus(m.id)
+          == {"installed": False, "master": True, "gpus": [
+              {"id": "master", "name": "This PC", "type": "master",
+               "state": "ready", "why": ""}]})
+    b.until(lambda s: s["queue"] == [0, 0])
+
+
+def login_checks(m, a):
+    """An address with a login in it: used, never shown."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    heads = []
+
+    class Door(BaseHTTPRequestHandler):
+        def do_GET(self):
+            heads.append(self.headers.get("Authorization"))
+            self.send_response(302 if len(heads) > 1 else 401)
+            self.send_header("Location", a.url + "/queue")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+    door = HTTPServer(("127.0.0.1", 0), Door)
+    threading.Thread(target=door.serve_forever, daemon=True).start()
+    url = "http://me:p%%40ss@127.0.0.1:%d" % door.server_port
+    logged = []
+
+    class Keep(base.sys.modules["logging"].Handler):
+        def emit(self, record):
+            logged.append(record.getMessage())
+    keep = Keep()
+    m.F.log.addHandler(keep)
+    m.project(TWO)
+    m.use(url, "http://me:p%40ss@bad host:x")
+    out = m.job()
+    said = json.dumps([out, m.events, m.F.gpus(m.id), logged])
+    m.F.log.removeHandler(keep)
+    door.shutdown()
+    check("the login is sent as a header", heads[0] == "Basic bWU6cEBzcw==",
+          heads)
+    check("and is in no event, note, list or log line", "wants a login"
+          in said and "p%40ss" not in said and "p@ss" not in said
+          and "me:" not in said and "127.0.0.1" not in said, said[-600:])
+    check("another address the worker names is not followed",
+          len(heads) == 2 and a.set()["log"] is not None, heads)
+
+
+def fail_checks(m, a, b):
+    m.project(TWO)
+    a.reset(), b.reset()
+    a.set(fail={"prompt 1": 1, "prompt 2": 1})
+    m.use(a, master=False)
+    m.job(error=True)
+    p = m.J.load_progress(m.id)
+    check("a shot that fails with nobody else to try it ends the job with "
+          "its error, which names the shot and the GPU",
+          "failed on GPU A" in str(m.error)
+          and "no memory left" in str(m.error)
+          and "Shot" in str(m.error)
+          and p["last_error"]["text"] == str(m.error)
+          and p["last_error"]["shot"] in ("s1", "s2")
+          and p["running"] is None, (m.error, p["last_error"]))
+
+    m.project([(0, CUT, {})])
+    a.reset()
+    a.set(fail={"prompt 1": 1})
+    b.set(foreign=True)     # so that A is asked first
+    b.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+    b.until(lambda s: s["queue"] == [1, 0])
+    on(m, lambda e: e.get("gpu") == "GPU A",
+       lambda e: b.set(foreign=False))
+    m.use(a, b, master=False)
+    out = m.job()
+    check("a shot that fails on one worker is made on another", out["gpus"]
+          == {"GPU B": 1} and m.right("s1")
+          and m.J.load_progress(m.id)["last_error"] is None, out)
+
+    # twice: on both workers
+    m.project([(0, CUT, {})])
+    a.reset(), b.reset()
+    a.set(fail={"prompt 1": 5}), b.set(fail={"prompt 1": 5})
+    m.job(error=True)
+    tried = [w.set()["log"] for w in (a, b)]
+    check("two failures end the job; no third try", "no memory left"
+          in str(m.error) and sum(e[0] == "start" for log in tried
+                                  for e in log) == 2, (m.error, tried))
+
+    # the master fails, a worker makes it; a shot being made is finished
+    m.project(CUTS[:2])
+    a.reset(), b.reset()
+    count = []
+
+    def bad(what, st, send):
+        count.append(st["user_prompt"])
+        raise RuntimeError("out of memory here")
+    m.hook = bad
+    m.use(a)
+    b.reset()
+    out = m.job()
+    check("a shot that fails on this PC is made by a worker",
+          out["gpus"].get("GPU A") == 2 and "prompt 1" in count
+          and m.right("s1") and m.right("s2") or out["gpus"]
+          == {"GPU A": 2}, (out, count))
+    m.hook = lambda what, st, send: None
+
+    # the last try is this PC's own
+    m.project([(0, CUT, {}), (60, CUT, {})])
+    a.reset(), b.reset()
+    a.set(fail={"prompt 1": 5, "prompt 2": 5})
+    b.set(fail={"prompt 1": 5, "prompt 2": 5})
+    m.use(a, b)
+    out = m.job()
+    check("when workers fail, this PC makes the last try",
+          out["gpus"] == {"This PC": 2} and all(m.right(s) for s in (
+              "s1", "s2")), out)
+
+
+def error_waits_checks(m, a, b):
+    """An error lets the shots being made finish, and starts no other."""
+    m.project(CUTS)
+    a.reset(), b.reset()
+    a.set(fail={"*": 0}, hold=["*"])
+    b.set(hold=["*"])
+    m.use(a, b, master=False)
+
+    def go(e):
+        # both stand still: one fails twice over, the other is let go last
+        log = a.until(lambda s: any(x[0] == "start" for x in s["log"]))["log"]
+        name = next(x[2] for x in log if x[0] == "start")
+        fail = {"prompt %d" % k: 9 for k in range(1, 8)}
+        b.set(fail={name: 9})
+        a.set(fail=fail, hold=[])
+        threading.Thread(target=lambda: (
+            a.until(lambda s: any(x[0] == "raised" for x in s["log"])),
+            b.set(hold=[])), daemon=True).start()
+    seen = set()
+
+    def both(e):
+        if e.get("stage") == "sample":
+            seen.add(e["gpu"])
+            if len(seen) == 2:
+                m.on = lambda e: None
+                go(e)
+    m.on = both
+    m.job(error=True)
+    st = m.status()
+    done = [e["shot"] for e in m.events if e.get("stage") == "shot"
+            and e["state"] == "done"]
+    check("the job ends with an error after what was running is finished "
+          "and stored", m.error is not None and done and all(
+              st[s] == "done" for s in done)
+          and m.J.load_progress(m.id)["running"] is None, (m.error, st))
+    check("a worker where two shots in a row failed gets no more", any(
+        "in a row" in x["why"] for x in m.events[-1]["left_out"])
+        or sum(e[0] == "start" for e in a.set()["log"]) == 1,
+        m.events[-1]["left_out"])
+
+
+def lost_checks(m, a, folder):
+    m.project([(0, CUT, {}), (60, ON, {})])
+    a.reset()
+    c = wt.Worker(os.path.join(folder, "dying"))
+    c.set(hold=["*"])
+    m.use(c, a, master=False)
+    a.set(foreign=True)
+    a.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+    a.until(lambda s: s["queue"] == [1, 0])
+
+    def die(e):
+        c.close()
+        a.set(foreign=False)
+    on(m, starts("s1", "GPU A"), die)
+    out = m.job()
+    check("a worker that dies in the middle of a shot is left out, and the "
+          "shot is made elsewhere", out["gpus"] == {"GPU B": 2}
+          and "GPU A was not used: it does not answer any more"
+          in out["notes"][0] and m.right("s1") and m.right("s2"), out)
+
+    # the only one, with a master that does not take part
+    m.project([(0, CUT, {})])
+    a.reset()
+    a.set(hold=["*"])
+    m.use(a, master=False)
+    once, dead = m.F.Client.once, []
+
+    def silent(self, *args, **more):
+        if dead:
+            raise m.F.NoAnswer()
+        return once(self, *args, **more)
+    m.F.Client.once = silent
+    on(m, starts("s1"), dead.append)
+    out = m.job()
+    m.F.Client.once = once
+    a.set(hold=[])
+    a.until(lambda s: s["queue"] == [0, 0])
+    check("when every worker is lost this PC does the work",
+          out["gpus"] == {"This PC": 1}, out)
+
+    # started again: it answers, but knows nothing of the shot
+    m.project([(0, CUT, {})])
+    a.reset()
+    a.set(hold=["*"])
+    m.use(a, master=False)
+    jobs = []
+    real = m.F.Client.submit
+
+    def submit(self, jid, job):
+        jobs.append(jid)
+        return real(self, jid, job)
+    m.F.Client.submit = submit
+    asked = m.F.Client.ours
+
+    def ours(self, path, data=None, **query):
+        got = asked(self, path, data, **query)
+        return {"state": "gone"} if path == "job" else got
+    m.F.Client.ours = ours
+    out = m.job()
+    m.F.Client.submit, m.F.Client.ours = real, asked
+    now = a.until(lambda s: s["queue"] == [0, 0])
+    check("a worker that does not know its shot any more is out, and the "
+          "shot is taken back from it", out["gpus"] == {"This PC": 1}
+          and "lost the shot" in out["notes"][0]
+          and jobs[0] in now["interrupts"], (out, now["interrupts"]))
+
+    # stands still
+    still, m.F.STILL = m.F.STILL, 0.3
+    a.reset()
+    a.set(hold=["*"])
+    m.project([(0, CUT, {})])
+    out = m.job()
+    m.F.STILL = still
+    check("a shot without any progress for too long is taken back",
+          out["gpus"] == {"This PC": 1} and "stood still" in out["notes"][0],
+          out)
+    a.reset()
+    a.until(lambda s: s["queue"] == [0, 0])
+
+
+def queue_checks(m, a):
+    """Somebody else's prompt slips in ahead of the shot."""
+    m.project([(0, CUT, {})])
+    a.reset()
+    m.use(a, master=False)
+    limit, m.F.QUEUED = m.F.QUEUED, 0.2
+    real, ids = m.F.Client.submit, []
+
+    def submit(self, jid, job):
+        if not ids:
+            a.set(foreign=True)
+            a.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+            a.until(lambda s: s["queue"] == [1, 0])
+        else:
+            m.F.QUEUED = limit
+        ids.append(jid)
+        return real(self, jid, job)
+    m.F.Client.submit = submit
+    m.on = lambda e: a.set(foreign=False) if "is busy" in (
+        e.get("note") or "") else None
+    out = m.job()
+    m.F.Client.submit, m.F.QUEUED = real, limit
+    now = a.set()
+    check("a shot that waits too long behind other work is taken out of the "
+          "queue, and handed out again later without counting as a failure",
+          out["gpus"] == {"GPU A": 1} and len(ids) == 2
+          and sum(e[0] == "start" for e in now["log"]) == 1
+          and now["interrupts"] == [] and out["notes"] == [], (out, now))
+
+    # an answer to /prompt gets lost; and an older ComfyUI's own ids
+    for text, more in (("the answer to the queueing got lost", {"lose": 1}),
+                       ("a worker picks its own prompt id",
+                        {"own_ids": True})):
+        m.project([(0, CUT, {})])
+        a.reset()
+        a.set(**more)
+        out = m.job()
+        now = a.set()
+        check("%s: the shot is made once" % text, out["gpus"]
+              == {"GPU A": 1} and sum(e[0] == "start" for e in now["log"])
+              == 1 and m.right("s1"), (out, now["log"]))
+    a.reset()
+
+
+def stop_checks(m, a, b):
+    m.project(CUTS)
+    a.reset(), b.reset()
+    a.set(hold=["*"])
+    b.set(hold=["*"])
+    m.use(a, b, master=False)
+    seen = set()
+
+    def both(e):
+        if e.get("stage") == "sample":
+            seen.add(e["gpu"])
+            if len(seen) == 2:
+                base.STOP[0] = True
+    m.on = both
+    t = time.monotonic()
+    m.job(error=True)
+    took = time.monotonic() - t
+    base.STOP[0] = False
+    count = len(m.events)
+    states = [w.until(lambda s: s["queue"] == [0, 0]) for w in (a, b)]
+    p = m.J.load_progress(m.id)
+    check("Stop leaves the job as ComfyUI's own interrupt, soon",
+          type(m.error) is base.Interrupted and took < 15
+          and p["last_error"] is None and p["running"] is None,
+          (m.error, took))
+    check("and stops exactly the two shots on the workers", all(
+        len(s["interrupts"]) == 1 and s["log"][-1][0] == "interrupted"
+        and s["log"][-1][1] == s["interrupts"][0] for s in states),
+        [s["log"] for s in states])
+    check("nothing is stored or said afterwards", set(m.status().values())
+          == {"missing"} and len(m.events) == count and m.temp() == [],
+          (m.status(), m.temp()))
+    check("nothing can be given up any more", "not being rendered" in raises(
+        ValueError, m.V.ask, m.id, *(next((e["shot"], e["attempt"])
+                                          for e in m.events
+                                          if e.get("attempt"))), "skip")
+        and m.V._LIVE == {}, m.V._LIVE)
+    check("no thread is left", not [t for t in threading.enumerate()
+                                    if t.name.startswith("music video")],
+          threading.enumerate())
+    a.reset(), b.reset()
+
+    # Stop while a result is on its way: made there, not stored here
+    m.project([(0, CUT, {}), (60, CUT, {})])
+    real = m.F.Client.fetch
+
+    def fetch(self, jid, item, path):
+        real(self, jid, item, path)
+        base.STOP[0] = True
+        self.stop.wait(20)          # the job is closed by now
+    m.F.Client.fetch = fetch
+    m.job(error=True)
+    m.F.Client.fetch = real
+    base.STOP[0] = False
+    check("a result that comes back after Stop is thrown away",
+          type(m.error) is base.Interrupted
+          and set(m.status().values()) == {"missing"} and m.temp() == [],
+          m.status())
+
+    # Stop while a result is being stored: the job waits for it
+    m.project([(0, CUT, {})])
+    keep, order = m.R.view.publish_take, []
+
+    def publish(*args):
+        base.STOP[0] = True
+        time.sleep(0.1)             # room for a job that would not wait
+        order.append("stored")
+        return keep(*args)
+    m.R.view.publish_take = publish
+    m.use(a, master=False)
+    m.job(error=True)
+    order.append("over")
+    m.R.view.publish_take = keep
+    base.STOP[0] = False
+    check("a result that was being stored when Stop came is stored whole, "
+          "before the job is over", order == ["stored", "over"]
+          and m.status() == {"s1": "done"} and m.right("s1"),
+          (order, m.status()))
+    for w in (a, b):
+        w.reset()
+        w.until(lambda s: s["queue"] == [0, 0])
+
+    # Stop inside the master's own shot
+    m.project([(0, CUT, {}), (60, CUT, {})])
+    a.set(hold=["*"])
+    m.use(a)
+
+    def inside(what, st, send):
+        a.until(lambda s: any(e[0] == "start" for e in s["log"]))
+        raise base.Interrupted()
+    m.hook = inside
+    m.job(error=True)
+    m.hook = lambda what, st, send: None
+    now = a.until(lambda s: s["queue"] == [0, 0])
+    check("Stop during this PC's own shot also stops the worker",
+          type(m.error) is base.Interrupted and len(now["interrupts"]) == 1,
+          now["interrupts"])
+    a.reset()
+
+
+def drop_checks(m, a):
+    V = m.V
+
+    def give_up(how):
+        def do(e):
+            V.ask(m.id, e["shot"], e["attempt"], how)
+        return do
+    m.project([(0, CUT, {}), (60, ON, {}), (110, CUT, {})])
+    m.use(a, master=False)
+    a.reset()
+    a.set(hold=["prompt 1"])
+    seeds = {s["id"]: s["seed"] for s in m.J.load(m.id)["shots"]}
+
+    def again(e):
+        V.ask(m.id, e["shot"], e["attempt"], "again")
+        threading.Thread(target=lambda: (a.until(lambda s: ["ended"]
+                                                 in s["log"]),
+                                         a.set(hold=[])),
+                         daemon=True).start()
+    on(m, starts("s1"), again)
+    out = m.job()
+    log = [e for e in a.set()["log"] if e[0] == "start"]
+    new = {s["id"]: s["seed"] for s in m.J.load(m.id)["shots"]}
+    check("Try a new seed: the same shot at once on a worker, with another "
+          "seed", [e[2] for e in log[:2]] == ["prompt 1"] * 2
+          and log[0][3] == seeds["s1"] and log[1][3] == new["s1"]
+          != seeds["s1"] and out["made"] == ["s1", "s2", "s3"]
+          and set(m.status().values()) == {"done"}, (log, out))
+    check("a shot given up is no failure, and the worker was not stopped",
+          out["notes"] == [] and a.set()["interrupts"] == [], out)
+
+    m.project([(0, CUT, {}), (60, ON, {}), (110, CUT, {})])
+    a.reset()
+    a.set(hold=["prompt 1"])
+    on(m, starts("s1"), give_up("skip"))
+    out = m.job()
+    check("Skip leaves it and what carries on from it, and goes on",
+          out["made"] == ["s3"] and out["skipped"] == ["s1", "s2"]
+          and "Shots 1 and 2 skipped" in out["notes"][0]
+          and m.status() == {"s1": "missing", "s2": "missing",
+                             "s3": "done"}, out)
+
+    # the click comes when the worker is done, before it is stored
+    m.project([(0, CUT, {})])
+    a.reset()
+    real = m.F.Client.fetch
+
+    def fetch(self, jid, item, path):
+        real(self, jid, item, path)
+        try:
+            V.ask(m.id, "s1", 1, "skip")
+        except ValueError:
+            pass
+    m.F.Client.fetch = fetch
+    out = m.job()
+    m.F.Client.fetch = real
+    check("a shot given up while its files come back is not stored",
+          out["made"] == [] and out["skipped"] == ["s1"]
+          and m.status() == {"s1": "missing"}, out)
+
+    # too late
+    keep, said = m.R.view.publish_take, []
+
+    def publish(*args):
+        said.append(raises(ValueError, V.ask, m.id, "s1", 1, "again"))
+        return keep(*args)
+    m.R.view.publish_take = publish
+    out = m.job()
+    m.R.view.publish_take = keep
+    check("a click while it is being stored is told it came too late",
+          said and "not being rendered" in said[0] and out["made"] == ["s1"],
+          said)
+
+
+def take_checks(m, a):
+    """The user picks another take of the clip before while the shot that
+    carries on from it is made elsewhere."""
+    m.project([(0, CUT, {}), (60, ON, {})])
+    m.use(master=None)
+    m.job(shots=["s1"])
+    m.job(shots=["s1"])
+    m.use(a, master=False)
+    a.reset()
+    a.set(hold=["*"])
+
+    def pick(e):
+        m.view.pick_take(*(m.slot("s1") + (1,)))
+        a.set(hold=[])
+    on(m, starts("s2"), pick)
+    m.job(shots=["s2"])
+    check("another take picked meanwhile: the clip is kept, but has to be "
+          "made again", m.status()["s2"] == "hard"
+          and os.path.isfile(m.files("s2")[0]), m.status())
+    m.job()
+    check("and the next Render does", m.status()["s2"] == "done"
+          and m.right("s2"), m.status())
+
+    # a result that does not fit is not stored
+    m.project([(0, CUT, {})])
+    a.reset()
+    keep = m.F.Client.fetch
+
+    def wrong(self, jid, item, path):
+        keep(self, jid, item, path)
+        if item["name"] == "latent.safetensors":
+            wt.REAL_LATENT(path, 107, 0, 0)
+    m.F.Client.fetch = wrong
+    m.job(error=True)
+    m.F.Client.fetch = keep
+    check("a clip of another length than asked for is refused",
+          "wrong place" in str(m.error) and "Shot 1" in str(m.error)
+          and m.status() == {"s1": "missing"}
+          and not os.path.exists(m.R._slot(*m.slot("s1"))), m.error)
+
+    def torn(self, jid, item, path):
+        keep(self, jid, dict(item, sha256="0" * 64), path)
+    m.F.Client.fetch = torn
+    m.job(error=True)
+    m.F.Client.fetch = keep
+    check("and so is a file that comes back damaged",
+          "damaged" in str(m.error) and m.status() == {"s1": "missing"},
+          m.error)
+
+
+# ---------------------------------------------------------------------------
+
+def manifest(m, shot):
+    chain, clip = m.slot(shot)
+    root = os.path.join(os.path.dirname(m.R._slot(chain, 1)), "upscale")
+    folder = m.plan_of.clip_dir(root, clip)
+    return root, clip, m.plan_of.read_json(
+        os.path.join(folder, "manifest.json"))
+
+
+def did(m, *workers):
+    """What Chain Upscale did: {(run, clip) or clip on a worker: what}."""
+    here = {(e[1], e[2]): e[3] for e in m.log if e[0] == "upscale"}
+    there = [e for w in workers for e in w.set()["made"]
+             if e[0] == "upscale"]
+    return here, there
+
+
+def upscale_checks(m, a, b):
+    m.project(CUTS)
+    m.use(master=None)
+    m.job()
+    a.reset(), b.reset()
+    m.use(a, b)
+    out = m.job("upscale")
+    check("every shot is upscaled, each after the one it carries on from",
+          out["made"] == list(RUNS) and in_order(m)
+          and sum(out["gpus"].values()) == 7, (out, m.spans()))
+    run = [r for e in m.events for r in e["running"]]
+    check("an upscale has no number and no preview", run and all(
+        r["attempt"] is None and r["preview"] is False for r in run)
+        and not any("attempt" in e for e in m.events))
+    marks = m.M.upscales(m.J.load(m.id), m.J.load_progress(m.id))
+    check("the movie finds every one of them current", all(marks.values()),
+          marks)
+    seeds, right = {}, []
+    for s in RUNS:
+        root, clip, x = manifest(m, s)
+        chain = m.plan_of.read_json(os.path.join(root, "chain.json"))
+        latent = m.plan_of.clip_latent(root, clip)
+        with open(latent, encoding="utf-8") as f:
+            made = json.load(f)
+        before = sha(m.plan_of.clip_latent(root, clip - 1)) if clip > 1 \
+            else None
+        with open(m.plan_of.clip_video(root, clip), encoding="utf-8") as f:
+            video = json.load(f)
+        right.append(made[:3] == [sha(m.R._slot(m.slot(s)[0], clip)),
+                                  before, chain["seed"]]
+                     and video[0] == sha(latent)
+                     and video[2] == m.file("song.wav")
+                     and x["settings"]["seed"] == chain["seed"])
+        seeds.setdefault(root, chain["seed"])
+    check("from the master's clips, the upscale before and the chain's one "
+          "seed", all(right), right)
+    root, clip, x = manifest(m, "s2")
+    label = m.S.sound_label(m.S.report(m.slot("s2")[0])[1])
+    check("the record has this PC's own stamps and song",
+          x["source"] == m.plan_of.stamp(m.R._slot(m.slot("s2")[0], 2))
+          and x["previous"] == m.plan_of.stamp(m.plan_of.clip_latent(root, 1))
+          and x["mp4_key"]["song"] == label
+          and "song.wav" in label, x)
+
+    # again: nothing
+    a.reset(), b.reset()
+    out = m.job("upscale")
+    here, _ = did(m)
+    logs = a.set()["log"] + b.set()["log"]
+    check("a second press starts nothing anywhere", here == {}
+          and logs == [] and out["made"] == list(RUNS)
+          and out["gpus"] == {}, (here, logs, out))
+    check("and leaves the marks as they were", marks == m.M.upscales(
+        m.J.load(m.id), m.J.load_progress(m.id)))
+
+    # only this PC now: Chain Upscale would take another PC's for its own
+    m.use(master=None)
+    out = m.job("upscale")
+    here, _ = did(m)
+    check("without the workers their upscales are kept too",
+          len(here) == 7 and set(here.values()) == {"nothing"}, here)
+
+    # only the video's settings
+    m.use(a, b, master=False)
+    m.change(lambda p: p["settings"].update(crf=20))
+    a.reset(), b.reset()
+    out = m.job("upscale")
+    here, _ = did(m)
+    logs = a.set()["log"] + b.set()["log"]
+    check("another quality only makes the videos again, on this PC, also "
+          "when it does not take part", len(here) == 7
+          and set(here.values()) == {"video"} and logs == []
+          and out["gpus"] == {"This PC": 7}, (here, logs))
+    # the refine's settings
+    m.change(lambda p: p["settings"].update(upscale_steps=7))
+    a.reset(), b.reset()
+    out = m.job("upscale")
+    check("other steps make them all again, on the workers",
+          "This PC" not in out["gpus"] and sum(out["gpus"].values()) == 7
+          and did(m)[0] == {}, out)
+
+    # one chain's noise seed is another: its upscales do not count
+    root, _, x = manifest(m, "s4")
+    path = os.path.join(root, "chain.json")
+    m.plan_of.write_json(path, dict(m.plan_of.read_json(path), seed=5))
+    out = m.job("upscale")
+    check("an upscale with another seed than its chain's is made again",
+          sum(out["gpus"].values()) == 1
+          and manifest(m, "s4")[2]["settings"]["seed"] == 5, out)
+    # and one that was decoded by older code
+    root, clip, x = manifest(m, "s2")
+    m.plan_of.write_json(os.path.join(m.plan_of.clip_dir(root, clip),
+                                      "manifest.json"), dict(x, decode="old"))
+    out = m.job("upscale")
+    check("one with an old record is not skipped, but left to Chain Upscale "
+          "here", out["gpus"] == {"This PC": 1}, out)
+    m.plan_of.write_json(os.path.join(m.plan_of.clip_dir(root, clip),
+                                      "manifest.json"), x)
+
+    # from before the notes
+    root, clip, x = manifest(m, "s5")
+    path = os.path.join(m.plan_of.clip_dir(root, clip), "manifest.json")
+    m.plan_of.write_json(path, {k: v for k, v in x.items()
+                                if not k.startswith("mv_")})
+    out = m.job("upscale")
+    check("one without our notes stays here, and gets them",
+          out["gpus"] == {"This PC": 1}
+          and "mv_key" in manifest(m, "s5")[2]
+          and "mv_latent_key" in manifest(m, "s5")[2], out)
+
+    # the clip is rendered again while its upscale is away
+    m.change(lambda p: p["settings"].update(upscale_steps=5))
+    a.reset(), b.reset()
+    a.set(hold=["prompt 4"])
+    m.use(a, master=False)
+    chain, clip = m.slot("s4")
+    old = manifest(m, "s4")[2]
+
+    def redo(e):
+        with open(m.R._slot(chain, clip), "rb") as f:
+            data = f.read()
+        tmp = m.R._slot(chain, clip) + ".new"
+        with open(tmp, "wb") as f:
+            f.write(data + b" ")
+        os.replace(tmp, m.R._slot(chain, clip))
+        check("the old upscale is there until the new one is stored",
+              manifest(m, "s4")[2] == old)
+        a.set(hold=[])
+    on(m, starts("s4"), redo)
+    out = m.job("upscale", shots=["s4"])
+    root, _, x = manifest(m, "s4")
+    log = [e for e in a.set()["log"] if e[0] == "start"]
+    check("an upscale of a clip that was changed meanwhile is thrown away "
+          "and made again from the new one", len(log) == 2
+          and out["gpus"] == {"GPU A": 1}
+          and x["source"] == m.plan_of.stamp(m.R._slot(chain, clip)),
+          (log, out))
+
+    # somebody else upscales the same clip meanwhile, on a server that
+    # shares the folders
+    m.change(lambda p: p["settings"].update(upscale_steps=4))
+    a.reset()
+    a.set(hold=["prompt 4"])
+
+    def other(e):
+        m.plan_of.write_json(os.path.join(
+            m.plan_of.clip_dir(root, clip), "manifest.json"),
+            dict(manifest(m, "s4")[2], elsewhere=True))
+        a.set(hold=[])
+    on(m, starts("s4"), other)
+    m.job("upscale", shots=["s4"])
+    log = [e for e in a.set()["log"] if e[0] == "start"]
+    check("an upscale finished elsewhere meanwhile is not replaced by the "
+          "late one", len(log) == 2, log)
+
+    # a result that is not what was asked for
+    m.change(lambda p: p["settings"].update(upscale_steps=6))
+    a.reset()
+    keep = m.F.Client.fetch
+    before = {k: (sha(k)) for k in all_files(root)}
+    for text, change in (
+            ("without the song", lambda x: x["mp4_key"].pop("song")),
+            ("with another seed", lambda x: x["settings"].update(seed=1)),
+            ("with another quality", lambda x: x["mp4_key"].update(
+                encode="CRF 1, slow, 320k, CPU")),
+            ("half finished", lambda x: x.update(mp4_done=False)),
+            ("not decoded today's way", lambda x: x.update(decode="cold"))):
+        def fetch(self, jid, item, path):
+            keep(self, jid, item, path)
+            if item["name"] == "manifest.json":
+                x = m.plan_of.read_json(path)
+                change(x)
+                m.plan_of.write_json(path, x)
+        m.F.Client.fetch = fetch
+        m.job("upscale", shots=["s4"], error=True)
+        check("an upscale that comes back %s is refused, and nothing of the "
+              "old one is lost" % text, "other settings" in str(m.error)
+              and before == {k: sha(k) for k in all_files(root)}, m.error)
+    m.F.Client.fetch = keep
+
+    # storing it fails halfway
+    real = m.view._TakeChange.install
+    count = []
+
+    def install(self, src, dst):
+        count.append(dst)
+        if len(count) == 2:
+            raise OSError("the disk is full")
+        return real(self, src, dst)
+    m.view._TakeChange.install = install
+    m.job("upscale", shots=["s4"], error=True)
+    m.view._TakeChange.install = real
+    check("when it cannot be stored whole, the old one is put back",
+          "disk is full" in str(m.error)
+          and before == {k: sha(k) for k in all_files(root)},
+          (m.error, set(all_files(root)) ^ set(before)))
+
+    # another container
+    a.reset()
+    m.job("upscale", shots=["s4"])
+    check("and the next try is stored", manifest(m, "s4")[2]["settings"][
+        "sigmas"] == 6 and manifest(m, "s4")[2]["mv_gpu"] == "GPU A")
+    guard_checks(m, a)
+
+
+def guard_checks(m, a):
+    """Another pack's node that guards the upscale is in the workflow."""
+    up = m.up
+    real = up._guard_class
+    up._guard_class = lambda name: object if name == "Guard" else None
+    m.change(lambda p: p["settings"].update(upscale_steps=8))
+    a.reset()
+    m.use(a, master=False)
+    render = m.R.upscale
+    m.R.upscale = lambda pid, graph, *rest: render(
+        pid, {"5": {"class_type": "Guard", "inputs": {}}}, *rest)
+    out = m.job("upscale", shots=["s4"])
+    m.R.upscale, up._guard_class = render, real
+    check("a node that guards the upscale keeps the job on this PC, and the "
+          "answer says so", out["gpus"] == {"This PC": 1}
+          and "Guard" in out["notes"][0] and a.set()["log"] == [], out)
+
+
+def all_files(root):
+    return [os.path.join(d, f) for d, _, names in os.walk(root)
+            for f in names]
+
+
+def song_checks(m, a):
+    """The same file, but another decoder over there."""
+    m.project([(0, CUT, {})])
+    m.use(a, master=False)
+    a.reset()
+    real = m.F.Client.ours
+
+    def ours(self, path, data=None, **query):
+        got = real(self, path, data, **query)
+        if path == "check" and "song" in got:
+            got["song"][0] -= 1105
+        return got
+    m.F.Client.ours = ours
+    out = m.job()
+    m.F.Client.ours = real
+    check("a worker that reads the song at another length gets no shot",
+          out["gpus"] == {"This PC": 1} and "reads the song differently"
+          in out["notes"][0] and not any(
+              e[0] == "start" for e in a.set()["log"]), out)
+
+
+def main():
+    only = sys.argv[1:]
+    # a job that never ends says where it hangs
+    faulthandler.dump_traceback_later(90, exit=True)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        a = wt.Worker(os.path.join(folder, "a"))
+        b = wt.Worker(os.path.join(folder, "b"))
+        root = os.path.join(folder, "master")
+        os.makedirs(root)
+        m = Master(root, wt.install(root))
+        try:
+            for part, args in (
+                    (share_checks, (a, b)), (follow_checks, (a, b)),
+                    (plain_checks, (a,)), (out_checks, (a, b)),
+                    (login_checks, (a,)), (fail_checks, (a, b)),
+                    (error_waits_checks, (a, b)),
+                    (lost_checks, (a, folder)), (queue_checks, (a,)),
+                    (stop_checks, (a, b)), (drop_checks, (a,)),
+                    (take_checks, (a,)), (song_checks, (a,)),
+                    (upscale_checks, (a, b))):
+                if not only or part.__name__.split("_")[0] in only:
+                    t = time.monotonic()
+                    part(m, *args)
+                    print("---- %s %.1fs" % (part.__name__,
+                                             time.monotonic() - t))
+        finally:
+            a.close()
+            b.close()
+    print()
+    print("FAILED: %s" % ", ".join(base.FAILS) if base.FAILS
+          else "All music video GPU sharing checks pass.")
+    sys.stdout.flush()
+    os._exit(1 if base.FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

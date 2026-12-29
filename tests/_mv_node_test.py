@@ -486,11 +486,27 @@ def node_checks():
     check("render passes the shots, revision, graph and panel",
           got[1:5] == ("p-000001", ["s1"], 7, {"9": {}})
           and got[5] == {"io_id": "io1", "unique_id": "9", "prompt_id": None,
-                         "request_id": "r1"}, got)
+                         "request_id": "r1", "gpus": None},
+          json.dumps(got[1:], default=str))
     check("a shot's own events pass through, only ours is final",
           any(e.get("shot") == "s1" and not e.get("final") for e in EVENTS)
           and len([e for e in EVENTS if e.get("final")]) == 1
           and final()["result"] == {"rendered": 2})
+    run("render", shots=["s1"], revision=7, gpus="this")
+    check("and which GPUs to use", of("render")[0][5]["gpus"] == "this")
+
+    import mvnode_pkg.mv_worker as W
+    real, W.run = W.run, lambda job, graph, uid: CALLS.append(
+        ("worker", job["id"], graph, uid))
+    before = json.dumps([P.plans, P.progress], default=str)
+    run("worker", project="p-000001", id="j1")
+    W.run = real
+    check("a shot for another ComfyUI touches no project here, and says "
+          "nothing to a panel", of("worker") == [("worker", "j1", {"9": {}},
+                                                 "9")]
+          and EVENTS == []
+          and before == json.dumps([P.plans, P.progress], default=str),
+          json.dumps(CALLS, default=str))
     RENDER["result"] = {"error": "Shot 2 failed"}
     run("render", shots="changed", revision=7)
     check("an error the render reports shows as an error",
@@ -621,7 +637,10 @@ async def route_checks():
     check("routes registered once", paths == sorted([
         "GET projects", "GET project", "GET models", "POST create",
         "POST delete", "POST drop", "POST save", "POST edit", "POST rebuild",
-        "POST downbeat", "POST approve"]), paths)
+        "POST downbeat", "POST approve", "GET gpus",
+        # for the Music Video of another ComfyUI
+        "GET hello", "POST check", "POST have", "POST blob", "GET job",
+        "GET file", "POST drop", "POST forget"]), paths)
 
     app = web.Application()
     app.add_routes(routes)
@@ -650,14 +669,14 @@ async def route_checks():
         ask = {"id": "v-111111", "shot": "s1", "attempt": 4, "how": "skip"}
         far, _ = await post("drop", ask, {"Sec-Fetch-Site": "cross-site"})
         late, said = await post("drop", dict(ask, attempt=3))
-        free = V.asked("v-111111")
+        free = V.asked("v-111111", "s1")
         good, _ = await post("drop", ask)
         check("a shot is given up by its own number only",
-              (far, late, free, good, V.asked("v-111111"))
+              (far, late, free, good, V.asked("v-111111", "s1"))
               == (403, 400, None, 200, "skip")
               and "not being rendered" in said["error"],
               (far, late, free, good, said))
-        V.end("v-111111")
+        V.end("v-111111", "s1")
         check("a change from another site is refused",
               status == 403 and P.plans["v-111111"]["style"] == "")
 

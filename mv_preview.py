@@ -24,7 +24,10 @@ SIDE = 640                  # longest side of the preview, in pixels
 SKIP, AGAIN = "skip", "again"
 
 _LOCK = threading.Lock()
-_LIVE = {}                  # project id -> {"shot", "attempt", "how"}
+# (project id, shot id) -> {"attempt", "how", "steps"}. Several GPUs can make
+# shots of one project at the same time. On a worker the key is
+# (mv_worker.PROJECT, job id).
+_LIVE = {}
 
 
 class Dropped(BaseException):
@@ -38,12 +41,12 @@ class Dropped(BaseException):
 
 def begin(pid, shot, attempt):
     with _LOCK:
-        _LIVE[pid] = {"shot": shot, "attempt": attempt, "how": None}
+        _LIVE[pid, shot] = {"attempt": attempt, "how": None, "steps": 0}
 
 
-def end(pid):
+def end(pid, shot):
     with _LOCK:
-        _LIVE.pop(pid, None)
+        _LIVE.pop((pid, shot), None)
 
 
 def ask(pid, shot, attempt, how):
@@ -52,27 +55,41 @@ def ask(pid, shot, attempt, how):
     if how not in (SKIP, AGAIN):
         raise ValueError("Unknown choice for this shot.")
     with _LOCK:
-        live = _LIVE.get(pid)
-        if live is None or live["shot"] != shot or live["attempt"] != attempt:
+        # the panel's own words come in here, so not every one is a key
+        live = _LIVE.get((pid, shot)) if isinstance(shot, str) else None
+        if live is None or live["attempt"] is None \
+                or live["attempt"] != attempt:
             raise ValueError("That shot is not being rendered any more.")
         live["how"] = live["how"] or how
 
 
-def asked(pid):
+def asked(pid, shot):
     with _LOCK:
-        return (_LIVE.get(pid) or {}).get("how")
+        return (_LIVE.get((pid, shot)) or {}).get("how")
 
 
-def check(pid):
-    if asked(pid):
+def check(pid, shot):
+    if asked(pid, shot):
         raise Dropped()
 
 
-def seal(pid):
+def steps(pid, shot):
+    """Sampling steps done so far: a sign that the shot is moving."""
+    with _LOCK:
+        return (_LIVE.get((pid, shot)) or {}).get("steps", 0)
+
+
+def _count(pid, shot):
+    with _LOCK:
+        if (pid, shot) in _LIVE:
+            _LIVE[pid, shot]["steps"] += 1
+
+
+def seal(pid, shot):
     """The clip is made and is about to be saved: the last look at the
     panel's choice. From here on a click is told it came too late."""
     with _LOCK:
-        live = _LIVE.get(pid)
+        live = _LIVE.get((pid, shot))
         if live is None:
             return
         if live["how"]:
@@ -115,7 +132,7 @@ def _override(model, tag, frames):
     return out.args[0]
 
 
-def watch(model, pid, tag, frames):
+def watch(model, pid, shot, tag, frames):
     """model with the preview on it, and a look at the panel's choice after
     every step."""
     import comfy.patcher_extension as ext
@@ -129,10 +146,11 @@ def watch(model, pid, tag, frames):
     def sampling(executor, noise, latent_image, sampler, sigmas, denoise_mask,
                  callback, *rest, **named):
         def step(*args):
-            check(pid)
+            check(pid, shot)
+            _count(pid, shot)
             if callback is not None:
                 callback(*args)
-        check(pid)
+        check(pid, shot)
         return executor(noise, latent_image, sampler, sigmas, denoise_mask,
                         step, *rest, **named)
 

@@ -328,6 +328,27 @@ def file_fingerprint(path):
     return digest.hexdigest()[:16]
 
 
+def either_name(name, find):
+    """(name, path) of a model file by the name another PC may have written:
+    as it is, or with the other kind of slash between its folders (Windows
+    and Linux differ). (name, None) when neither is there."""
+    other = name.replace("\\", "/") if "\\" in name \
+        else name.replace("/", "\\")
+    for n in (name, other):
+        path = find(n)
+        if path and os.path.isfile(path):
+            return n, path
+    return name, None
+
+
+def same_names(a, b):
+    """Whether two [(LoRA name, strength)] lists are the same stack, whichever
+    slash their names were written with."""
+    def plain(loras):
+        return [(n.replace("\\", "/"), s) for n, s in loras]
+    return plain(a) == plain(b)
+
+
 def weight_stamp(path, stat=None):
     """A quick fingerprint of a weights file, made without reading it: its
     real location, size, dates and file ID. A file swapped for another of
@@ -478,8 +499,8 @@ def apply_loras(model, entries, find, label):
 
     for entry in entries:
         name, strength = entry["name"], float(entry["strength"])
-        path = find(name)
-        if not path or not os.path.isfile(path):
+        path = either_name(name, find)[1]
+        if not path:
             raise ValueError(
                 "%s: %s was made with the LoRA %s, which is not in "
                 "models/loras any more. Put it back under the same name, or "

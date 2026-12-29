@@ -352,7 +352,10 @@ def save_made(pid, shot_id, made):
 
 
 def set_running(pid, running=None):
-    """running: {prompt_id, shot, n, of, attempt, preview}, or None when the job is over."""
+    """running: {prompt_id, shot, n, of, attempt, preview, jobs, done, gpus},
+    or None when nothing is being made. jobs has every shot being made now,
+    each {shot, attempt, gpu, stage, note, preview}; the other fields are
+    about the oldest."""
     return _progress(pid, lambda p: p.update(running=running))
 
 

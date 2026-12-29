@@ -551,7 +551,10 @@ def stop_checks(w):
           and w.made() == ["prompt 3", "prompt 4"])
     check("the running mark says which prompt, shot and how many",
           seen[0] == {"prompt_id": "p1", "shot": "s3", "n": 1, "of": 6,
-                      "attempt": 1, "preview": False}, seen)
+                      "attempt": 1, "preview": False, "done": 0, "gpus": 1,
+                      "jobs": [{"shot": "s3", "attempt": 1, "gpu": "This PC",
+                                "stage": "render", "note": "Shot 3",
+                                "preview": False}]}, seen)
     w.after = lambda st, s: None
 
     def inside(st, s):
@@ -607,11 +610,11 @@ def drop_checks(w):
     want = {}
 
     def before(st, s):
-        live = V._LIVE[w.id]
-        how = want.pop((live["shot"], live["attempt"]), None)
+        ((pid, shot), live), = V._LIVE.items()
+        how = want.pop((shot, live["attempt"]), None)
         if how:
-            V.ask(w.id, live["shot"], live["attempt"], how)
-            V.ask(w.id, live["shot"], live["attempt"], "again")  # a 2nd click
+            V.ask(pid, shot, live["attempt"], how)
+            V.ask(pid, shot, live["attempt"], "again")      # a 2nd click
 
     def seeds():
         return {s["id"]: s["seed"] for s in J.load(w.id)["shots"]}
@@ -663,8 +666,8 @@ def drop_checks(w):
     V.begin(w.id, "s5", 2)
     wrong = raises(ValueError, V.ask, w.id, "s5", 1, "skip")
     other = raises(ValueError, V.ask, w.id, "s5", 2, "stop")
-    V.check(w.id)
-    V.end(w.id)
+    V.check(w.id, "s5")
+    V.end(w.id, "s5")
     check("a late click, or one for another try, drops nothing",
           late and wrong and other)
 

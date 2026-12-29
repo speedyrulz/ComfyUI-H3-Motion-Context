@@ -156,6 +156,7 @@ function fakes() {
       await new Promise((r) => setTimeout(r, S.delay ?? 5));
       if (path === "music_video/projects") return reply(200, { projects: [{ id: S.plan.id, name: S.plan.name }] });
       if (path === "music_video/models") return reply(200, { models: models() });
+      if (path.startsWith("music_video/gpus?")) return S.gpus ? reply(200, S.gpus) : reply(404, { error: "no such route" });
       if (path.startsWith("music_video/project?")) {
         return path.includes(S.plan.id) ? reply(200, view()) : reply(404, { error: "That music video project is gone." });
       }
@@ -721,6 +722,217 @@ async function scenario() {
     S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: S.plan.id, request_id: jobOf(0).request_id,
       prompt_id: "p1", kind: "upscale", stage: "upscale", state: "done", final: true, result: {} });
     await wait(300);
+
+    // ---- several GPUs --------------------------------------------------------------------------
+    const gpuGets = () => S.count(/^GET music_video\/gpus\?/);
+    const reopen = async () => { await click('.step[data-step="song"]'); await click('.step[data-step="render"]'); await wait(100); };
+    const inView = () => $(".view").innerText.replace(/\s+/g, " ");
+    await reopen();
+    check("an older server has no GPU list: nothing new shows", !/GPUs|Distributed/.test(inView()) && $("[data-banner]").innerText.indexOf("route") < 0, inView());
+    const master = { id: "master", name: "This PC", type: "master", state: "ready", why: "" };
+    S.gpus = { installed: false, master: true, gpus: [master] };
+    await reopen();
+    check("without Distributed there is one line about it and no switch", /ComfyUI-Distributed lets|With ComfyUI-Distributed installed/.test(inView()) && !$("[data-pick]"), inView());
+    const evil = '<img src=x onerror=window.XSS=9>PC2';
+    S.gpus = { installed: true, master: true, gpus: [master] };
+    await reopen();
+    check("Distributed with no worker shows no GPU row", !$("[data-pick]") && !/Distributed/.test(inView()), inView());
+    S.gpus = { installed: true, master: true, gpus: [master,
+      { id: "w1", name: evil, type: "remote", state: "ready", why: "" },
+      { id: "w2", name: "Old PC", type: "local", state: "out", why: 'has another version "<b id=why>old</b>"' },
+      { id: "w3", name: "Cloud", type: "cloud", state: "offline", why: "" },
+      { id: "w4", name: "Attic", type: "remote", state: "busy", why: "" }] };
+    S.delay = 400;
+    await click('.step[data-step="song"]');
+    await click('.step[data-step="render"]');
+    check("while the GPUs are asked it says so and the buttons are there", /Checking\.\.\./.test(inView()) && !!$('.view [data-act="upscale"]'), inView());
+    await wait(500);
+    S.delay = 5;
+    check("each GPU has a chip with its state", $$(".chip.gpu").map((c) => c.innerText.split(" · ").pop()).join() === "ready,ready,cannot be used,offline,busy", $$(".chip.gpu").map((c) => c.innerText));
+    check("and why it cannot be used is there to read", /Old PC: has another version "<b id=why>old<\/b>"/.test(inView()), inView());
+    check("names and reasons from other computers are text, not HTML", !window.XSS && !root.querySelector("#why") && inView().includes(evil), inView());
+    const allGpus = S.gpus;
+    S.gpus = { ...allGpus, gpus: [master, { id: "w5", name: "Loft", type: "remote", state: "ready", why: "It cannot upscale: the upscale model is not there" }] };
+    await click('[data-act="gpus-refresh"]');
+    await wait(100);
+    check("a ready GPU that cannot upscale says so", /Loft: It cannot upscale: the upscale model is not there/.test(inView()), inView());
+    S.gpus = allGpus;
+    await click('[data-act="gpus-refresh"]');
+    await wait(100);
+    let gpuAsked = gpuGets();
+    S.emit("reconnected", {});
+    await wait(300);
+    check("the GPUs are not asked again on every draw", gpuGets() === gpuAsked);
+    await click('[data-act="gpus-refresh"]');
+    await wait(100);
+    check("Refresh asks again", gpuGets() === gpuAsked + 1);
+    check("All GPUs is the choice at first", $('[data-pick="all"]').getAttribute("aria-pressed") === "true");
+    await click('[data-pick="this"]');
+    check("Only this one is kept and dims the workers", $('[data-pick="this"]').getAttribute("aria-pressed") === "true"
+      && localStorage.getItem("h3mv-gpus") === "this" && $$(".chip.gpu.off").length === 4);
+    const ioNow = () => JSON.parse(node.widget.getValue()).io_id;
+    const tell = (extra, kind = "render") => S.emit("h3mc-mv/status", { io_id: ioNow(), project: S.plan.id, request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind, stage: kind, state: "live", ...extra });
+    const end = async (kind = "render") => { S.active = null; S.running = null; tell({ state: "done", final: true, result: {} }, kind); await wait(200); };
+    S.queued.length = 0;
+    await click('.view [data-act="upscale"]');
+    await wait(200);
+    check("the switch goes with an upscale job", jobOf(0).gpus === "this", jobOf(0));
+    await end("upscale");
+    await click('[data-pick="all"]');
+
+    // a render shared by two GPUs
+    const ids = S.plan.shots.map((s) => s.id);
+    for (const s of S.plan.shots) s.join = "cut";
+    S.make(ids);
+    for (const i of [4, 5, 6, 7]) delete S.made[ids[i]];
+    S.dropFails = false;
+    S.plan.approved = S.plan.revision;
+    S.emit("reconnected", {});
+    await wait(300);
+    Object.keys(localStorage).filter((k) => k.startsWith("h3mv-rate")).forEach((k) => localStorage.removeItem(k));
+    const urls = new Set(), make = URL.createObjectURL.bind(URL), free = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = (b) => { const u = make(b); urls.add(u); return u; };
+    URL.revokeObjectURL = (u) => { urls.delete(u); free(u); };
+    S.queued.length = 0;
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    check("and with a render job", jobOf(0).gpus === "all" && jobOf(0).kind === "render", jobOf(0));
+    gpuAsked = gpuGets();
+    const job = (i, attempt, gpu, stage = "sample") => ({ shot: ids[i], attempt, gpu, stage, note: "Shot " + (i + 1), preview: true });
+    const A = job(4, 1, "This PC"), B = job(5, 2, evil), C = job(6, 3, "This PC");
+    const both = { done: 0, gpus: 2, n: 2, of: 4, fraction: 0, running: [A, B], left_out: [{ name: "Old <PC>", why: "another version" }] };
+    tell({ ...both, shot: ids[4], attempt: 1, gpu: "This PC", stage: "sample" });
+    tell({ ...both, shot: ids[5], attempt: 2, gpu: evil, stage: "sample" });
+    await wait(100);
+    const cards = () => $$("[data-live] [data-card]");
+    const title = (c) => c.querySelector("[data-livetitle]").textContent;
+    check("there is a card for each running shot, oldest first", cards().length === 2
+      && title(cards()[0]) === "Shot 5 on This PC" && title(cards()[1]) === "Shot 6 on " + evil && !window.XSS, cards().map(title));
+    check("the job bar counts finished shots and working GPUs", /Rendering shots · 0 of 4 done, 2 GPUs working$/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    const marked = () => $$(".rshot.now");
+    check("every running shot's tile is marked with its GPU", marked().length === 2 && /on This PC/.test(marked()[0].innerText)
+      && marked()[1].innerText.includes("on " + evil) && !window.XSS, marked().map((m) => m.innerText));
+    check("workers that are not used are named once", $$(".view p").filter((p) => /Not used for this job/.test(p.textContent)).length === 1
+      && inView().includes("Not used for this job: Old <PC> (another version)"), inView());
+    check("the GPU row is away while a job runs", !$("[data-pick]"));
+    const pic = (c, q) => c.querySelector(q);
+    const [a, b] = cards();
+    S.emit("kj_preview_override", { node_id: "h3mv-" + jobOf(0).request_id + "-2", step: 2, total: 8, image: jpeg, mime: "image/jpeg" });
+    check("a picture goes to its own card", !pic(b, "[data-liveimg]").hidden && pic(a, "[data-liveimg]").hidden && pic(a, "[data-livevideo]").hidden
+      && /Step 2 of 8/.test(b.innerText) && !/Step 2/.test(a.innerText), [a.innerText, b.innerText]);
+    S.emit("kj_preview_override", { node_id: "h3mv-" + jobOf(0).request_id + "-1", step: 6, total: 8, image: jpeg, mime: "video/mp4" });
+    check("and the other keeps its own", !pic(a, "[data-livevideo]").hidden && !pic(b, "[data-liveimg]").hidden
+      && /Step 6 of 8/.test(a.innerText) && /Step 2 of 8/.test(b.innerText)
+      && pic(a, "[data-livebar] i").style.width === "75%" && pic(b, "[data-livebar] i").style.width === "25%", [a.innerText, b.innerText]);
+    const film1 = pic(a, "[data-livevideo]");
+    const dropsWas = drops().length;
+    await click(pic(b, '[data-act="live-skip"]'));
+    check("Skip names the shot and try of its own card", drops().length === dropsWas + 1 && drops().at(-1).body.shot === ids[5]
+      && drops().at(-1).body.attempt === 2 && drops().at(-1).body.how === "skip", drops().at(-1)?.body);
+    check("and only that card waits", pic(b, '[data-act="live-again"]').disabled && !pic(a, '[data-act="live-again"]').disabled);
+    await click(pic(a, '[data-act="live-again"]'));
+    check("the other can still be asked", drops().at(-1).body.shot === ids[4] && drops().at(-1).body.attempt === 1 && drops().at(-1).body.how === "again", drops().at(-1)?.body);
+
+    // B ends while the server still lists it; a late answer must not bring it back
+    tell({ ...both, done: 1, shot: ids[5], attempt: 2, gpu: evil, stage: "shot", state: "done", seconds: (S.plan.shots[5].end - S.plan.shots[5].start + 22) * 2 });
+    await wait(50);
+    check("a finished shot's card goes and its picture is freed", cards().length === 1 && cards()[0] === a && urls.size === 1, [cards().length, urls.size]);
+    check("the other player is left alone", pic(a, "[data-livevideo]") === film1 && /^blob:/.test(film1.src));
+    check("the bar is finished shots of all", $("[data-jobbar] i").style.width === "25%", $("[data-jobbar] i").style.width);
+    tell({ done: 1, gpus: 2, n: 2, of: 4, running: [A, B], shot: ids[4], attempt: 1, gpu: "This PC" });
+    check("nor does an event sent late by the other GPU", cards().length === 1 && marked().length === 1, cards().map(title));
+    S.running = { prompt_id: "p1", shot: ids[5], n: 2, of: 4, attempt: 2, preview: true, jobs: [A, B], done: 0, gpus: 2 };
+    await wait(3500);
+    check("an old answer from the project does not bring it back", cards().length === 1 && /1 of 4 done/.test($("[data-jobtext]").innerText), [cards().length, $("[data-jobtext]").innerText]);
+
+    // the estimate: 2 seconds a frame, from the server's own timing
+    const minutes = () => Number(/about (\d+) minutes left/.exec(inView())?.[1]);
+    const left = [4, 5, 6, 7].reduce((sum, i) => sum + S.plan.shots[i].end - S.plan.shots[i].start + 22, 0);
+    const next = (gpus) => tell({ done: 1, gpus, n: 3, of: 4, running: [A, C], shot: ids[6], attempt: 3, gpu: "This PC" });
+    next(2);
+    await wait(1500);
+    tell({ done: 1, gpus: 2, n: 3, of: 4, running: [A, C], shot: ids[4], attempt: 1, gpu: "This PC" });
+    const rates = Object.keys(localStorage).filter((k) => k.startsWith("h3mv-rate")).map((k) => JSON.parse(localStorage.getItem(k)));
+    check("the time a shot took comes from the server, not from the events' timing", rates.length === 1 && rates[0].rate === 2, rates);
+    check("two GPUs halve the time left", minutes() === Math.round(left * 2 / 2 / 60), [minutes(), left]);
+    next(1);
+    check("one GPU does not", minutes() === Math.round(left * 2 / 60), [minutes(), left]);
+    check("and the job bar says so", /1 of 4 done, 1 GPU working/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    for (const i of [5, 6, 7]) S.plan.shots[i].join = "continue";
+    S.running = { prompt_id: "p1", shot: ids[6], n: 3, of: 4, attempt: 3, preview: true, jobs: [A, C], done: 1, gpus: 2 };
+    S.emit("reconnected", {});
+    await wait(300);
+    next(2);
+    check("shots that carry on from each other cannot be shared", minutes() === Math.round(left * 2 / 60), [minutes(), left]);
+
+    // a reload in the middle of it
+    const asIs = node.widget.getValue();
+    window.dropNode(node);
+    check("removing the node frees every picture", urls.size === 0, urls.size);
+    node = await window.makeNode(7, asIs);
+    root = node.widget.element;
+    await wait(300);
+    check("after a reload the cards come back from the project", cards().length === 2 && title(cards()[0]) === "Shot 5 on This PC"
+      && title(cards()[1]) === "Shot 7 on This PC" && /1 of 4 done, 2 GPUs working/.test($("[data-jobtext]").innerText)
+      && marked().length === 2, [cards().map(title), $("[data-jobtext]").innerText]);
+    S.emit("kj_preview_override", { node_id: "h3mv-" + jobOf(0).request_id + "-3", step: 1, total: 8, image: jpeg, mime: "image/jpeg" });
+    check("and take their pictures again", !pic(cards()[1], "[data-liveimg]").hidden && pic(cards()[0], "[data-liveimg]").hidden);
+    check("the GPUs are not asked while a job runs", gpuGets() === gpuAsked, gpuGets() - gpuAsked);
+    await end();
+    check("at the end the cards are gone", !cards().length && $("[data-live]").hidden && urls.size === 0);
+    await wait(100);
+    check("and the GPUs are asked again", gpuGets() === gpuAsked + 1 && !!$("[data-pick]"), gpuGets() - gpuAsked);
+
+    // one GPU on a server that lists what runs: as before
+    S.queued.length = 0;
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    tell({ done: 0, gpus: 1, n: 1, of: 4, shot: ids[4], attempt: 1, gpu: "This PC", running: [A] });
+    await wait(50);
+    check("on one GPU the card and the job bar read as before", cards().length === 1 && title(cards()[0]) === "Shot 5 is being rendered"
+      && !$("[data-live]").classList.contains("many") && /Rendering shots · Shot 1 of 4$/.test($("[data-jobtext]").innerText)
+      && marked().length === 1 && !/on This PC/.test(marked()[0].innerText), [cards().map(title), $("[data-jobtext]").innerText]);
+    S.emit("kj_preview_override", { node_id: "h3mv-" + jobOf(0).request_id + "-1", step: 4, total: 16, image: jpeg, mime: "image/jpeg" });
+    check("and takes its picture, step and bar", !pic(cards()[0], "[data-liveimg]").hidden && /Step 4 of 16/.test(cards()[0].innerText)
+      && pic(cards()[0], "[data-livebar] i").style.width === "25%", cards()[0].innerText);
+    tell({ done: 1, gpus: 1, n: 1, of: 4, shot: ids[4], attempt: 1, gpu: "This PC", running: [], stage: "shot", state: "done", seconds: 300 });
+    await wait(50);
+    check("and stays until the next shot starts", cards().length === 1);
+    await end();
+    S.queued.length = 0;
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    tell({ done: 0, gpus: 1, n: 1, of: 4, shot: ids[4], attempt: 1, gpu: "Attic", running: [{ ...A, gpu: "Attic", stage: "send", note: "Sending the song" }] });
+    await wait(50);
+    check("a shot made somewhere else says where", title(cards()[0]) === "Shot 5 on Attic" && /Sending the song/.test(cards()[0].innerText), cards()[0]?.innerText);
+    await end();
+
+    // a shared upscale
+    S.queued.length = 0;
+    await click('.view [data-act="upscale"]');
+    await wait(200);
+    tell({ done: 0, gpus: 1, n: 1, of: 6, shot: ids[0], gpu: "This PC", stage: "upscale", running: [{ shot: ids[0], attempt: null, gpu: "This PC", stage: "upscale", note: "", preview: false }] }, "upscale");
+    check("an upscale on one GPU has no cards, as before", !cards().length && $("[data-live]").hidden && !marked().length);
+    tell({ done: 2, gpus: 2, n: 4, of: 6, shot: ids[1], gpu: evil, stage: "upscale", running: [
+      { shot: ids[0], attempt: null, gpu: "This PC", stage: "upscale", note: "", preview: false },
+      { shot: ids[1], attempt: null, gpu: evil, stage: "load", note: "Loading models", preview: false }] }, "upscale");
+    await wait(50);
+    check("a shared upscale has a card each, with no picture and no buttons", cards().length === 2 && title(cards()[1]) === "Shot 2 on " + evil
+      && cards().every((c) => c.querySelector(".screen").hidden && c.querySelector("[data-livebtns]").hidden
+        && c.querySelector("[data-livebar]").classList.contains("busy")) && /Upscaling/.test(cards()[0].innerText), cards().map((c) => c.innerText));
+    check("and marks the shots it works on", marked().length === 2 && /Upscaling/.test(marked()[1].innerText) && !window.XSS, marked().map((m) => m.innerText));
+    tell({ done: 2, gpus: 2, n: 4, of: 6, shot: null, gpu: null, stage: "upscale", running: [], note: "Waiting: Attic is busy with other work." }, "upscale");
+    await wait(50);
+    check("a job that waits for a GPU says so, with no cards", !cards().length
+      && /2 of 6 done\. Waiting: Attic is busy with other work\.$/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    tell({ done: 2, gpus: 2, n: 4, of: 6, shot: ids[1], gpu: "Attic", stage: "upscale", running: [
+      { shot: ids[1], attempt: null, gpu: "Attic", stage: "load", note: "Loading models", preview: false }] }, "upscale");
+    await wait(50);
+    check("its bar counts finished shots", /Upscaling · 2 of 6 done, 2 GPUs working$/.test($("[data-jobtext]").innerText), $("[data-jobtext]").innerText);
+    await end("upscale");
+    URL.createObjectURL = make;
+    URL.revokeObjectURL = free;
 
     // ---- copies and removal -----------------------------------------------------------------
     const copy = await window.makeNode(8, node.widget.getValue());

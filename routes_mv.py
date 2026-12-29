@@ -629,6 +629,15 @@ def register_mv_routes():
             return bad("Bad request body.")
         return await answer(drop, data)
 
+    @routes.get(PREFIX + "/gpus")
+    async def _gpus(request):
+        from . import mv_farm
+        return await answer(mv_farm.gpus, request.query.get("id"))
+
+    # for the Music Video of another ComfyUI
+    from . import mv_worker
+    mv_worker.register(routes, PREFIX, off)
+
     def changer(name):
         @require_same_origin
         async def handler(request):
