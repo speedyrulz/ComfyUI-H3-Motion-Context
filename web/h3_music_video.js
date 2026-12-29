@@ -50,6 +50,7 @@ const SOUND = [["auto", "Automatic"], ["vocals", "The vocals"], ["mix", "The who
   ["silence", "Silence"], ["free", "Its own sound (not locked)"]];
 const DEFAULTS = {
   source_type: "diffusion", model_file: "", clip_file: "", vae_file: "", vae_audio_file: "", loras: [],
+  text_encoder_gpu: "", vae_gpu: "",
   patches: {}, width: 864, height: 480, steps: 20, sampler_name: "res_multistep", scheduler: "simple",
   seed: 0, context_length: 22, geiru_drop: false, dense_after: 12, lr_refine: true, lr_start_noise: 63,
   lr_refine_steps: 4, memory: "auto", upscale_model: "", scale: "2x", custom_scale: 2, frame_rate: "24",
@@ -882,6 +883,36 @@ function createPanel(node) {
   const check = (key, title, sub, disabled = writing()) => `<label class="check"><input type="checkbox" data-set="${key}"${settings()[key] ? " checked" : ""}${disabled}>
     <span><b>${title}</b>${sub ? `<small>${sub}</small>` : ""}</span></label>`;
 
+  // Which card holds the text encoder and the VAEs. spec.cards: the cards
+  // ComfyUI sees; a saved one that is not there stays chosen
+  function cardFields(spec) {
+    const cards = spec.cards;
+    if (!Array.isArray(cards)) return "";
+    const s = settings();
+    const found = (id) => cards.find((c) => c.id === id);
+    const lost = (key) => s[key] && !found(s[key]);
+    const text = (c) => `${c.name}, ${Math.round(c.gb)} GB${cards.filter((o) => o.name === c.name).length > 1 ? ` (…${String(c.id).slice(-4)})` : ""}`;
+    const note = (label) => `<p class="warn small">${label}: not found; the main card is used.</p>`;
+    const names = { text_encoder_gpu: "Text encoder on", vae_gpu: "VAEs on" };
+    if (cards.length < 2) {
+      const gone = Object.keys(names).filter(lost).map((k) => note(names[k])).join("");
+      return (cards.length || gone ? '<span class="dim small">Start ComfyUI so that it sees both graphics cards to put the text encoder or VAEs on the second one. See the README.</span>' : "") + gone;
+    }
+    const main = cards.find((c) => c.main);
+    const field = (key, extra) => {
+      const value = lost(key) ? String(s[key]) : found(s[key]) && !found(s[key]).main ? s[key] : "";
+      const opts = [["", main ? `Main card (${text(main)})` : "Main card"],
+        ...cards.filter((c) => !c.main).map((c) => [c.id, text(c)]),
+        ...(lost(key) ? [[s[key], "Saved card (not found)"]] : [])];
+      return `<label class="field"><span>${names[key]}</span><select data-set="${key}"${writing()}>${opts.map(([v, l]) =>
+        `<option value="${esc(v)}"${String(v) === value ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></label>${
+        extra}${lost(key) ? note(names[key]) : ""}`;
+    };
+    const gguf = String(s.clip_file || "").toLowerCase().endsWith(".gguf")
+      ? '<span class="dim small">A GGUF text encoder stays on the main card.</span>' : "";
+    return field("text_encoder_gpu", gguf) + field("vae_gpu", "");
+  }
+
   // ---- Settings ----
   function select(key, label, options, tip = "", disabled = writing()) {
     const value = String(settings()[key] ?? "");
@@ -908,6 +939,7 @@ function createPanel(node) {
         ${select("clip_file", "Text encoder", pick(lists.clip))}
         ${select("vae_file", "Video VAE", pick(lists.vae))}
         ${select("vae_audio_file", "Audio VAE", pick(lists.vae))}
+        ${cardFields(spec)}
         <span class="dim small">LoRAs</span>
         ${(s.loras || []).map((l, i) => `<div class="row" style="flex-wrap:nowrap"><select data-lora="${i}" aria-label="LoRA"${writing()}>${pick(lists.loras).concat(
           l.name && !(lists.loras || []).includes(l.name) ? [[l.name, `${l.name} (not found)`]] : []).map((o) => {

@@ -175,7 +175,7 @@ function fakes() {
         return reply(200, { diffusion: ["minimax_h3_fl2va.safetensors", "minimax_h3_ref2va.safetensors"], gguf: [],
           clip: ["umt5.safetensors"], vae: ["h3_video_vae.safetensors", "h3_audio_vae.safetensors"],
           loras: ["h3_fast.safetensors"], upscale_models: ["4x-UltraSharp.pth"], smooth_models: ["rife49.pth"],
-          spec: { samplers: ["res_multistep", "euler"], schedulers: ["simple", "beta"], hold: { windows: [5, 22, 39, 56] },
+          spec: { cards: S.cards, samplers: ["res_multistep", "euler"], schedulers: ["simple", "beta"], hold: { windows: [5, 22, 39, 56] },
             memory: { classes: ["auto", "8", "16", "24", "32"] },
             upscale: { scales: ["1x", "1.5x", "2x", "3x", "4x", "Custom"], codecs: ["H.264", "H.265"], rates: ["24", "48"], speeds: ["slow", "medium"] },
             model_patches: [{ id: "sigma_shift", label: "Sigma Shift", required: true },
@@ -417,6 +417,31 @@ async function scenario() {
     await wait(200);
     const patches = posts("save").at(-1).body.patch.settings.patches;
     check("two patches that cannot run together are not both on", patches.sparse.enabled === true && patches.spark.enabled === false, patches);
+
+    // ---- a second graphics card ----------------------------------------------------
+    const main = { id: "u0", name: "RTX 5060 Ti", gb: 15.9, main: true };
+    const gpu2 = { id: 'u1"<x', name: "<img src=x>", gb: 15.9, main: false };
+    const setCards = async (list) => { S.cards = list; await click('[data-act="refresh-lists"]'); await wait(200); };
+    const enc = () => $('[data-set="text_encoder_gpu"]'), vae = () => $('[data-set="vae_gpu"]');
+    const choose = async (el, value) => { el.value = value; el.dispatchEvent(new Event("change", { bubbles: true })); await wait(200); };
+    await setCards([main]);
+    check("one card: one line and no selects", !enc() && !vae() && /sees both graphics cards/.test(text()) && !/not found; the main card/.test(text()));
+    await setCards([main, gpu2]);
+    check("two cards: two selects, names escaped", enc() && vae() && enc().options.length === 2 && enc().value === ""
+      && !enc().querySelector("img") && enc().options[0].textContent === "Main card (RTX 5060 Ti, 16 GB)"
+      && enc().options[1].textContent === "<img src=x>, 16 GB" && enc().options[1].value === gpu2.id);
+    await choose(enc(), gpu2.id);
+    check("choosing a card saves only its key", JSON.stringify(posts("save").at(-1).body.patch) === JSON.stringify({ settings: { text_encoder_gpu: gpu2.id } })
+      && enc().value === gpu2.id, posts("save").at(-1).body.patch);
+    await setCards([main, { id: "other-abcd", name: "RTX 5060 Ti", gb: 15.9, main: false }]);
+    check("a card that is gone stays chosen and says so", enc().value === gpu2.id && enc().selectedOptions[0].textContent === "Saved card (not found)"
+      && /Text encoder on: not found; the main card is used\./.test(text()) && !/VAEs on: not found/.test(text()));
+    check("two cards of one name are told apart", vae().options[0].textContent.includes("(…") && vae().options[1].textContent.endsWith("(…abcd)"));
+    await setCards([main]);
+    check("also said with one card", !enc() && /Text encoder on: not found/.test(text()));
+    await setCards([main, gpu2]);
+    await choose(enc(), "");
+    await setCards(undefined);
 
     window.fakeApp.graph._nodes.push({ id: 3, comfyClass: "MiniMaxH3MotionContextNexus", widgets: [{ name: "nexus_ui",
       value: JSON.stringify({ version: 1, io_id: "n", job: null, execState: { steps: 12, model_file: "minimax_h3_ref2va.safetensors",

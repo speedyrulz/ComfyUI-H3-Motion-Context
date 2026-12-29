@@ -35,6 +35,7 @@ SETTINGS = frozenset((
     "loras", "patches", "width", "height", "steps", "sampler_name",
     "scheduler", "seed", "context_length", "geiru_drop", "dense_after",
     "lr_refine", "lr_start_noise", "lr_refine_steps", "memory",
+    "text_encoder_gpu", "vae_gpu",
     # the upscale's
     "upscale_model", "scale", "custom_scale", "frame_rate", "smooth_model",
     "refine", "start_noise", "upscale_steps", "token_budget", "codec", "crf",

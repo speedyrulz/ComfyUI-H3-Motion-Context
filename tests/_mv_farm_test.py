@@ -1172,10 +1172,86 @@ def song_checks(m, a):
               e[0] == "start" for e in a.set()["log"]), out)
 
 
+def card_checks(m, a, b):
+    """The text encoder and VAEs on this PC's second card: a worker that
+    renders on that card is left out, others are not."""
+    vram = m.F.mv_worker.vram
+    vram._CARDS[0] = [
+        {"id": "uuid-m", "name": "RTX 5060 Ti", "gb": 16.0, "main": True,
+         "index": 0},
+        {"id": "uuid-b", "name": "RTX 4060 Ti", "gb": 16.0, "main": False,
+         "index": 1}]
+    a.reset(), b.reset()
+    a.set(card="uuid-b"), b.set(card="uuid-c")
+    try:
+        both = {"text_encoder_gpu": "uuid-b", "vae_gpu": "uuid-b"}
+        why = "its graphics card (RTX 4060 Ti) holds this project's "
+        for settings, held in (
+                (both, "text encoder and VAEs"),
+                ({"text_encoder_gpu": "uuid-b"}, "text encoder"),
+                ({"vae_gpu": "uuid-b"}, "VAEs")):
+            m.project(TWO, settings)
+            a.reset(), b.reset()
+            m.use(a, b, master=False)
+            out = m.job()
+            listed = m.F.gpus(m.id)["gpus"]
+            check("%s on the second card: its worker is left out, with the "
+                  "reason, and another is used" % held,
+                  out["notes"] == ["GPU A was not used: %s%s." % (why, held)]
+                  and out["gpus"] == {"GPU B": 2} and a.set()["log"] == [],
+                  out)
+            check("%s: the panel's list says the same" % held,
+                  [(g["state"], g["why"]) for g in listed[1:]]
+                  == [("out", why + held), ("ready", "")], listed)
+            sent = [e for e in b.set()["log"] if e[0] == "start"]
+            check("%s: the other worker made them" % held, len(sent) == 2, sent)
+        for settings, text in (
+                ({}, "no card chosen"),
+                ({"text_encoder_gpu": "uuid-m", "vae_gpu": "uuid-m"},
+                 "the main card chosen"),
+                ({"text_encoder_gpu": "uuid-gone"}, "a card that is gone"),
+                ({"text_encoder_gpu": "uuid-b", "clip_file": "qwen.gguf"},
+                 "a GGUF encoder, which stays on the main card")):
+            m.project(TWO, {k: v for k, v in settings.items()
+                            if k != "clip_file"})
+            st = dict(m.J.load(m.id)["settings"], **settings)
+            check("%s holds no worker's card" % text,
+                  m.F.held(st, "render") == {}, m.F.held(st, "render"))
+
+        # an upscale encodes no prompt, and a card changes nothing made
+        m.project(TWO)
+        a.reset(), b.reset()
+        m.use(master=None)
+        m.job()
+        m.change(lambda p: p["settings"].update(text_encoder_gpu="uuid-b"))
+        check("choosing a card leaves finished shots current",
+              set(m.status().values()) == {"done"}, m.status())
+        m.use(a, master=False)
+        out = m.job("upscale")
+        check("an upscale with only the encoder there keeps the worker",
+              out["notes"] == [] and out["gpus"] == {"GPU A": 2}, out)
+        m.change(lambda p: p["settings"].update(vae_gpu="uuid-b"))
+        m.job("upscale")
+        here, _ = did(m)
+        check("and finished upscales are not made again",
+              set(here.values()) <= {"nothing"}
+              and all(m.M.upscales(m.J.load(m.id),
+                                   m.J.load_progress(m.id)).values()), here)
+        m.change(lambda p: p["settings"].update(upscale_steps=7))
+        a.reset()
+        out = m.job("upscale")
+        check("an upscale with the VAEs there leaves that worker out",
+              out["gpus"] == {"This PC": 2} and "holds this project's VAEs"
+              in out["notes"][0] and a.set()["log"] == [], out)
+    finally:
+        vram._CARDS[0] = None
+        a.set(card=""), b.set(card="")
+
+
 def main():
     only = sys.argv[1:]
     # a job that never ends says where it hangs
-    faulthandler.dump_traceback_later(90, exit=True)
+    faulthandler.dump_traceback_later(240, exit=True)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         a = wt.Worker(os.path.join(folder, "a"))
         b = wt.Worker(os.path.join(folder, "b"))
@@ -1191,7 +1267,7 @@ def main():
                     (lost_checks, (a, folder)), (queue_checks, (a,)),
                     (stop_checks, (a, b)), (drop_checks, (a,)),
                     (take_checks, (a,)), (song_checks, (a,)),
-                    (upscale_checks, (a, b))):
+                    (upscale_checks, (a, b)), (card_checks, (a, b))):
                 if not only or part.__name__.split("_")[0] in only:
                     t = time.monotonic()
                     part(m, *args)

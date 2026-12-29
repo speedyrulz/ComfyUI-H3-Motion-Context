@@ -148,6 +148,49 @@ Some options need another pack:
 | Spark in Sparse Attention | ComfyUI 0.48.0 or newer |
 | Geiru protection | Roycho's Geiru Context Suite |
 
+### Text encoder and VAEs on a second graphics card
+
+If your PC has two graphics cards, the text encoder can go on the second one, and
+so can both VAEs (video and audio). Open **Model** in Nexus, or **Settings** in
+Music Video, and use **Text encoder on** and **VAEs on**. Left alone, everything
+is on the main card, as before. The Story node is not affected.
+
+**What it gets you**
+
+- The text encoder and VAEs are no longer loaded onto the main card and off it
+  again. They load on the second card and stay out of the diffusion model's way.
+- It does not make sampling itself faster. The pack still clears the diffusion
+  model off the main card between the stages of a clip, as before.
+- If all the models together do not fit in your PC's RAM, the text encoder is
+  still let go after each new prompt and loaded again for the next one.
+
+**ComfyUI has to see both cards**
+
+On Windows, ComfyUI uses only one card unless you say otherwise.
+
+- Start it with `--default-device N`, where `N` is the number of your main card,
+  and **without** `--cuda-device`.
+- Or start it with `--cuda-device N,M`, the main card first.
+- `--cuda-device N` alone hides the other card.
+
+With only one card to see, the panel shows a line saying so instead of the two
+choices. A chosen card that is not there any more shows as **not found**, and the
+main card is used.
+
+**Good to know**
+
+- The text encoder `qwen3vl_32b` nvfp4 is 15.7 GB, so it nearly fills a 16 GB
+  card. The two VAEs together are about 2.6 GB.
+- A GGUF text encoder stays on the main card.
+- With [several GPUs at once](#several-gpus-at-once), a card does one job or the
+  other. A worker that renders on the card holding your text encoder or VAEs is
+  left out. An upscale does not use the text encoder, so only the VAEs count
+  there.
+- The vocals and lyrics models keep using the main card.
+- The LLM (llama-server) is a program of its own. When it can see both cards it
+  may use both. To keep it on the main card, add `--device CUDA0` under **Extra
+  flags** in the enhancer's settings.
+
 ### Plugins
 
 A plugin is a node from another pack that Nexus runs on every clip, right
@@ -1430,6 +1473,10 @@ workflow stays the same: you add no Distributed nodes.
 
 The **master** is the ComfyUI you work in. A **worker** is another ComfyUI that
 makes shots for it, one for each graphics card.
+
+A second card in your PC can instead hold the
+[text encoder and VAEs](#text-encoder-and-vaes-on-a-second-graphics-card). It
+does one or the other: a worker on a card that holds them is left out.
 
 **Setting it up**
 

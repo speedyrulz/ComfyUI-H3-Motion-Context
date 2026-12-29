@@ -356,11 +356,8 @@ def free_memory(rendering):
     CACHE.clear()
     clear_cond()
     clear_stages()
-    try:
-        import comfy.model_management as mm
-        mm.soft_empty_cache()
-    except Exception:
-        pass
+    from .vram import empty_caches
+    empty_caches()      # every card's
     return CACHE.status()
 
 

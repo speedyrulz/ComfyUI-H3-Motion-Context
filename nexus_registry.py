@@ -412,6 +412,15 @@ def _detected_memory():
         return "8"
 
 
+def _cards():
+    """The graphics cards, for the text encoder and VAE settings."""
+    try:
+        from .vram import cards
+        return cards()
+    except Exception:
+        return []
+
+
 def client_spec():
     """Everything the panel needs to shape itself, as plain JSON types."""
     return {
@@ -445,6 +454,7 @@ def client_spec():
                    "budgets": dict(MEMORY_BUDGETS),
                    "smooth_bytes": dict(SMOOTH_BYTES_PER_PIXEL),
                    "detected": _detected_memory()},
+        "cards": _cards(),
         "samplers": list(SAMPLERS),
         "schedulers": list(SCHEDULERS),
         "seed_max": SEED_MAX,

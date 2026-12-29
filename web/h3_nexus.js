@@ -769,6 +769,8 @@ app.registerExtension({
         mode: "t2v",
         source_type: "diffusion",
         model_file: "", clip_file: "", vae_file: "", vae_audio_file: "",
+        // which card: "" is the main one, otherwise a second card's UUID
+        text_encoder_gpu: "", vae_gpu: "",
         loras: [],
         patches: {},
         plugins: {},
@@ -1623,6 +1625,36 @@ app.registerExtension({
         return html;
       };
 
+      // Which card holds the text encoder and the VAEs. SPEC.cards: the
+      // cards ComfyUI sees; a saved one that is not there stays chosen
+      const cardFields = () => {
+        const cards = SPEC.cards;
+        if (!Array.isArray(cards)) return "";
+        const found = (id) => cards.find((c) => c.id === id);
+        const lost = (key) => st[key] && !found(st[key]);
+        const text = (c) => `${c.name}, ${Math.round(c.gb)} GB${cards.filter((o) => o.name === c.name).length > 1 ? ` (…${String(c.id).slice(-4)})` : ""}`;
+        const note = (label) => `<div class="nx-warn">${label}: not found; the main card is used.</div>`;
+        const gguf = String(st.clip_file || "").toLowerCase().endsWith(".gguf")
+          ? `<span class="nx-note">A GGUF text encoder stays on the main card.</span>` : "";
+        const names = { text_encoder_gpu: "Text encoder on", vae_gpu: "VAEs on" };
+        if (cards.length < 2) {
+          const gone = Object.keys(names).filter(lost).map((k) => note(names[k])).join("");
+          return (cards.length || gone ? `<span class="nx-note">Start ComfyUI so that it sees both graphics cards to put the text encoder or VAEs on the second one. See the README.</span>` : "") + gone;
+        }
+        const main = cards.find((c) => c.main);
+        const field = (key, extra) => {
+          const value = lost(key) ? st[key] : found(st[key]) && !found(st[key]).main ? st[key] : "";
+          const opts = [["", main ? `Main card (${text(main)})` : "Main card"],
+            ...cards.filter((c) => !c.main).map((c) => [c.id, text(c)]),
+            ...(lost(key) ? [[st[key], "Saved card (not found)"]] : [])];
+          return `<div class="nx-field"><span class="nx-lbl">${names[key]}</span>
+            <select class="nx-sel" data-f="${key}">${opts.map(([v, l]) =>
+              `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>${extra}</div>
+            ${lost(key) ? note(names[key]) : ""}`;
+        };
+        return field("text_encoder_gpu", gguf) + field("vae_gpu", "");
+      };
+
       const modelBody = () => {
         const list = st.source_type === "gguf" ? LISTS.gguf : LISTS.diffusion;
         const ggufWarn = st.source_type === "gguf" && !GGUF_READY
@@ -1642,6 +1674,7 @@ app.registerExtension({
             <div class="nx-field"><span class="nx-lbl">Audio VAE</span>
               <select class="nx-sel" data-f="vae_audio_file">${optList(LISTS.vae, st.vae_audio_file, "Pick")}</select></div>
           </div>
+          ${cardFields()}
           <div class="nx-sub-head">Loaded now</div>
           <div class="nx-row">
             <span class="nx-note" style="flex:1">${s && s.loaded ? "A model set is in memory." : "Nothing loaded."}</span>
@@ -3171,7 +3204,7 @@ app.registerExtension({
       const BASE_SECTIONS = [
         { key: "presets", label: "Presets", keys: "preset save load rename delete order setup",
           sum: () => presets.length ? `${presets.length} saved` : "none saved", body: presetBody },
-        { key: "model", label: "Model", keys: "model diffusion gguf text encoder clip vae audio unload free memory",
+        { key: "model", label: "Model", keys: "model diffusion gguf text encoder clip vae audio unload free memory gpu graphics card second",
           sum: () => [shortName(st.model_file) || "no model", st.clip_file ? shortName(st.clip_file) : ""].filter(Boolean).join(" · "),
           body: modelBody },
         { key: "speed", label: "Speed and memory", keys: "speed memory vram sigma shift sage backend pytorch kitchen comfy sparse sol sol-attn spark spark-attn sla chunk feedforward attention",

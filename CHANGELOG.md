@@ -8,6 +8,22 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.5.0 - 2026-12-29
+
+Requires ComfyUI 0.34.0 or newer. Left alone, everything works as before.
+
+**New: the text encoder and VAEs on a second graphics card**, in H3 Motion
+Context Nexus and H3 Music Video. See "Text encoder and VAEs on a second graphics
+card" in the README.
+
+- Two new choices with the models: **Text encoder on** and **VAEs on**.
+- ComfyUI has to see both cards. On Windows, start it with `--default-device N`
+  or `--cuda-device N,M`.
+- Changing a card never makes a finished clip, shot or upscale count as changed.
+- A worker that renders on a card holding the text encoder or VAEs is left out,
+  and the panel says why.
+- Clearing the main card no longer unloads models that are on another card.
+
 ## 1.4.0 - 2026-12-28
 
 Requires ComfyUI 0.34.0 or newer. With no worker switched on, everything works

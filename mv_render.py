@@ -64,7 +64,7 @@ CLIP_KEYS = ("source_type", "model_file", "clip_file", "vae_file",
              "vae_audio_file", "loras", "patches", "width", "height", "steps",
              "sampler_name", "scheduler", "context_length", "geiru_drop",
              "dense_after", "lr_refine", "lr_start_noise", "lr_refine_steps",
-             "memory")
+             "memory", "text_encoder_gpu", "vae_gpu")
 UPSCALE_KEYS = ("upscale_model", "scale", "custom_scale", "frame_rate",
                 "smooth_model", "refine", "start_noise", "upscale_steps",
                 "token_budget", "codec", "crf", "encoder_speed",

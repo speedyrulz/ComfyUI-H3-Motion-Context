@@ -373,6 +373,29 @@ def needs(st, kind):
 
 
 
+def held(st, kind):
+    """{card: why a worker that renders on it is left out}: the cards this
+    ComfyUI puts the text encoder or the VAEs on for these settings. An
+    upscale encodes no prompt."""
+    from . import nexus_models as models
+    cfg = models.adapt(st)
+    use = {}
+    for part, card in (("text encoder", models.clip_card(cfg)
+                        if kind == "render" else None),
+                       ("VAEs", models.vae_card(cfg))):
+        if card:
+            use.setdefault(card["id"], (card["name"], []))[1].append(part)
+    return {k: "its graphics card (%s) holds this project's %s"
+            % (name, " and ".join(parts))
+            for k, (name, parts) in use.items()}
+
+
+def taken(hello, cards):
+    """held()'s reason for this worker's card, or ""."""
+    card = hello.get("card")
+    return cards.get(card, "") if isinstance(card, str) else ""
+
+
 def differences(want, got):
     """Why a worker's shots would not be the same, in words; "" when they
     would."""
@@ -425,11 +448,12 @@ def gpus(pid=None):
             "Switched off in the Distributed panel."}]
     if found is None:
         return {"installed": False, "master": True, "gpus": out}
-    want = []
+    want, cards = [], {}
     if pid:
         from . import mv_project
         from . import mv_render
         settings = mv_project.load(pid).get("settings") or {}
+        cards = held(settings, "render")
         for kind in mv_worker.KINDS:
             st = {k: settings[k] for k in mv_render.CLIP_KEYS
                   + mv_render.UPSCALE_KEYS if k in settings}
@@ -442,6 +466,7 @@ def gpus(pid=None):
             why, hello = greet(client, seen, row["name"])
             if hello is None:
                 return
+            why = why or taken(hello, cards)
             state = "out" if why else \
                 "busy" if hello.get("queue") else "ready"
             for w in want if not why else ():
@@ -611,6 +636,7 @@ class Farm:
         self.workers, self.threads = [], []
         self.takes_part = True
         self.seen = {}
+        self.held = {}          # held(): cards a worker may not render on
         self.waiting = None
         self.client_id = None
 
@@ -675,7 +701,10 @@ class Farm:
             self.client_id = PromptServer.instance.client_id
         except (ImportError, AttributeError):
             pass
-        self.want = needs(self.job.needs(), self.job.kind)
+        st = self.job.needs()
+        # read before needs(), which drops the two card settings
+        self.held = held(st, self.job.kind)
+        self.want = needs(st, self.job.kind)
         for w, name in zip(found["workers"], _names(found["workers"])):
             gpu = _Gpu(name, w.get("type"))
             self.workers.append(gpu)
@@ -1001,6 +1030,7 @@ class Farm:
 
     def _greet(self, gpu):
         why, hello = greet(gpu.client, self.seen, gpu.name)
+        why = why or taken(hello or {}, self.held)
         if not why:
             why = differences(self.want, gpu.client.ours("check", {
                 "state": self.want["state"], "kind": self.want["kind"]}))

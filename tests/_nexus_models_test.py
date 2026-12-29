@@ -8,6 +8,8 @@ not throw away the set that works, Sage and SLA must never both run.
     python tests/_nexus_models_test.py
 """
 
+import contextlib
+import importlib
 import json
 import os
 import shutil
@@ -793,6 +795,263 @@ def hash_checks(R, root):
           R.lora_sha256("../vae/video.safetensors") is None)
 
 
+# ---------------------------------------------------------------------------
+# a second graphics card for the text encoder and the VAEs
+# ---------------------------------------------------------------------------
+
+class Dev:
+    def __init__(self, type, index=None):
+        self.type, self.index = type, index
+
+    def __eq__(self, other):
+        return isinstance(other, Dev) and (self.type, self.index) == (
+            other.type, other.index)
+
+    def __hash__(self):
+        return hash((self.type, self.index))
+
+
+class Patcher:
+    """A loaded model's patcher: where it goes, and whose copy it is."""
+
+    def __init__(self, name, device, base=None):
+        self.name, self.load_device = name, device
+        self.offload_device = Dev("cpu")
+        self.clone_base_uuid = base or object()
+        self.dynamic, self.partial = True, 0
+
+    def is_dynamic(self):
+        return self.dynamic
+
+    def partially_unload(self, device, size):
+        self.partial += 1
+
+    def model_size(self):
+        return 10
+
+
+class Loaded:
+    def __init__(self, patcher):
+        self.model, self.device = patcher, patcher.load_device
+
+    def is_dead(self):
+        return False
+
+
+class Cards:
+    """torch.cuda and comfy.model_management with two cards."""
+
+    def __init__(self, names=("RTX 5060 Ti", "RTX 4060 Ti")):
+        self.current, self.loaded, self.emptied = 0, [], []
+        self.all_unloads = 0
+        cards = self
+        torch = sys.modules["torch"]
+        torch.cuda = types.SimpleNamespace(
+            is_available=lambda: True, current_device=lambda: cards.current,
+            device_count=lambda: len(names),
+            memory_reserved=lambda i=None: 1,
+            get_device_properties=lambda i: types.SimpleNamespace(
+                uuid="uuid-%d" % i, name=names[i],
+                total_memory=16 * 1024 ** 3))
+        torch.device = Dev
+        mm = types.ModuleType("comfy.model_management")
+        mm.cpu_mode = lambda: False
+        mm.get_torch_device = lambda: Dev("cuda", cards.current)
+        mm.current_loaded_models = self.loaded
+
+        def free_memory(size, device, keep_loaded=()):
+            for e in list(cards.loaded):
+                if e.device == device and e not in keep_loaded:
+                    cards.loaded.remove(e)
+
+        def unload_all_models():
+            cards.all_unloads += 1
+            del cards.loaded[:]
+
+        @contextlib.contextmanager
+        def cuda_device_context(device):
+            before, cards.current = cards.current, device.index
+            try:
+                yield
+            finally:
+                cards.current = before
+        mm.free_memory = free_memory
+        mm.unload_all_models = unload_all_models
+        mm.cuda_device_context = cuda_device_context
+        mm.soft_empty_cache = lambda: cards.emptied.append(cards.current)
+        mm.unload_model_and_clones = lambda model, **kw: None
+        sys.modules["comfy.model_management"] = mm
+        sys.modules["comfy"].model_management = mm
+        self.mm = mm
+
+    def names(self, index):
+        return sorted(e.model.name for e in self.loaded
+                      if e.device.index == index)
+
+
+def card_checks(M, R):
+    # the real one: the node checks above put a stand-in in its place
+    sys.modules.pop("nxmod_pkg.nexus_pipeline", None)
+    P = importlib.import_module("nxmod_pkg.nexus_pipeline")
+    V = M.vram
+    sd, torch = sys.modules["comfy.sd"], sys.modules["torch"]
+    old = sd.load_clip, sd.VAE, sd.load_lora_for_models
+    main_dev = Dev("cuda", 0)
+    cards = Cards()
+    V._CARDS[0] = None
+    said = []
+
+    def load_clip(ckpt_paths, embedding_directory, clip_type, **kw):
+        LOADS["clip"] += 1
+        said.append(("clip", kw))
+        c = Clip(["clip"])
+        device = kw.get("model_options", {}).get("load_device", main_dev)
+        c.patcher = Patcher("clip", device)
+        cards.loaded.append(Loaded(c.patcher))
+        return c
+
+    class CardVae(Vae):
+        def __init__(self, sd=None, metadata=None, **kw):
+            LOADS["vae"] += 1
+            said.append(("vae", kw))
+            self.patcher = Patcher("vae:" + sd, kw.get("device", main_dev))
+            cards.loaded.append(Loaded(self.patcher))
+
+    def load_lora_for_models(model, clip, lora, sm, sc, lora_metadata=None):
+        m = model.clone()
+        c = None
+        if clip is not None:
+            c = Clip(clip.tags + ["lora:%s@%s" % (lora, sc)])
+            c.patcher = Patcher("clip+lora", clip.patcher.load_device,
+                                clip.patcher.clone_base_uuid)
+            cards.loaded.append(Loaded(c.patcher))
+        return m, c
+
+    sd.load_clip, sd.VAE = load_clip, CardVae
+    sd.load_lora_for_models = load_lora_for_models
+    try:
+        check("the cards, with the main one marked",
+              V.cards() == [
+                  {"id": "uuid-0", "name": "RTX 5060 Ti", "gb": 16.0, "main": True},
+                  {"id": "uuid-1", "name": "RTX 4060 Ti", "gb": 16.0, "main": False}],
+              str(V.cards()))
+        check("the panel is told the cards",
+              sys.modules["nxmod_pkg.nexus_registry"].client_spec()["cards"] == V.cards())
+
+        cache = M.ModelCache()
+        plain = M.adapt(state(loras=[]))
+        check("no setting is the main card",
+              plain["text_encoder_gpu"] == "" and plain["vae_gpu"] == "")
+        cache.get(plain)
+        check("the default passes no device arguments",
+              said and all(kw == {} for _, kw in said), str(said))
+        default_parts = M.part_keys(plain)
+        for value in ("uuid-0", "uuid-9", 1, None, ["uuid-1"]):
+            del said[:]
+            cfg = M.adapt(state(loras=[], text_encoder_gpu=value, vae_gpu=value))
+            r = cache.get(cfg)
+            check("%r means the main card and reloads nothing" % (value,),
+                  not said and not r["reloaded"]
+                  and M.part_keys(cfg) == default_parts, str(said))
+
+        model = LOADS["model"]
+        del said[:]
+        both = M.adapt(state(loras=[], text_encoder_gpu="uuid-1",
+                             vae_gpu="uuid-1"))
+        cache.get(both)
+        check("the chosen card reaches load_clip and both VAEs",
+              said == [("clip", {"model_options": {"load_device": Dev("cuda", 1)}}),
+                       ("vae", {"device": Dev("cuda", 1)}),
+                       ("vae", {"device": Dev("cuda", 1)})], str(said))
+        check("and never loads the diffusion model again", LOADS["model"] == model)
+
+        del said[:]
+        cache.get(M.adapt(state(loras=[], text_encoder_gpu="uuid-1")))
+        check("moving the VAEs back loads only the VAEs",
+              said == [("vae", {}), ("vae", {})], str(said))
+        check("and unloads them from the second card, not the encoder",
+              cards.names(1) == ["clip"], str(cards.names(1)))
+
+        del said[:]
+        cache.get(both)
+        check("moving them there again loads only the VAEs",
+              [k for k, _ in said] == ["vae", "vae"], str(said))
+        del said[:]
+        pair = cache.vaes(both)
+        check("the VAE-only path keeps the same VAEs", not said
+              and pair[0] is cache.raw["vae"])
+
+        # a LoRA'd copy of the encoder on the second card
+        r = cache.get(M.adapt(state(text_encoder_gpu="uuid-1", vae_gpu="uuid-1")))
+        check("LoRAs still reach an encoder on the second card",
+              "lora:turbo.safetensors@1.0" in r["clip"].tags
+              and r["clip"].patcher.load_device == Dev("cuda", 1))
+        r = cache.get(M.adapt(state(text_encoder_gpu="uuid-1", vae_gpu="uuid-1",
+                                    loras=[])))
+        check("a dropped copy of it is unloaded from that card first",
+              "clip+lora" not in cards.names(1), str(cards.names(1)))
+
+        # GGUF text encoders take no device
+        gguf = M.adapt(state(clip_file="qwen.gguf", text_encoder_gpu="uuid-1"))
+        real, calls = M._gguf, []
+        M._gguf = lambda name, **kw: calls.append(kw)
+        try:
+            M.load_clip(gguf)
+        finally:
+            M._gguf = real
+        check("a GGUF text encoder stays on the main card",
+              M.clip_card(gguf) is None and calls == [
+                  {"clip_name": "qwen.gguf", "type": "minimax"}], str(calls))
+
+        # nothing made counts as changed
+        def keys(st):
+            s, cfg = P.settings(st), M.adapt(st)
+            weights = M.file_keys(cfg)
+            cond = P.cond_key(s, cfg, False, weights)
+            return (cond,) + P.stage_keys(s, cfg, cond, weights, None)
+        at = state(user_prompt="a", loras=[])
+        check("prompt cache and stage keys do not change with the cards",
+              keys(at) == keys(dict(at, text_encoder_gpu="uuid-1",
+                                    vae_gpu="uuid-1")))
+
+        # freeing the main card leaves the second one alone
+        cache.clear()
+        del cards.loaded[:]
+        other, own = Patcher("te", Dev("cuda", 1)), Patcher("h3", main_dev)
+        cards.loaded += [Loaded(other), Loaded(own)]
+        V.free_vram_keep_ram()
+        check("free_vram_keep_ram leaves a model on another card alone",
+              other.partial == 0 and own.partial == 1 and "te" in cards.names(1))
+        cards.loaded[:] = [Loaded(other), Loaded(own)]
+        V.unload_main_card()
+        check("clearing the main card keeps the second card's models",
+              cards.names(1) == ["te"] and not cards.names(0)
+              and not cards.all_unloads)
+        cards.loaded[:] = [Loaded(own)]
+        V.unload_main_card()
+        check("with nothing on another card it is unload_all_models, as before",
+              cards.all_unloads == 1)
+
+        # Free memory drops everything, on every card
+        M.CACHE.clear()
+        del cards.loaded[:]
+        M.CACHE.get(M.adapt(state(text_encoder_gpu="uuid-1", vae_gpu="uuid-1")))
+        check("both cards hold something", cards.names(1) and True)
+        del cards.emptied[:]
+        status = R.free_memory(False)
+        check("Free memory drops the second card's models too",
+              not status["loaded"] and not cards.names(1), str(cards.names(1)))
+        check("and empties every card's cache",
+              set(cards.emptied) >= {0, 1}, str(cards.emptied))
+    finally:
+        M.CACHE.clear()
+        sd.load_clip, sd.VAE, sd.load_lora_for_models = old
+        V._CARDS[0] = None
+        del torch.cuda, torch.device
+        del sys.modules["comfy.model_management"]
+        del sys.modules["comfy"].model_management
+
+
 def main():
     root = tempfile.mkdtemp(prefix="nexus_models_")
     try:
@@ -810,6 +1069,7 @@ def main():
         free_memory_checks(R)
         patch_rule_checks(M)
         hash_checks(R, root)
+        card_checks(M, R)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print()

@@ -110,7 +110,8 @@ def _free_models():
     """ComfyUI's models move out of the card's way before the audio models."""
     try:
         import comfy.model_management as mm
-        mm.unload_all_models()
+        from .vram import unload_main_card
+        unload_main_card()      # the audio models use the main card
         mm.soft_empty_cache()
     except Exception:
         pass

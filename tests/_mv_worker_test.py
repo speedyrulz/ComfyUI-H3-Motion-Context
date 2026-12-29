@@ -331,6 +331,11 @@ def serve(root):
         how things are."""
         data = await request.json()
         with cond:
+            card = data.pop("card", None)
+            if card is not None:        # the card this worker renders on
+                W.vram._CARDS[0] = [{"id": card, "name": "card", "gb": 16.0,
+                                     "main": True, "index": 0}] if card \
+                    else None
             W.VERSION = data.pop("version", W.VERSION)
             W.INSTANCE = data.pop("instance", W.INSTANCE)
             NODES.update(data.pop("nodes", ()))
@@ -455,6 +460,12 @@ def files_in(folder):
 
 def route_checks(w):
     status, got = w.ask(WORKER + "hello")
+    w.set(card="uuid-w")
+    check("hello says which card this ComfyUI renders on",
+          w.ask(WORKER + "hello")[1]["card"] == "uuid-w")
+    w.set(card="")
+    check("and nothing where there is no card to name",
+          w.ask(WORKER + "hello")[1]["card"] == "")
     check("hello says who this is", status == 200 and got["protocol"] == 1
           and len(got["instance"]) == 32 and got["queue"] == 0
           and got["preview"] is False, got)
@@ -797,7 +808,8 @@ def name_checks(folder):
           C.same_names([("a/b", 1.0)], [("a\\b", 1.0)])
           and not C.same_names([("a/b", 1.0)], [("a/b", 0.5)]))
     got = W.clean_state({"model_file": "a/b", "loras": [{"name": "a\\b"}],
-                         "memory": "32", "chain_folder": "x", "exe": 1})
+                         "memory": "32", "chain_folder": "x", "exe": 1,
+                         "text_encoder_gpu": "uuid-b", "vae_gpu": "uuid-b"})
     check("only known settings are read, with this PC's own slash",
           got == {"model_file": W.own_name("a\\b"),
                   "loras": [{"name": W.own_name("a/b")}]}
