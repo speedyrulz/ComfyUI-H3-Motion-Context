@@ -982,7 +982,9 @@ function createPanel(node) {
         ${(spec.model_patches || []).filter((p) => !p.required && !p.customizable).map((p) => {
           const cur = (s.patches || {})[p.id] || {};
           const on = typeof cur.enabled === "boolean" ? cur.enabled : p.default_enabled !== false;
-          return `<label class="check" title="${esc(p.note)}"><input type="checkbox" data-ptoggle="${esc(p.id)}"${on ? " checked" : ""}${writing()}><span><b>${esc(p.label)}</b></span></label>`;
+          const why = !on ? "" : lists.installed?.[p.node] === false ? `${p.label} is not installed, so it is skipped.`
+            : p.samplers?.length && !p.samplers.includes(s.sampler_name) ? `${p.label} does nothing with the ${s.sampler_name} sampler. Choose ${p.samplers.join(" or ")}.` : "";
+          return `<label class="check" title="${esc(p.note)}"><input type="checkbox" data-ptoggle="${esc(p.id)}"${on ? " checked" : ""}${writing()}><span><b>${esc(p.label)}</b></span></label>${why ? `<p class="warn small">${esc(why)}</p>` : ""}`;
         }).join("")}
       </div>
       <div class="card"><h3>Picture and sampling</h3>

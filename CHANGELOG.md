@@ -8,7 +8,7 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
-## 1.7.0 - 2026-12-29
+## 1.8.0 - 2026-12-29
 
 Requires ComfyUI 0.34.0 or newer. Left alone, everything works as before.
 
@@ -19,6 +19,17 @@ H3 as a reference video. See "Two upscale modes" in the README.
 
 - Reference has its own noise (83.5%) and steps (4), so switching keeps both.
 - Finished upscales stay finished. Switching the mode redoes the upscale.
+
+## 1.7.0 - 2026-12-29
+
+Requires ComfyUI 0.34.0 or newer. Left alone, everything works as before.
+
+**New: Spectrum**, a switch in H3 Music Video and H3 Motion Context Nexus, off by
+default. With the ComfyUI-Spectrum-MiniMax-H3 pack installed, H3 runs about half
+of the main pass's steps in full and predicts the rest. The low-res refine and
+the upscale always run in full. The panel says when the pack is not installed or
+the sampler is one Spectrum cannot help. See "Faster renders with Spectrum" in
+the README.
 
 ## 1.6.0 - 2026-12-29
 

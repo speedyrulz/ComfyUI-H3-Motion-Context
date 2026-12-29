@@ -128,6 +128,10 @@ REFMOD_APPLY = "MiniMaxH3RefModApply"
 #   dynamic         the node takes one of its inputs as a packed value: the
 #                   setting named by "key" picks the option, and only that
 #                   option's "fields" go in with it, as {"selection": ...}
+#   main_pass_only  only for the main pass: the low-res refine and Chain
+#                   Upscale's refine run without it
+#   samplers        the samplers it does anything with; the panels say so
+#                   when another one is chosen
 MODEL_PATCHES = (
     {"id": "sigma_shift",
      "label": "Sigma Shift",
@@ -261,6 +265,38 @@ MODEL_PATCHES = (
      "note": "ComfyUI's own Model Sparse Attention, as Sol-Attn, Spark or "
              "SLA. "
              "Faster, a little softer. Cannot run with Sage Attention."},
+    {"id": "spectrum",
+     "label": "Spectrum",
+     "node": "SpectrumApplyMiniMaxH3",
+     "params": {"warmup_steps": 1, "tail_actual_steps": 1,
+                "offline_smoothing_replay": True},
+     "param_meta": {
+         "warmup_steps": {"type": "int", "min": 0, "max": 64, "step": 1,
+                          "label": "Full steps first",
+                          "tooltip": "Steps at the start that always run in "
+                                     "full. They decide the composition. "
+                                     "More is slower and closer to a normal "
+                                     "render."},
+         "tail_actual_steps": {"type": "int", "min": 0, "max": 64, "step": 1,
+                               "label": "Full steps last",
+                               "tooltip": "Steps at the end that always run "
+                                          "in full. They decide the fine "
+                                          "detail."},
+         "offline_smoothing_replay": {
+             "type": "boolean", "label": "Smoothing pass",
+             "tooltip": "Goes over the steps once more without running the "
+                        "model, to even out the predicted ones. Spectrum's "
+                        "own default. Uses more system RAM."},
+     },
+     "required": False,
+     "default_enabled": False,
+     "main_pass_only": True,
+     "samplers": ("res_multistep", "euler"),
+     "note": "From ComfyUI-Spectrum-MiniMax-H3. Runs about half of the main "
+             "pass's steps in full and predicts the rest. Much faster, but "
+             "the picture changes, and sound H3 makes itself can get duller. "
+             "Works with the res_multistep and euler samplers. The refine "
+             "and the upscale always run in full."},
 )
 
 
@@ -481,6 +517,7 @@ def client_spec():
             "exclusive_with": list(p.get("exclusive_with") or ()),
             "allowed": {k: list(v) for k, v in
                         (p.get("allowed") or {}).items()},
+            "samplers": list(p.get("samplers") or ()),
             "note": p.get("note", ""),
         } for p in MODEL_PATCHES],
     }

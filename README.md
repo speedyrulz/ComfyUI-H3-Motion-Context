@@ -1452,6 +1452,28 @@ button.
    "Several GPUs at once" below.
 7. **Movie** joins the shots over your song, low-res or upscaled.
 
+### Faster renders with Spectrum
+
+[ComfyUI-Spectrum-MiniMax-H3](https://github.com/xmarre/ComfyUI-Spectrum-MiniMax-H3)
+runs only some of the sampling steps in full and predicts the others from them.
+Install that pack, restart ComfyUI, and switch on **Spectrum** under Models in
+Settings. It is off unless you turn it on.
+
+- With 20 steps, H3 runs 11 of them in full. The 4 refine steps after them and
+  the upscale always run in full, so a shot takes 15 full steps, not 24.
+- It works with the `res_multistep` and `euler` samplers. With any other one the
+  shot renders normally, and the panel says so.
+- **The picture changes**, even with the same seed. Try it on one shot with fast
+  movement and one with close singing before you render a whole song.
+- Your song is not affected: the movie plays your own file. The frames a
+  carried-on shot holds are put back after every step, predicted or not.
+- Switching it on marks finished shots "Look changed". They are kept, and
+  finished upscales are not touched. Switching it off again clears the mark.
+- With other GPUs, a worker needs the Spectrum pack too, or it is left out.
+- Nexus has the same switch under Speed and memory, with a few settings: how
+  many steps at the start and end always run in full, and the smoothing pass.
+  "Copy the settings of your Nexus node" brings them here.
+
 ### Watching a shot while it is made
 
 With [KJNodes](https://github.com/kijai/ComfyUI-KJNodes) installed, the Render
@@ -1746,7 +1768,10 @@ optimizers like ComfyUI-Spectrum-MiniMax-H3 do the same thing to the
 audio, less so to the picture, and they also mispredict the held rows,
 which never change. Run both together and it stacks. If a chain sounds
 duller or closer than you expected, try turning these off before blaming
-the chaining. **Keep Spectrum off for these graphs.**
+the chaining. **Keep Spectrum off for these graphs.** H3 Music Video is the
+exception, because its movie plays your own song and not H3's sound: see
+"Faster renders with Spectrum". In Nexus the same goes for a chain with an
+audio track.
 
 **Resolution can't change mid-chain** while using `context_latent`. A
 latent can't be resized, so the node refuses. Regenerate the previous clip
@@ -1954,6 +1979,11 @@ model on a network that follows **lucidrains**'
 from **HeartMuLa**'s
 [HeartTranscriptor](https://huggingface.co/HeartMuLa/HeartTranscriptor-oss)
 (Apache-2.0).
+
+Spectrum for MiniMax H3 is **xmarre**'s
+[ComfyUI-Spectrum-MiniMax-H3](https://github.com/xmarre/ComfyUI-Spectrum-MiniMax-H3)
+(GPL-3.0), after the paper by Jiaqi Han and others. This pack calls its node and
+contains none of its code.
 
 If you build something long with this, numbers are more useful than praise.
 Open an issue.

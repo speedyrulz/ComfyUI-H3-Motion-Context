@@ -1153,7 +1153,8 @@ class _Upscale(_Job):
                                       "latent_upscale_models", n)))
         if u["refine"]:
             latent += [u["start_noise"], u["upscale_steps"],
-                       u["token_budget"], cfg["source"], cfg["patches"],
+                       u["token_budget"], cfg["source"],
+                       models.every_pass(cfg["patches"]),
                        s["dense_after"],
                        _weight(cfg["model"], models._model_path),
                        [[_weight(n.replace("\\", "/"), models._lora_path), v]

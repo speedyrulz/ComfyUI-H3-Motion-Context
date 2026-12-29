@@ -496,6 +496,9 @@ def sample(model, positive, latent, s, on_refine=None, main=None):
     from .sigma_tools import start_noise_sigmas
     tail = start_noise_sigmas(model, s["lr_start_noise"], s["lr_refine_steps"],
                               "[Nexus] low-res refine")
+    whole = models.full_steps(model)
+    if whole is not model:
+        guider = first("BasicGuider", model=whole, conditioning=positive)
     refined = call_node("SamplerCustomAdvanced", noise=noise, guider=guider,
                         sampler=sampler, sigmas=tail, latent_image=out)[0]
     picture = call_node("LTXVSeparateAVLatent", av_latent=refined)[0]
@@ -982,6 +985,8 @@ def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
     s = settings(st)
     u = upscale_settings(st)
     cfg = models.adapt(st)
+    # Chain Upscale samples one step at a time: nothing to predict from
+    cfg["patches"] = models.every_pass(cfg["patches"])
     if not movie and u["scale"] != "1x" and not u["upscale_model"]:
         raise ValueError("[Nexus] Pick an upscale model under Upscale, or "
                          "set Scale to 1x.")

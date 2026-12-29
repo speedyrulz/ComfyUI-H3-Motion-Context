@@ -1264,6 +1264,21 @@ def lowres_refine_checks(P):
     check("low-res refine reports its own stage",
           ("refine", "live") in stages and ("refine", "done") in stages
           and ("sample", "done") in stages)
+    fast = {"patches": {"spectrum": {"enabled": True},
+                        "sparse": {"enabled": False}}}
+    del CALLS[:]
+    with patch.object(P.models, "full_steps", lambda m: m + "-spectrum"):
+        P.make_clip(base(lr_refine=True, seed=77, **fast))
+    guides = [g["model"] for g in nodes_named("BasicGuider")]
+    samp = nodes_named("SamplerCustomAdvanced")
+    check("with Spectrum the refine samples with the model without it",
+          len(guides) == 2 and guides[1] == guides[0] + "-spectrum"
+          and len(samp) == 2, str(guides))
+    del P.models.CACHE.calls[:]
+    P.run_upscale(base(scale="1x", refine=True, **fast))
+    got = [c[1] for c in P.models.CACHE.calls if c[0] == "sampler_model"]
+    check("an upscale's refine runs without Spectrum",
+          got == [{"sparse": {"enabled": False}}], str(got))
     del CALLS[:]
     P.make_clip(base(), graph=None, send=lambda **kw: None)
     check("low-res refine off: one pass",
