@@ -8,6 +8,18 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.7.0 - 2026-12-29
+
+Requires ComfyUI 0.34.0 or newer. Left alone, everything works as before.
+
+**New: a second upscale mode**, in H3 Motion Context Nexus and H3 Music Video.
+**Upscale mode** picks between **Refine**, the upscale as it was and still the
+default, and **Reference**, which redraws much more while the low-res clip guides
+H3 as a reference video. See "Two upscale modes" in the README.
+
+- Reference has its own noise (83.5%) and steps (4), so switching keeps both.
+- Finished upscales stay finished. Switching the mode redoes the upscale.
+
 ## 1.6.0 - 2026-12-29
 
 Requires ComfyUI 0.34.0 or newer. Left alone, everything works as before.

@@ -873,18 +873,24 @@ def upscale_settings(st):
     def pick(key, choices):
         v = st.get(key)
         return v if v in choices else d[key]
+    refine = st.get("refine", d["refine"]) is not False
+    mode = pick("upscale_mode", reg.UP_MODES)
+    # each mode has its own noise and steps
+    noise, steps = (("reference_noise", "reference_steps")
+                    if refine and mode == "Reference"
+                    else ("start_noise", "upscale_steps"))
     return {
+        "upscale_mode": mode,
+        "reference": refine and mode == "Reference",
         "upscale_model": str(st.get("upscale_model") or "").strip(),
         "scale": pick("scale", reg.UP_SCALES),
         "custom_scale": _float(st.get("custom_scale"), d["custom_scale"],
                                *reg.UP_CUSTOM),
         "frame_rate": pick("frame_rate", reg.UP_RATES),
         "smooth_model": str(st.get("smooth_model") or "").strip(),
-        "refine": st.get("refine", d["refine"]) is not False,
-        "start_noise": _float(st.get("start_noise"), d["start_noise"],
-                              *lim["start_noise"]),
-        "upscale_steps": _int(st.get("upscale_steps"), d["upscale_steps"],
-                              *lim["upscale_steps"]),
+        "refine": refine,
+        "start_noise": _float(st.get(noise), d[noise], *lim[noise]),
+        "upscale_steps": _int(st.get(steps), d[steps], *lim[steps]),
         "token_budget": _int(st.get("token_budget"), d["token_budget"],
                              *lim["token_budget"]),
         "codec": pick("codec", reg.UP_CODECS),
@@ -925,15 +931,23 @@ def refine_plan(width, height, frames, st):
         result["error"] = "%s frames is not a length H3 makes" % frames
         return result
     result["steps"] = steps
-    got = tile_plan.solve_grid(out_w, out_h, steps, reg.REFINE_TILE_OVERLAP,
-                               u["token_budget"], reg.REFINE_MIN_TILE)
+    if u["reference"]:
+        got, tokens = tile_plan.solve_reference_grid(
+            (out_w, out_h), (lat_w * 16, lat_h * 16), steps,
+            reg.REFINE_TILE_OVERLAP, u["token_budget"],
+            reg.REFINE_MIN_TILE) or (None, 0)
+    else:
+        got = tile_plan.solve_grid(out_w, out_h, steps,
+                                   reg.REFINE_TILE_OVERLAP,
+                                   u["token_budget"], reg.REFINE_MIN_TILE)
     if got is None:
         result["error"] = ("No tiling up to 9 x 9 fits %d tokens at %dx%d. "
                            "Raise the Tile budget." % (u["token_budget"],
                                                         out_w, out_h))
         return result
     rows, cols, tw, th, _, _ = got
-    tokens = tile_plan.tokens_per_forward(tw, th, steps)
+    if not u["reference"]:
+        tokens = tile_plan.tokens_per_forward(tw, th, steps)
     result.update({
         "grid": [rows, cols], "tile": [tw, th], "tokens": tokens,
         "gb": round(tokens * reg.REFINE_BYTES_PER_TOKEN / 1024 ** 3
@@ -1030,7 +1044,8 @@ def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
             joins=plan.CHAINED, save_copies=False, model=model,
             conditioning=None, audio_vae=ready["audio_vae"],
             soundtrack=soundtrack, clip_sound=clip_sound, latent_path=None, sharpen=u["sharpen"], unique_id=unique_id,
-            graph=upscale_graph(st, graph), reuse_latent=reuse_latent)
+            graph=upscale_graph(st, graph), reuse_latent=reuse_latent,
+            upscale_mode="reference" if u["reference"] else "refine")
     finally:
         model = None
         # Chain Upscale on its own reads the card again

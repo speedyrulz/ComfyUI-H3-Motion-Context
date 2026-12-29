@@ -411,6 +411,16 @@ async function scenario() {
     steps.dispatchEvent(new Event("change", { bubbles: true }));
     await wait(200);
     check("a setting saves only its own key", JSON.stringify(posts("save").at(-1).body.patch) === '{"settings":{"steps":8}}', posts("save").at(-1).body.patch);
+    {
+      const mode = () => $('[data-set="upscale_mode"]');
+      check("Refine is the upscale mode to start with", mode()?.value === "Refine" && $('[data-set="start_noise"]') && !$('[data-set="reference_noise"]'));
+      const pickMode = async (v) => { mode().value = v; mode().dispatchEvent(new Event("change", { bubbles: true })); await wait(200); };
+      await pickMode("Reference");
+      check("the upscale mode saves only its own key", JSON.stringify(posts("save").at(-1).body.patch) === '{"settings":{"upscale_mode":"Reference"}}', posts("save").at(-1).body.patch);
+      check("Reference shows its own noise and steps", $('[data-set="reference_noise"]')?.value === "83.5" && $('[data-set="reference_steps"]')?.value === "4" && !$('[data-set="start_noise"]'));
+      await pickMode("Refine");
+      check("back to Refine shows Refine's noise", $('[data-set="start_noise"]')?.value === "63" && !$('[data-set="reference_noise"]'));
+    }
     await click('[data-ptoggle="spark"]');
     await wait(200);
     await click('[data-ptoggle="sparse"]');

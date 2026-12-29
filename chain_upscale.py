@@ -54,7 +54,9 @@ import latent_preview
 from .chain_noise import ChainNoise
 from .tile_plan import (  # noqa: F401  (TOKEN_CEILING is re-exported)
     TOKEN_CEILING,
+    reference_window,
     solve_grid,
+    solve_reference_grid,
     tokens_per_forward,
 )
 
@@ -162,6 +164,27 @@ def crop_keyframes(cond, src_h, src_w, r0, c0, tr, tc):
     return out
 
 
+def add_reference(cond, low, h, w, r0, c0, tr, tc):
+    """The conditioning with this tile's part of the low-res clip on it as a
+    reference video, after the clip's own pictures and videos. H3 reads it
+    clean at every step and never changes it."""
+    top, high = reference_window(r0, tr, h, int(low.shape[3]))
+    left, wide = reference_window(c0, tc, w, int(low.shape[4]))
+    part = low[:, :, :, top:top + high, left:left + wide].contiguous()
+    block = {"kind": "video", "latent_t": int(part.shape[2]),
+             "latent_h": high, "latent_w": wide, "ref_audio_t": 0,
+             "latent": part, "audio_latent": None}
+    out = []
+    for tensor, d in cond:
+        nd = dict(d)
+        refs = list(nd.get("minimax_refs") or [])
+        at = max([i + 1 for i, blk in enumerate(refs)
+                  if blk.get("kind") != "audio"] or [0])
+        nd["minimax_refs"] = refs[:at] + [block] + refs[at:]
+        out.append([tensor, nd])
+    return out
+
+
 # ===========================================================================
 # sampling
 # ===========================================================================
@@ -229,7 +252,7 @@ def keyframe_steps(cond):
 def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
                  chain_seed, clip_index, timeline_start, overlap_steps,
                  token_budget, tile_overlap, min_tile_size, negative=None,
-                 cfg=1.0, held=None, protection=None):
+                 cfg=1.0, held=None, protection=None, reference=None):
     """Re-sample an upscaled clip in jointly stepped tiles. Returns video.
 
     video is [1,C,T,H,W], audio [1,32,2,T]. The audio rides along frozen
@@ -251,6 +274,10 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     and the held steps to show the model while sampling; tile(model, mask,
     step, r0, c0, tr, tc) returns the model and the video noise mask for
     one tile's step. The real held steps always go back into the output.
+
+    reference, when given, is the clip's low-res latent [1,C,T,h,w]. Every
+    tile gets the part of it under the tile as a reference video, counted in
+    the token budget.
     """
     prefix = "h3_motion_context: chain upscale"
     if video.shape[0] != 1:
@@ -277,8 +304,22 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     cond = clean_refs(conditioning)
     pinned_steps = keyframe_steps(cond)
     t_tokens = t + pinned_steps
-    got = solve_grid(w * 16, h * 16, t_tokens, int(tile_overlap),
-                     int(token_budget), int(min_tile_size))
+    if reference is not None:
+        if tuple(reference.shape[:3]) != (1, c, t):
+            raise ValueError(
+                "%s: the low-res clip is shaped %s, this clip %s. They have "
+                "to match apart from size." % (prefix, tuple(reference.shape),
+                                               tuple(video.shape)))
+        solved = solve_reference_grid(
+            (w * 16, h * 16),
+            (int(reference.shape[4]) * 16, int(reference.shape[3]) * 16),
+            t_tokens, int(tile_overlap), int(token_budget),
+            int(min_tile_size))
+        got, tokens = solved or (None, 0)
+    else:
+        got = solve_grid(w * 16, h * 16, t_tokens, int(tile_overlap),
+                         int(token_budget), int(min_tile_size))
+        tokens = tokens_per_forward(got[2], got[3], t_tokens) if got else 0
     if got is None:
         raise ValueError(
             "%s: no grid up to 9x9 fits %d tokens on a %dx%dpx clip of %d "
@@ -302,8 +343,12 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
             m = feather(tr, tc, rovl[i] or oh_px // 16, covl[j] or ow_px // 16,
                         top=i > 0, left=j > 0, bottom=i < nr - 1,
                         right=j < nc - 1, device=dev)
+            tile_cond = crop_keyframes(cond, h, w, r0, c0, tr, tc)
+            if reference is not None:
+                tile_cond = add_reference(tile_cond, reference, h, w, r0, c0,
+                                          tr, tc)
             tiles.append({"r0": r0, "c0": c0, "tr": tr, "tc": tc,
-                          "cond": crop_keyframes(cond, h, w, r0, c0, tr, tc),
+                          "cond": tile_cond,
                           "mask": m[None, None, None]})
 
     chain = ChainNoise(chain_seed, clip_index, timeline_start, overlap_steps)
@@ -314,8 +359,11 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
               "tiles of %dx%dpx (overlap w=%d h=%d), %d tokens per forward "
               "(budget %d), %d step(s) stepped together", prefix, w * 16,
               h * 16, t, pinned_steps, gr, gc, tw_px, th_px, ow_px, oh_px,
-              tokens_per_forward(tw_px, th_px, t_tokens), int(token_budget),
-              steps)
+              tokens, int(token_budget), steps)
+    if reference is not None:
+        _LOG.info("%s: the low-res clip (%dx%dpx) guides every step as a "
+                  "reference video", prefix, int(reference.shape[4]) * 16,
+                  int(reference.shape[3]) * 16)
     if k_held:
         _LOG.info("%s: latent steps 0..%d held from the previous clip's "
                   "upscale with a noise mask of 0, no extra tokens", prefix,

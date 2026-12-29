@@ -254,6 +254,16 @@ async function test(app, api) {
   await tick();
   check(calls.filter(([p, d]) => p.endsWith("/upscale_status") && d.mp4.crf === 22).length === 1,
     "one status refresh on release");
+  const upMode = (v) => a.field(`[data-useg=upscale_mode][data-v=${v}]`);
+  a.field("[data-sec=uprefine]").click();
+  check(upMode("Refine").classList.contains("on") && a.field("[data-un=start_noise]") && !a.field("[data-un=reference_noise]"), "Refine first");
+  upMode("Reference").click();
+  await tick();
+  check(a.state().upscale_mode === "Reference" && a.field("[data-un=reference_noise]").value === "83.5" && !a.field("[data-un=start_noise]"), "Reference has its own noise");
+  upMode("Refine").click();
+  await tick();
+  check(a.state().upscale_mode === "Refine" && a.field("[data-un=start_noise]"), "back to Refine");
+  a.field("[data-sec=uprefine]").click();
   a.change("[data-lf=model]", "tiny.gguf");
   a.field("[data-enhgo]").click();
   await tick();

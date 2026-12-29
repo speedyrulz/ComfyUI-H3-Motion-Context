@@ -54,7 +54,7 @@ const DEFAULTS = {
   patches: {}, width: 864, height: 480, steps: 20, sampler_name: "res_multistep", scheduler: "simple",
   seed: 0, context_length: 22, geiru_drop: false, dense_after: 12, lr_refine: true, lr_start_noise: 63,
   lr_refine_steps: 4, memory: "auto", upscale_model: "", scale: "2x", custom_scale: 2, frame_rate: "24",
-  smooth_model: "", refine: true, start_noise: 63, upscale_steps: 4, token_budget: 50176, codec: "H.264",
+  smooth_model: "", refine: true, start_noise: 63, upscale_steps: 4, upscale_mode: "Refine", reference_noise: 83.5, reference_steps: 4, token_budget: 50176, codec: "H.264",
   crf: 14, encoder_speed: "slow", keep_frames: true, sharpen: false, sharpen_amount: 0.35,
   min_frames: 124, max_frames: 192, pace: "medium", cutaways: true, use_llm: false,
 };
@@ -1007,7 +1007,8 @@ function createPanel(node) {
         <div class="grid2">${select("scale", "Scale", spec.upscale?.scales || ["1x", "1.5x", "2x", "3x", "4x", "Custom"])}${num("custom_scale", "Custom scale", "", 0.1)}</div>
         <div class="grid2">${select("frame_rate", "Frames a second", spec.upscale?.rates || ["24", "48"])}${select("smooth_model", "Smoothing model", [["", "None"], ...(lists.smooth_models || [])], "Needed for 48")}</div>
         ${check("refine", "Refine while upscaling", "")}
-        <div class="grid3">${num("start_noise", "Noise %")}${num("upscale_steps", "Steps")}${num("token_budget", "Tile budget")}</div>
+        ${select("upscale_mode", "Upscale mode", spec.upscale?.modes || ["Refine", "Reference"], "Reference redraws much more, with the low-res shot guiding it. It is slower and may come out slightly darker")}
+        <div class="grid3">${s.upscale_mode === "Reference" ? num("reference_noise", "Noise %") + num("reference_steps", "Steps") : num("start_noise", "Noise %") + num("upscale_steps", "Steps")}${num("token_budget", "Tile budget")}</div>
         <div class="grid3">${select("codec", "Codec", spec.upscale?.codecs || ["H.264", "H.265", "ProRes"])}${num("crf", "Quality (CRF)", "Lower is better and bigger")}${select("encoder_speed", "Encoder speed", spec.upscale?.speeds || ["slow"])}</div>
         ${check("keep_frames", "Keep upscaled frames", "")}
         <div class="grid2">${check("sharpen", "Sharpen", "")}${num("sharpen_amount", "Amount", "", 0.05)}</div>

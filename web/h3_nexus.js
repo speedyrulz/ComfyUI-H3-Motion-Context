@@ -797,7 +797,7 @@ app.registerExtension({
         lr_refine: true, lr_start_noise: 63, lr_refine_steps: 4,
         auto_upscale: "off", upscale_model: "", scale: "2x", custom_scale: 2.0,
         frame_rate: "24", smooth_model: "",
-        refine: true, start_noise: 63, upscale_steps: 4, token_budget: memBudget(memClass("auto")),
+        refine: true, start_noise: 63, upscale_steps: 4, upscale_mode: "Refine", reference_noise: 83.5, reference_steps: 4, token_budget: memBudget(memClass("auto")),
         memory: "auto", custom_budget: false,
         codec: "H.264", crf: 14, encoder_speed: "slow", keep_frames: true,
         up_output: "", sharpen: false, sharpen_amount: 0.35,
@@ -1518,7 +1518,7 @@ app.registerExtension({
         const order = ["upscale", "refine", "video"];
         for (const k of order.slice(0, order.indexOf(box))) {
           if (stageState[k]?.kind !== "live") continue;
-          stageState[k] = { kind: "done", note: k === "refine" ? `${st.upscale_steps} steps` : k === "upscale" ? (st.scale === "Custom" ? `${st.custom_scale}x` : st.scale) : "" };
+          stageState[k] = { kind: "done", note: k === "refine" ? `${byRef() ? st.reference_steps : st.upscale_steps} steps` : k === "upscale" ? (st.scale === "Custom" ? `${st.custom_scale}x` : st.scale) : "" };
         }
         if (box === "refine" && !refining && stageState.refine?.kind === "live") return;
         stageState[box] = { kind: "live", note: text };
@@ -3091,7 +3091,7 @@ app.registerExtension({
       const tilePlan = { key: "", data: null, timer: 0 };
       const planFor = () => {
         const q = { w: st.width, h: st.height, frames: st.frames,
-                    st: JSON.stringify({ scale: st.scale, custom_scale: st.custom_scale, token_budget: st.token_budget }) };
+                    st: JSON.stringify({ scale: st.scale, custom_scale: st.custom_scale, token_budget: st.token_budget, refine: st.refine, upscale_mode: st.upscale_mode }) };
         const key = JSON.stringify(q);
         if (key !== tilePlan.key) {
           tilePlan.key = key;
@@ -3118,13 +3118,17 @@ app.registerExtension({
           ? `<span class="nx-warn">A tile needs about ${Number(d.gb).toFixed(1)} GB and this graphics card has about ${room.toFixed(1)} GB free${rm.measured ? "" : " (an estimate until the first upscale)"}. It will run very slowly. Lower the Tile budget.</span>` : "";
         return `<span class="nx-note">${esc(line)}. For a ${esc(st.frames)} frame clip at ${d.to[0]}x${d.to[1]}.</span>${over}`;
       };
+      const byRef = () => st.refine !== false && st.upscale_mode === "Reference";
       const refineBody = () => {
         const lim = UPS().limits || {};
         return `
           ${sw('data-utog="refine"', st.refine !== false, "Refine", st.refine !== false ? "Redraws fine detail after the upscale, with each clip's own prompt and LoRAs" : "Off: faster, but softer")}
-          ${st.refine !== false ? `<div class="nx-row">
-            ${numU("Strength (%)", "start_noise", 1, lim.start_noise, "How much the refine changes the clip. Lower only sharpens; higher redraws more, and faces and small things can change. 63 with 4 steps is the tested setting.")}
-            ${numU("Steps", "upscale_steps", 1, lim.upscale_steps, "More settles a heavy refine and helps tiles match, but each step is another pass over every tile.")}
+          ${st.refine !== false ? `<div class="nx-field"><span class="nx-lbl">Upscale mode</span>${segU("upscale_mode", UPS().modes || ["Refine", "Reference"], "Upscale mode")}
+            <span class="nx-note">${byRef() ? "Redraws much more, with the low-res clip guiding every step. Slower, and it may come out slightly darker" : "Cleans up the enlarged clip"}</span></div>
+          <div class="nx-row">
+            ${byRef() ? `${numU("Strength (%)", "reference_noise", 0.5, lim.reference_noise, "How much is redrawn. Lower stays closer to the enlarged clip; 100 makes the picture new, with only the low-res clip to follow. 83.5 with 4 steps is the tested setting.")}
+            ${numU("Steps", "reference_steps", 1, lim.reference_steps, "Each step is another pass over every tile.")}` : `${numU("Strength (%)", "start_noise", 1, lim.start_noise, "How much the refine changes the clip. Lower only sharpens; higher redraws more, and faces and small things can change. 63 with 4 steps is the tested setting.")}
+            ${numU("Steps", "upscale_steps", 1, lim.upscale_steps, "More settles a heavy refine and helps tiles match, but each step is another pass over every tile.")}`}
           </div>
           ${numU("Tile budget", "token_budget", 1024, lim.token_budget, "How much the refine works on at once. Higher means fewer, bigger tiles and more video memory.")}
           ${tileNote()}` : ""}`;
@@ -3230,7 +3234,7 @@ app.registerExtension({
         { key: "upscale", side: "right", label: "Upscale", keys: "upscale scale size model frame rate 48 fps smooth rife film interpolation",
           sum: () => `${st.scale === "Custom" ? `${st.custom_scale}x` : st.scale} · ${st.frame_rate} fps${st.sharpen === true ? ` · sharpen ${Number(st.sharpen_amount).toFixed(2)}` : ""}`, body: upscaleBody },
         { key: "uprefine", side: "right", label: "Upscale refine", keys: "refine upscale strength start noise steps tile budget detail",
-          sum: () => st.refine !== false ? `${st.start_noise}% · ${st.upscale_steps} steps` : "off", body: refineBody },
+          sum: () => byRef() ? `reference · ${st.reference_noise}% · ${st.reference_steps} steps` : st.refine !== false ? `${st.start_noise}% · ${st.upscale_steps} steps` : "off", body: refineBody },
         { key: "video", side: "right", label: "Video", keys: "video codec h.264 h.265 hevc prores crf quality encode speed keep frames",
           sum: () => `${st.codec}${st.codec !== "ProRes" ? ` · CRF ${st.crf}` : ""}`, body: videoBody },
         { key: "enhancer", label: "Enhancer", keys: "enhancer llm llama llama.cpp server gguf mmproj vision describe caption system prompt context gpu layers",
@@ -4584,6 +4588,9 @@ app.registerExtension({
         out.custom_scale = num(out.custom_scale, d.custom_scale, ...(U.custom || [null, null]));
         out.start_noise = num(out.start_noise, d.start_noise, ...range("start_noise"));
         out.upscale_steps = num(out.upscale_steps, d.upscale_steps, ...range("upscale_steps"), true);
+        out.upscale_mode = oneOf(out.upscale_mode, U.modes || ["Refine", "Reference"], "Refine");
+        out.reference_noise = num(out.reference_noise, d.reference_noise, ...range("reference_noise"));
+        out.reference_steps = num(out.reference_steps, d.reference_steps, ...range("reference_steps"), true);
         out.token_budget = num(out.token_budget, d.token_budget, ...range("token_budget"), true);
         // plugins by node name: on/off and settings of plain values only;
         // the server checks each against the node before a run
@@ -4710,7 +4717,7 @@ app.registerExtension({
       const keyFor = (j) => {
         const base = `${st.width}x${st.height}|${st.frames}|${speedSig()}`;
         if (j && j.kind === "movie") return `movie|${st.scale}|${st.frame_rate}|${st.codec}`;
-        if (j && j.kind === "upscale") return `upscale|${base}|${st.scale}|${st.refine !== false ? `${st.start_noise}/${st.upscale_steps}/${st.token_budget}` : "off"}|${st.frame_rate}|${st.codec}`;
+        if (j && j.kind === "upscale") return `upscale|${base}|${st.scale}|${byRef() ? `ref/${st.reference_noise}/${st.reference_steps}/${st.token_budget}` : st.refine !== false ? `${st.start_noise}/${st.upscale_steps}/${st.token_budget}` : "off"}|${st.frame_rate}|${st.codec}`;
         return `clip|${storyOn() ? "story|" : ""}${st.mode}|${base}|${stepCount()}|${st.sampler_name}|${st.lr_refine !== false ? st.lr_refine_steps : 0}`;
       };
       const fmtClock = (ms) => {

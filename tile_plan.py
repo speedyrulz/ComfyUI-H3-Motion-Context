@@ -151,8 +151,9 @@ def solve_equal_tiles(total_px, count, overlap_px, granularity=32):
 
 
 def solve_grid(frame_w_px, frame_h_px, video_steps, overlap_px, budget,
-               min_tile_px, max_side=9):
-    """Fewest equal tiles that fit the budget; long side split first."""
+               min_tile_px, max_side=9, grain=32):
+    """Fewest equal tiles that fit the budget; long side split first. Tile
+    sides and overlaps are multiples of grain pixels."""
     for total in range(1, max_side * max_side + 1):
         best = None
         for gr in range(1, max_side + 1):
@@ -162,8 +163,10 @@ def solve_grid(frame_w_px, frame_h_px, video_steps, overlap_px, budget,
             if gc > max_side:
                 continue
             try:
-                tw, ow = solve_equal_tiles(frame_w_px, gc, overlap_px)
-                th, oh = solve_equal_tiles(frame_h_px, gr, overlap_px)
+                tw, ow = solve_equal_tiles(frame_w_px, gc, overlap_px,
+                                           grain)
+                th, oh = solve_equal_tiles(frame_h_px, gr, overlap_px,
+                                           grain)
             except ValueError:
                 continue
             if tw < min_tile_px or th < min_tile_px:
@@ -176,4 +179,70 @@ def solve_grid(frame_w_px, frame_h_px, video_steps, overlap_px, budget,
                 best = (rank, gr, gc, tw, th, ow, oh)
         if best is not None:
             return best[1:]
+    return None
+
+
+# ===========================================================================
+# reference tiles (Reference upscale mode: the low-res clip rides along as a
+# reference video, each tile with its own part of it)
+# ===========================================================================
+
+def reference_window(start, length, size, low_size):
+    """(start, length) of the low-res cells under a tile's cells, on one
+    axis. H3 patches 2x2 cells, so the length is even; a part that does not
+    come out even is widened to the next cells, never cut."""
+    first = start * low_size // size
+    end = -(-(start + length) * low_size // size)
+    if (end - first) % 2:
+        if end < low_size:
+            end += 1
+        elif first > 0:
+            first -= 1
+    return first, end - first
+
+
+def reference_tokens(tile_w_px, tile_h_px, frame, low, video_steps):
+    """The most tokens one tile's part of the low-res clip adds to a
+    forward. frame and low are (width, height) in pixels."""
+    sides = []
+    for tile, size, small in ((tile_w_px, frame[0], low[0]),
+                              (tile_h_px, frame[1], low[1])):
+        cells = -(-int(tile) * int(small) // (int(size) * 16))
+        sides.append(min(-(-int(small) // 32), cells // 2 + 1)
+                     if tile < size else -(-int(small) // 32))
+    return sides[0] * sides[1] * int(video_steps)
+
+
+def _reference_grain(frame, low):
+    """The tile step in pixels at which a tile covers a whole, even number of
+    low-res cells, so the reference sits exactly under it; 32 when no step
+    up to 128 does."""
+    for grain in (32, 64, 96, 128):
+        if all(size % grain == 0 and grain * small % (32 * size) == 0
+               for size, small in zip(frame, low)):
+            return grain
+    return 32
+
+
+def solve_reference_grid(frame, low, video_steps, overlap_px, budget,
+                         min_tile_px):
+    """solve_grid with each tile's part of the low-res clip counted in the
+    budget. Returns (grid, tokens per forward), or None."""
+    grains = [_reference_grain(frame, low)]
+    if grains[0] != 32:
+        grains.append(32)
+    for grain in grains:
+        room = int(budget)
+        while room > 0:
+            got = solve_grid(frame[0], frame[1], video_steps, overlap_px,
+                             room, min_tile_px, grain=grain)
+            if got is None:
+                break
+            own = tokens_per_forward(got[2], got[3], video_steps)
+            total = own + reference_tokens(got[2], got[3], frame, low,
+                                           video_steps)
+            if total <= int(budget):
+                return got, total
+            # the next smaller tiles, until the reference fits too
+            room = own - 1
     return None

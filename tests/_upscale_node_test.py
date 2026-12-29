@@ -33,6 +33,7 @@ FPS_SEEN = []
 SMOOTHED = []
 LABELS = []
 SHARPENED = []
+REFERENCES = []
 
 try:
     from PIL import Image as PIL_IMAGE
@@ -198,6 +199,7 @@ def install(outdir):
                       None if held is None else
                       (tuple(held.shape), float(held.a.flat[0])),
                       cond[0][0]))
+        REFERENCES.append(k.get("reference"))
         out = video.a + 0.0
         if held is not None:
             out[:, :, :held.shape[2]] = held.a
@@ -1053,6 +1055,34 @@ def main():
     assert not kinds("refine"), "same inputs must reuse the upscale"
     print("refine inputs: a new prompt or reference, model, sampler, start "
           "noise or step count redoes the clip; the same ones reuse it")
+
+    # Reference mode: the refine gets the low-res clip, at its own size, and
+    # switching either way redoes the clip. Refine alone writes no mode, so
+    # upscales from before the choice stay current.
+    made = os.path.join(up._chain_paths("h3_context")[1], "clip_00002",
+                        "manifest.json")
+    CALLS.clear()
+    REFERENCES.clear()
+    run(2, upscale_mode="reference")
+    assert [c[1] for c in kinds("refine")] == [2], CALLS
+    big, small = kinds("refine")[0][6][0], REFERENCES[0].shape
+    assert small[3] * 2 == big[3] and small[4] * 2 == big[4], (big, small)
+    with open(made) as f:
+        assert json.load(f)["settings"]["mode"] == "reference"
+    run(2, upscale_mode="reference")
+    assert len(kinds("refine")) == 1, "the same mode reuses the upscale"
+    run(2, upscale_mode="refine")
+    assert len(kinds("refine")) == 2 and REFERENCES[1] is None
+    with open(made) as f:
+        assert "mode" not in json.load(f)["settings"]
+    run(3)
+    try:
+        run(2, upscale_mode="other")
+        raise AssertionError("an unknown mode must stop")
+    except ValueError as error:
+        assert "upscale mode" in str(error)
+    print("reference mode: the low-res clip guides the refine; switching "
+          "modes redoes the clip")
 
     # a new codec or CRF: the panel shows each clip and the movie as
     # needing re-encoding, whole chain re-encodes them all, nothing is
