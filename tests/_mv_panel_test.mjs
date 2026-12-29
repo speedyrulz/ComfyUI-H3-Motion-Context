@@ -751,12 +751,12 @@ async function scenario() {
     check("each GPU has a chip with its state", $$(".chip.gpu").map((c) => c.innerText.split(" · ").pop()).join() === "ready,ready,cannot be used,offline,busy", $$(".chip.gpu").map((c) => c.innerText));
     check("and why it cannot be used is there to read", /Old PC: has another version "<b id=why>old<\/b>"/.test(inView()), inView());
     check("names and reasons from other computers are text, not HTML", !window.XSS && !root.querySelector("#why") && inView().includes(evil), inView());
-    const kept = S.gpus;
-    S.gpus = { ...kept, gpus: [master, { id: "w5", name: "Loft", type: "remote", state: "ready", why: "It cannot upscale: the upscale model is not there" }] };
+    const allGpus = S.gpus;
+    S.gpus = { ...allGpus, gpus: [master, { id: "w5", name: "Loft", type: "remote", state: "ready", why: "It cannot upscale: the upscale model is not there" }] };
     await click('[data-act="gpus-refresh"]');
     await wait(100);
     check("a ready GPU that cannot upscale says so", /Loft: It cannot upscale: the upscale model is not there/.test(inView()), inView());
-    S.gpus = kept;
+    S.gpus = allGpus;
     await click('[data-act="gpus-refresh"]');
     await wait(100);
     let gpuAsked = gpuGets();
