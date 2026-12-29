@@ -1607,6 +1607,9 @@ app.registerExtension({
             type: meta[k].type || "float", options: meta[k].options, min: meta[k].min, max: meta[k].max,
             step: meta[k].step, default: (p.params || {})[k] }, cur[k])).join("")}</div>`;
         }
+        if (on && !missing && p.samplers?.length && !p.samplers.includes(st.sampler_name)) {
+          html += `<div class="nx-warn">${esc(p.label)} does nothing with the ${esc(st.sampler_name)} sampler. Choose ${esc(p.samplers.join(" or "))}.</div>`;
+        }
         if (on && !missing && p.live_schema) {
           const sch = SCHEMAS[p.node];
           if (sch === undefined) { loadSchema(p.node, renderRail); html += `<div class="nx-note">Reading its settings...</div>`; }

@@ -60,6 +60,10 @@ def registry():
           str(ids))
     check("backend comes before Sparse, so Sparse sits on top",
           ids.index("backend") < ids.index("sparse"))
+    fast = by_id["spectrum"]
+    check("Spectrum is last, off, and names samplers Nexus has",
+          ids[-1] == "spectrum" and not fast["default_enabled"]
+          and fast["samplers"] and set(fast["samplers"]) <= set(reg.SAMPLERS))
     check("Sigma Shift is first and required",
           ids[0] == "sigma_shift" and by_id["sigma_shift"]["required"])
     check("schema allow-list is the chain's nodes",

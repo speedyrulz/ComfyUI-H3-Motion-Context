@@ -52,6 +52,38 @@ def _key(*parts):
 # What the panel sent, as the loader wants it
 # ---------------------------------------------------------------------------
 
+def _settled(patches):
+    """The panel's patch settings, without a main_pass_only patch that is
+    off: having tried it, or never having heard of it, is the same."""
+    out, only = dict(patches or {}), _main_only()
+    return {k: v for k, v in out.items() if k not in only
+            or isinstance(v, dict) and patch_on(only[k], out)}
+
+
+def _main_only():
+    return {e["id"]: e for e in reg.MODEL_PATCHES if e.get("main_pass_only")}
+
+
+def every_pass(patches):
+    """The patch settings without those that are for the main pass only."""
+    return {k: v for k, v in (patches or {}).items() if k not in _main_only()}
+
+
+# where Spectrum keeps itself on a model. Its wrappers do nothing without it
+SPECTRUM_KEY = "spectrum_h3_binding"
+
+
+def full_steps(model):
+    """model with Spectrum off, for the low-res refine: it is only a few
+    steps, there to clean up what the main pass left. The same model comes
+    back when Spectrum is not on it. The one given is not changed."""
+    if SPECTRUM_KEY not in (getattr(model, "model_options", None) or {}):
+        return model
+    m = model.clone()
+    m.model_options.pop(SPECTRUM_KEY, None)
+    return m
+
+
 def adapt(st):
     """The model part of the panel's state, cleaned up.
 
@@ -91,7 +123,7 @@ def adapt(st):
         "vae": (st.get("vae_file") or "").strip(),
         "audio_vae": (st.get("vae_audio_file") or "").strip(),
         "loras": loras,
-        "patches": dict(st.get("patches") or {}),
+        "patches": _settled(st.get("patches")),
         # which card (vram.GPU_KEYS): a choice of where to load, never part
         # of what a clip is made from
         **{k: st.get(k).strip() if isinstance(st.get(k), str) else ""

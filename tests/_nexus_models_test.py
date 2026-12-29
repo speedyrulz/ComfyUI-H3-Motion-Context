@@ -1073,6 +1073,69 @@ def card_checks(M, R):
         del sys.modules["comfy"].model_management
 
 
+def spectrum_checks(M):
+    """Spectrum: off is the same as never heard of, main pass only."""
+    nodes = sys.modules["nodes"].NODE_CLASS_MAPPINGS
+    on = {"spectrum": {"enabled": True, "warmup_steps": 3},
+          "sparse": {"enabled": True}}
+    adapt = lambda p: M.adapt({"patches": p})["patches"]
+    check("Spectrum on reaches the loader", adapt(on) == on, str(adapt(on)))
+    check("Spectrum off, broken or missing is one and the same setting",
+          adapt({"spectrum": {"enabled": False}, "sparse": {}})
+          == adapt({"spectrum": True, "sparse": {}})
+          == adapt({"spectrum": {}, "sparse": {}}) == {"sparse": {}})
+    check("another patch that is off is still recorded as before",
+          adapt({"sparse": {"enabled": False}})
+          == {"sparse": {"enabled": False}})
+    check("an upscale's patches are without it",
+          M.every_pass(on) == {"sparse": {"enabled": True}})
+    seen = []
+
+    class Spectrum:
+        FUNCTION = "apply"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"model": ("MODEL",),
+                                 "enabled": ("BOOLEAN", {"default": True}),
+                                 "blend_weight": ("FLOAT", {"default": 0.5}),
+                                 "warmup_steps": ("INT", {"default": 1})}}
+
+        def apply(self, model, enabled, blend_weight, warmup_steps,
+                  tail_actual_steps=9, offline_smoothing_replay=False):
+            seen.append((enabled, blend_weight, warmup_steps,
+                         tail_actual_steps, offline_smoothing_replay))
+            return (model,)
+    check("not installed: it does not run, so a worker can tell",
+          "spectrum" not in M.applied(on))
+    speed = [e for e in M.split_chain()[1] if e["id"] == "spectrum"]
+    M.apply_patches("model", speed, on)
+    check("not installed: skipped, nothing raised", seen == [])
+    nodes["SpectrumApplyMiniMaxH3"] = Spectrum
+    try:
+        check("installed: it runs", "spectrum" in M.applied(on))
+        check("it is off unless switched on", "spectrum" not in M.applied({}))
+        M.apply_patches("model", speed, on)
+        check("the node gets our settings and its own defaults for the rest",
+              seen == [(True, 0.5, 3, 1, True)], str(seen))
+    finally:
+        del nodes["SpectrumApplyMiniMaxH3"]
+
+    class Model:
+        def __init__(self, options):
+            self.model_options = options
+
+        def clone(self):
+            return Model(dict(self.model_options))
+    plain, fast = Model({}), Model({M.SPECTRUM_KEY: 1, "other": 2})
+    whole = M.full_steps(fast)
+    check("the refine's model has everything but Spectrum",
+          whole.model_options == {"other": 2}
+          and M.SPECTRUM_KEY in fast.model_options)
+    check("a model without Spectrum is used as it is",
+          M.full_steps(plain) is plain and M.full_steps("m") == "m")
+
+
 def main():
     root = tempfile.mkdtemp(prefix="nexus_models_")
     try:
@@ -1089,6 +1152,7 @@ def main():
         route_checks(R)
         free_memory_checks(R)
         patch_rule_checks(M)
+        spectrum_checks(M)
         hash_checks(R, root)
         card_checks(M, R)
     finally:

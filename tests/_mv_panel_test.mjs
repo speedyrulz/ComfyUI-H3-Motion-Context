@@ -181,7 +181,9 @@ function fakes() {
             model_patches: [{ id: "sigma_shift", label: "Sigma Shift", required: true },
               { id: "sage", label: "Sage attention", default_enabled: true, note: "Faster attention." },
               { id: "sparse", label: "Sparse Attention", default_enabled: false, note: "Skips work.", exclusive_with: ["spark"] },
-              { id: "spark", label: "Spark", default_enabled: false, note: "Another speed patch." }] } });
+              { id: "spark", label: "Spark", default_enabled: false, note: "Another speed patch." },
+              { id: "spectrum", label: "Spectrum", node: "Spec", default_enabled: false, note: "Predicts steps.", samplers: ["euler"] }] },
+          installed: { Spec: !S.noSpectrum } });
       }
       if (path.startsWith("nexus/song?")) {
         const peaks = Array.from({ length: 700 }, (_, i) => {
@@ -417,6 +419,15 @@ async function scenario() {
     await wait(200);
     const patches = posts("save").at(-1).body.patch.settings.patches;
     check("two patches that cannot run together are not both on", patches.sparse.enabled === true && patches.spark.enabled === false, patches);
+
+    check("a switch that is off gives no warning", !/Spectrum (does nothing|is not installed)/.test(text()));
+    await click('[data-ptoggle="spectrum"]');
+    await wait(200);
+    check("Spectrum on with a sampler it cannot help says so", /Spectrum does nothing with the res_multistep sampler\. Choose euler\./.test(text()));
+    S.noSpectrum = true;
+    await click('[data-act="refresh-lists"]');
+    await wait(200);
+    check("and so does one that is not installed", /Spectrum is not installed, so it is skipped\./.test(text()));
 
     // ---- a second graphics card ----------------------------------------------------
     const main = { id: "u0", name: "RTX 5060 Ti", gb: 15.9, main: true };

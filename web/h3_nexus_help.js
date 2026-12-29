@@ -169,11 +169,12 @@ export const HELP = [
   },
   {
     id: "speed", title: "Speed and memory",
-    keys: "speed memory vram sage attention backend sparse sol spark sla chunk free memory class 8gb 16gb 24gb 32gb tile budget film rife",
+    keys: "speed memory vram sage attention backend sparse sol spark sla spectrum chunk free memory class 8gb 16gb 24gb 32gb tile budget film rife",
     points: [
       "Sage speeds up attention. The attention backend with Sparse Attention is the other option. The two cannot run together.",
       "Sparse Attention keeps the frames around a join at full quality by itself.",
       "Sparse Attention methods: Sol-Attn and Spark work with any H3 model. SLA is for models or LoRAs trained for it. Spark groups similar parts of the picture together before it picks what to look at closely. Its Keep percent starts at 20; higher is closer to normal attention and slower. Spark needs ComfyUI 0.48.0 or newer, and is not in the list on an older one.",
+      "Spectrum runs about half of the main pass's steps in full and predicts the rest. It needs the ComfyUI-Spectrum-MiniMax-H3 pack and the res_multistep or euler sampler. The picture changes, and sound that H3 makes itself can get duller, so it suits clips with an audio track best. The refine and the upscale always run in full.",
       "Free memory under Model drops the loaded models.",
       "Memory: how big a graphics card Nexus plans for. Auto reads your card. Picking one sets the refine's Tile budget (you can still change it by hand). On 8 and 16 GB the models are cleared from the card and RAM before the decode and 48 fps, so those get the room; on 24 and 32 GB they stay in RAM, so each step starts sooner.",
       "Clear the main card between steps (under Model): on unless you turn it off. Off, Nexus does not unload the diffusion model from the main card. Use it when a second card holds the text encoder and VAEs. A step that needs more room still makes ComfyUI move part of it out.",
