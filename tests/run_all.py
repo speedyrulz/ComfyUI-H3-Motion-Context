@@ -122,7 +122,9 @@ def main():
     parser.add_argument("--browser", default=find_browser())
     parser.add_argument("--python", default=python())
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
-    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--timeout", type=int, default=900,
+                        help="seconds for one test; loading a real ComfyUI on "
+                             "a busy Windows PC can take five minutes")
     parser.add_argument("--no-skips", action="store_true",
                         help="a test file that is skipped counts as failed")
     args = parser.parse_args()
