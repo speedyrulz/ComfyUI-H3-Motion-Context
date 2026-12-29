@@ -1250,6 +1250,16 @@ def card_checks(m, a, b):
               set(here.values()) <= {"nothing"}
               and all(m.M.upscales(m.J.load(m.id),
                                    m.J.load_progress(m.id)).values()), here)
+
+        def spectrum(on):
+            m.change(lambda p: p["settings"].update(
+                patches={"spectrum": {"enabled": on}}))
+            return set(m.status().values()), all(m.M.upscales(
+                m.J.load(m.id), m.J.load_progress(m.id)).values())
+        check("Spectrum on: shots are kept as an older look, upscales stay",
+              spectrum(True) == ({"look"}, True), spectrum(True))
+        check("and off again: as if it was never on",
+              spectrum(False) == ({"done"}, True), spectrum(False))
         m.change(lambda p: p["settings"].update(upscale_steps=7))
         a.reset()
         out = m.job("upscale")

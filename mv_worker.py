@@ -368,7 +368,8 @@ def patches(st, kind):
     from . import nexus_pipeline as pipe
     if kind == "upscale" and not pipe.upscale_settings(st)["refine"]:
         return []
-    return models.applied(models.adapt(st)["patches"])
+    on = models.adapt(st)["patches"]
+    return models.applied(models.every_pass(on) if kind == "upscale" else on)
 
 
 def check(data):
