@@ -44,6 +44,7 @@ log = logging.getLogger("h3_motion_context")
 
 TAKE_CAP = 24
 TAKES_SUB = "takes"
+WORKER_SUB = "_worker"      # shots made for another ComfyUI (mv_worker.py)
 INDEX = "takes.json"
 JOIN_EXT = ".join.npy"
 FADE_MS = 20.0
@@ -602,8 +603,8 @@ def list_output_videos():
         for e in entries:
             try:
                 if e.is_dir(follow_symlinks=False):
-                    if e.name == TAKES_SUB or (e.name == "frames"
-                                               and "manifest.json" in names):
+                    if e.name in (TAKES_SUB, WORKER_SUB) or (
+                            e.name == "frames" and "manifest.json" in names):
                         continue
                     todo.append(e.path)
                     continue

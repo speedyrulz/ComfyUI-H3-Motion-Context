@@ -138,7 +138,8 @@ def _kind_from_names(folder, files, dirs):
     return None, {}
 
 
-SKIP_DIRS = ("frames",)
+# "_worker" holds the shots made here for another ComfyUI (mv_worker.py)
+SKIP_DIRS = ("frames", "_worker")
 LIST_DEPTH = 4
 
 

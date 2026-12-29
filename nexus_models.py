@@ -564,6 +564,22 @@ def apply_patches(model, chain, overrides=None):
     return m
 
 
+def applied(overrides):
+    """The ids of the patches these settings would really run on this
+    ComfyUI: switched on, and their node is installed."""
+    chain, out = reg.MODEL_PATCHES, []
+    on = resolve_exclusive(chain, overrides)
+    for entry in chain:
+        if not patch_on(entry, on) or not has_node(entry["node"]):
+            continue
+        key = (entry.get("dynamic") or {}).get("key")
+        choice = (on.get(entry["id"]) or {}).get(
+            key, entry["params"].get(key))
+        if key is None or choice not in missing_choices(entry):
+            out.append(entry["id"])
+    return out
+
+
 def sage_wanted(overrides):
     """Whether the panel asked for Sage, after the exclusive rule."""
     _, speed = split_chain()

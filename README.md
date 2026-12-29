@@ -1365,7 +1365,8 @@ button.
    H3 listens to. Split, merge, or drag the cuts on the timeline.
 6. **Approve**, then **Render** makes the whole song. Stop at any time:
    finished shots are kept and Render goes on from there. Any shot can be
-   rendered again on its own.
+   rendered again on its own. Several graphics cards can share the shots: see
+   "Several GPUs at once" below.
 7. **Movie** joins the shots over your song, low-res or upscaled.
 
 ### Watching a shot while it is made
@@ -1417,6 +1418,83 @@ Rendering in between clears away the videos of shots that left the list.
 Picture size, overlap and Geiru drop are fixed once a shot is rendered. To
 change them, start a new project, or delete the project's folder in
 `output/Nexus/MusicVideo/` and refresh the page.
+
+### Several GPUs at once
+
+**Render** and **Upscale finished shots** can share their shots between several
+graphics cards: a second card in your PC, cards in other computers, or cloud
+GPUs. This needs
+[speedyrulz/ComfyUI-Distributed](https://github.com/speedyrulz/ComfyUI-Distributed).
+Without it, or with no worker switched on, everything works as before. Your
+workflow stays the same: you add no Distributed nodes.
+
+The **master** is the ComfyUI you work in. A **worker** is another ComfyUI that
+makes shots for it, one for each graphics card.
+
+**Setting it up**
+
+1. On the master only, open a command window in `ComfyUI/custom_nodes`, run
+   `git clone https://github.com/speedyrulz/ComfyUI-Distributed.git` and restart
+   ComfyUI. ComfyUI Manager installs a different version, so do not use it for
+   this.
+2. Open the **Distributed** panel in ComfyUI's sidebar, press **Add worker**, and
+   switch the worker on:
+   - **A second card in this PC:** a local worker with its own port (such as
+     8189) and the card's number (CUDA device). Press **Launch**.
+   - **Another computer:** start ComfyUI there with `--listen`, then add a remote
+     worker with that computer's address and port.
+   - **A cloud GPU:** add a cloud worker with its address. The
+     [Distributed setup guide](https://github.com/speedyrulz/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md)
+     shows how. Runpod Serverless workers are not used for Music Video.
+3. Give every worker the **same version of this pack** and the **same models**:
+   H3, text encoder, both VAEs, your LoRAs and, for upscaling, the upscale and
+   smoothing models. If you use speed patches from other node packs, install
+   those packs too. For the live picture a worker needs KJNodes. A worker does
+   not need ComfyUI-Distributed itself.
+4. Open the **Render** step. The **GPUs** row shows each card as *ready*, *busy*,
+   *offline* or *cannot be used*, with the reason. **Refresh** asks again. **All
+   GPUs** or **Only this one** says whether the workers are used; your browser
+   remembers it.
+
+**What is shared, and what waits**
+
+- A shot that **cuts** to a new picture can start at once.
+- A shot that **carries on** waits until the shot before it is finished and
+  saved. Such a run is made one shot after the other, so a song with few cuts
+  gains little from more cards.
+- Upscaling follows the same rule.
+- Each running shot has its own card with its picture, **Try a new seed** and
+  **Skip this shot**. The time left is a rough guess.
+- If the master is switched off in the Distributed panel, the workers make the
+  shots. Shots upscaled before version 1.4.0, and shots where only the video
+  settings changed (codec, quality, 48 fps, sharpening), are still handled on
+  this PC.
+
+**What is copied to a worker**
+
+Your song, the vocals, the cast pictures and the clips it needs to carry on from
+or to upscale are sent to the worker. It keeps copies in its
+`output/Nexus/_worker` and `input/h3_music_video/worker` folders; those in
+`_worker` are deleted when they have not been used for 7 days. Use only computers
+and cloud services you trust with your files. An `http://` address does not hide
+files on their way.
+
+**Stop, and when something goes wrong**
+
+- **Stop** ends the job on every card. Finished shots are kept.
+- A worker that cannot be used is left out, and the panel says why. If none can
+  be used, this PC does all the work.
+- A worker that is busy with work of its own gets no shot until it is free.
+- A shot that fails is tried once on another card. If it fails there too, or
+  there is no other card, the job stops with the error.
+- A worker that stops answering (for a minute, two for a cloud worker), or makes
+  no progress for half an hour, is out for the rest of the job, and its shot goes
+  to another card.
+
+**Keep worker ports off the internet.** Whoever can reach a ComfyUI can use it
+and reach your files. Do not forward a worker's port on your router. For a
+computer outside your home use a private network (a VPN); for a cloud worker,
+keep its address to yourself and shut it down when you are done.
 
 ### The two audio models
 
@@ -1810,6 +1888,7 @@ Open an issue.
 | `mv_audio.py`, `mv_vocals.py`, `mv_lyrics.py`, `mv_models.py` | Beats and sections, the voice separator, the timed lyrics, and downloading the two audio models. |
 | `mv_project.py`, `mv_shots.py`, `mv_prompts.py`, `prompts/story/mv-shots.txt` | Projects on disk, the shot list and its frame math, and the shots' ideas and prompts. |
 | `mv_render.py`, `mv_movie.py` | Which shots to render and how, through Nexus, and the joined movie. |
+| `mv_farm.py`, `mv_worker.py` | Several GPUs: handing the shots out, and the worker's side of it. |
 | `web/h3_music_video.js`, `web/h3_mv_css.js` | The Music Video panel. |
 | `tests/_mv_*_test.py`, `tests/_mv_panel_test.mjs` | Music Video, part by part and from start to end. |
 | `web/h3_motion_context.js` | The Chain node's buttons, and keeping Load and Save indices in step. |

@@ -783,13 +783,13 @@ def _prev_identity(row):
         if entry else None
 
 
-def _render_one(plan_id, plan, progress, rows, row, graph, send, tag=""):
-    from . import mv_preview
-    from . import mv_project
-    from . import nexus_pipeline as pipe
-    shot = next(s for s in plan["shots"] if s["id"] == row["id"])
+def _before(plan_id, plan, progress, rows, row):
+    """What has to hold before a shot is made, and what is written down about
+    it then: (the take it carries on from or None, that take as takes.json
+    has it, its fingerprints)."""
+    shot = _shot_of(plan, row)
     _own_chain(plan_id, row["chain"])
-    prev = None
+    prev = seen = None
     if not row["first"]:
         before = rows[rows.index(row) - 1]["id"]
         state, was = current(plan, progress, rows)[before]
@@ -802,16 +802,13 @@ def _render_one(plan_id, plan, progress, rows, row, graph, send, tag=""):
     _check_place(plan, row, rows)
     keys = {"hard": hard_key(plan, shot), "look": look_key(plan, shot),
             "stem_hash": _stem_hash(plan, shot)}
+    return prev, seen, keys
 
-    def tell(**fields):
-        if fields.get("stage") == "decode" and fields.get("state") == "done":
-            mv_preview.seal(plan_id)    # nothing more is sent before saving
-        mv_preview.check(plan_id)
-        send(**fields)
-    result = pipe.make_clip(
-        state_for(plan, row, shot, rows), graph, tell,
-        watch=lambda model: mv_preview.watch(model, plan_id, tag,
-                                             row["sampled"]))
+
+def _after(plan_id, plan, progress, rows, row, result, before):
+    """Records the finished clip. before: _before's answer."""
+    from . import mv_project
+    prev, seen, keys = before
     if prev is not None and _prev_identity(row) != seen:
         # the clip before was changed while this one was made: nobody can
         # say which one it carried on from, so it counts as out of date
@@ -820,7 +817,11 @@ def _render_one(plan_id, plan, progress, rows, row, graph, send, tag=""):
     _aside("note the shot in takes.json", _sign, row, made)
     mv_project.save_made(plan_id, row["id"], made)
     progress.setdefault("shots", {})[row["id"]] = made
-    return result
+    _aside("clear out old clips", _tidy_after, plan_id, plan, row, rows)
+
+
+def _shot_of(plan, row):
+    return next(s for s in plan["shots"] if s["id"] == row["id"])
 
 
 def _tidy_after(plan_id, plan, row, rows):
@@ -852,16 +853,152 @@ def _blocked(plan, progress, rows, row):
     return current(plan, progress, rows)[before][0] not in USABLE
 
 
+class _Job:
+    """What mv_farm.Farm needs to know about the shots it hands out. here()
+    makes a shot on this PC; pack() and store() are the two ends of making it
+    on another: what is sent, and putting what came back in its place. lock
+    is the farm's: it guards the plan and the progress, which every GPU's
+    thread changes."""
+
+    def __init__(self, plan_id, plan, rows, progress, todo, graph,
+                 unique_id=None):
+        self.plan_id, self.plan, self.rows = plan_id, plan, rows
+        self.progress, self.todo = progress, todo
+        self.graph, self.unique_id = graph, unique_id
+
+    def label(self, row):
+        return label(self.rows, row["id"])
+
+    def state(self, row):
+        return state_for(self.plan, row, _shot_of(self.plan, row), self.rows)
+
+    def where(self, row):
+        """Where a shot can be made: mv_farm.ANY, HERE (only on this PC), or
+        DONE when there is nothing to do."""
+        from . import mv_farm
+        return mv_farm.ANY
+
+    def blocked(self, row):
+        return False
+
+    def alone(self):
+        """Why this PC has to make every shot itself, or ""."""
+        return ""
+
+    def needs(self):
+        """A state with everything a GPU has to have for this job."""
+        return self.state(self.todo[0])
+
+
+class _Render(_Job):
+    kind = "render"
+
+    def alone(self):
+        from . import nexus_pipeline as pipe
+        pipe.no_plugin_node(self.graph)     # a worker does not see the graph
+        return ""
+
+    def blocked(self, row):
+        return _blocked(self.plan, self.progress, self.rows, row)
+
+    def again(self, row):
+        """The shot was given up: the next try needs another seed."""
+        _new_seed(self.plan_id, self.plan, row["id"])
+
+    def here(self, row, tell, lock, tag):
+        from . import mv_preview
+        from . import nexus_pipeline as pipe
+        pid, shot = self.plan_id, row["id"]
+        with lock:
+            before = _before(pid, self.plan, self.progress, self.rows, row)
+            st = self.state(row)
+
+        def told(**fields):
+            if fields.get("stage") == "decode" \
+                    and fields.get("state") == "done":
+                # nothing more is sent before saving
+                mv_preview.seal(pid, shot)
+            mv_preview.check(pid, shot)
+            tell(**fields)
+        result = pipe.make_clip(
+            st, self.graph, told, watch=lambda model: mv_preview.watch(
+                model, pid, shot, tag, row["sampled"]))
+        with lock:
+            _after(pid, self.plan, self.progress, self.rows, row, result,
+                   before)
+        return result
+
+    def pack(self, row, lock, folder):
+        """The clips before this one are linked aside while nobody can change
+        them, together with the note of which take the last one is."""
+        from . import mv_farm
+        parcel = mv_farm.Parcel("render", row, folder)
+        with lock, view._LOCK:
+            parcel.before = _before(self.plan_id, self.plan, self.progress,
+                                    self.rows, row)
+            st = self.state(row)
+            for k in range(1, row["clip"]):
+                parcel.keep("slot", _slot(row["chain"], k), n=k)
+        parcel.set_state(st)
+        parcel.add_song(self.plan["song"]["name"], self.plan["song"])
+        if st["song_sync"] and st["song_sync"] == _stem(self.plan):
+            parcel.add("vocals", st["song_sync"])
+        for item in st["ref_images"]:
+            parcel.add("ref", item["name"])
+        return parcel
+
+    def store(self, row, parcel, files, result, gpu):
+        """Called with the farm's lock held. files: the checked files, in the
+        parcel's own folder."""
+        from . import mv_preview
+        from . import mv_farm
+        hold, drop = _holds(self.plan)
+        latent, video = files["latent.safetensors"], files["video.mp4"]
+        got = (tracks.frames_of(plan_of.latent_video_steps(latent)),
+               plan_of.latent_pin(latent) or 0,
+               plan_of.latent_drop(latent) or 0)
+        want = (row["sampled"], 0 if row["first"] else hold,
+                # the drop is a join's, so a first clip may say either
+                got[2] if row["first"] and got[2] == 0 else drop)
+        result = result if isinstance(result, dict) else {}
+        meta = mv_farm.plain(result.get("entry"), mv_farm.TAKE)
+        if got != want or abs(meta.get("song_at", -1.0)
+                              - row["at"] / reg.FPS) > tracks.SAME_PLACE:
+            raise RuntimeError(
+                "the clip came back for the wrong place: %d frames with %d "
+                "held and %d dropped, wanted %d with %d and %d."
+                % (got + want))
+        # publish_take looks for the join sound beside the video
+        if "join.npy" in files:
+            os.replace(files["join.npy"], view.join_path(video))
+        meta["song"] = self.plan["song"]["name"]
+        mv_preview.seal(self.plan_id, row["id"])
+        take = view.publish_take(row["chain"], row["clip"], latent, video,
+                                 meta)
+        path = os.path.join(view.takes_dir(row["chain"], row["clip"]),
+                            "take_%03d.mp4" % take)
+        sub, name = view.where(path)
+        out = dict(mv_farm.plain(result.get("clip"), mv_farm.CLIP),
+                   clip=row["clip"], chain=row["chain"], filename=name,
+                   subfolder=sub, type="output", take=take,
+                   latent=os.path.basename(_slot(row["chain"], row["clip"])),
+                   size_bytes=os.path.getsize(path))
+        _after(self.plan_id, self.plan, self.progress, self.rows, row, out,
+               parcel.before)
+        return out
+
+
 def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
            ctx=None):
-    """Make the shots' low-res clips, one after the other. shots: "all" (what
-    is missing or no longer fits), "changed" (also what only looks
-    different), or a list of shot ids. The shot list is read once, at the
-    start, and has to be the one the user pressed the button on. Every
-    finished clip is recorded before the next one starts, so a stopped or
-    failed job goes on where it was. The panel can drop the shot being made:
-    it is made again with another seed, or left out until the next job."""
-    from . import mv_preview
+    """Make the shots' low-res clips. shots: "all" (what is missing or no
+    longer fits), "changed" (also what only looks different), or a list of
+    shot ids. The shot list is read once, at the start, and has to be the one
+    the user pressed the button on. Every finished clip is recorded before
+    the one that carries on from it starts, so a stopped or failed job goes
+    on where it was. The panel can drop a shot being made: it is made again
+    with another seed, or left out until the next job. mv_farm shares the
+    shots between the GPUs there are."""
+    from . import mv_farm
     from . import mv_project
     plan = copy.deepcopy(mv_project.load(plan_id))
     if revision is None or plan.get("revision") != revision:
@@ -882,84 +1019,13 @@ def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
              fraction=1.0, n=0, of=0)
         return {"kind": "render", "made": [], "of": 0}
     _check_shots(plan, rows, todo)
-    made, skipped = [], []
-    tag = "h3mv-%s" % ((ctx or {}).get("request_id") or plan_id)
-    attempt = n = 0
-    while n < len(todo):
-        row = todo[n]
-        n += 1
-        if skipped and _blocked(plan, progress, rows, row):
-            skipped.append(row["id"])
-            continue
-        # counted over the whole job, so no two tries share a number
-        attempt += 1
-        extra = {"attempt": attempt, "preview": mv_preview.available()}
-        again = None
-
-        def tell(**fields):
-            send(**dict({"shot": row["id"], "n": n, "of": len(todo),
-                         "fraction": (n - 1) / float(len(todo))},
-                        **dict(extra, **fields)))
-        with _job(plan_id, ctx, row, n, len(todo), extra):
-            mv_preview.begin(plan_id, row["id"], attempt)
-            try:
-                tell(stage="render", state="live", note=label(rows, row["id"]))
-                result = _render_one(plan_id, plan, progress, rows, row, graph,
-                                     tell, "%s-%d" % (tag, attempt))
-            except mv_preview.Dropped:
-                again = mv_preview.asked(plan_id) == mv_preview.AGAIN
-            finally:
-                mv_preview.end(plan_id)
-            if again is not None:
-                _new_seed(plan_id, plan, row["id"])
-                tell(stage="shot", state="dropped",
-                     note=label(rows, row["id"]))
-                _clean_up()
-                if again:
-                    n -= 1          # the same shot once more
-                else:
-                    skipped.append(row["id"])
-                    again = None
-                continue
-            made.append(row["id"])
-            _aside("clear out old clips", _tidy_after, plan_id, plan, row,
-                   rows)
-            tell(stage="shot", state="done", note=label(rows, row["id"]),
-                 fraction=n / float(len(todo)), result=result)
-            _clean_up()
-    notes = [] if not skipped else [
+    out = mv_farm.run(_Render(plan_id, plan, rows, progress, todo, graph),
+                      ctx, send)
+    notes = [] if not out["skipped"] else [
         "%s skipped. Press Render to make what is still missing; a shot you "
-        "gave up gets a new seed." % labels(rows, skipped)]
-    return {"kind": "render", "made": made, "of": len(todo),
-            "skipped": skipped, "notes": notes}
-
-
-class _job:
-    """One shot of a job: says it is running, checks for Stop on both sides,
-    and keeps an error with the shot it happened on. Stop is not an error."""
-
-    def __init__(self, plan_id, ctx, row, n, of, extra=None):
-        self.plan_id, self.shot = plan_id, row["id"]
-        self.mark = {"prompt_id": (ctx or {}).get("prompt_id"),
-                     "shot": row["id"], "n": n, "of": of, **(extra or {})}
-
-    def __enter__(self):
-        from . import mv_project
-        _stop_check()
-        _aside("mark the shot as running", mv_project.set_running,
-               self.plan_id, self.mark)
-
-    def __exit__(self, kind, error, tb):
-        from . import mv_project
-        _aside("clear the running mark", mv_project.set_running,
-               self.plan_id, None)
-        if error is None:
-            _stop_check()
-        elif isinstance(error, Exception) \
-                and not isinstance(error, _interrupted()):
-            _aside("save the error", mv_project.set_error, self.plan_id,
-                   {"shot": self.shot, "text": str(error)[:2000]})
-        return False
+        "gave up gets a new seed." % labels(rows, out["skipped"])]
+    return dict(out, kind="render", of=len(todo),
+                notes=notes + out["notes"])
 
 
 # ---------------------------------------------------------------------------
@@ -989,6 +1055,279 @@ def _pick_upscales(rows, now, shots):
     return [r for r in rows if r["id"] in ids]
 
 
+class _Upscale(_Job):
+    """Chain Upscale itself knows best whether a clip is current, but it has
+    to load the models to find out. So a clip that was upscaled gets two
+    notes of our own in its manifest: mv_key, everything it was made with,
+    and mv_latent_key, the same without what only changes the video. mv_gpu
+    names the PC when it was another one."""
+    kind = "upscale"
+
+    # ---- what is there ----
+    def _paths(self, row):
+        root = os.path.join(view.output_dir(),
+                            *reg.upscale_rel(row["chain"]).split("/"))
+        return root, os.path.join(plan_of.clip_dir(root, row["clip"]),
+                                  "manifest.json")
+
+    def _stamps(self, row, root):
+        """(the source clip's, the upscale's before it) as Chain Upscale
+        records them."""
+        return (plan_of.stamp(_slot(row["chain"], row["clip"])),
+                None if row["clip"] == 1 else plan_of.stamp(
+                    plan_of.clip_latent(root, row["clip"] - 1)))
+
+    def _kept(self, row):
+        """The manifest of an upscale that still belongs to the clip, to the
+        one before it and to the chain's noise, else None."""
+        root, path = self._paths(row)
+        m = plan_of.read_json(path)
+        seed = plan_of.read_json(os.path.join(root, "chain.json")).get("seed")
+        if m.get("latent_done") and os.path.isfile(
+                plan_of.clip_latent(root, row["clip"])) \
+                and (m.get("source"), m.get("previous")) \
+                == self._stamps(row, root) \
+                and (m.get("settings") or {}).get("seed") == seed:
+            return m
+        return None
+
+    def loras(self, row):
+        """[(name, strength)] the refine uses: those the clip recorded, else
+        the project's."""
+        from . import clip_record
+        from . import nexus_models as models
+        try:
+            labels = plan_of.latent_labels(_slot(row["chain"], row["clip"]))
+        except (OSError, ValueError):
+            labels = {}
+        found = clip_record.read_record(labels)[1]
+        if found is None:
+            found = [{"name": l["name"], "strength": l["strength_model"]}
+                     for l in models.adapt(self.plan["settings"])["loras"]]
+        return [(l["name"], float(l["strength"])) for l in found]
+
+    def _keys(self, row):
+        """(mv_latent_key, mv_key, the mp4_key Chain Upscale would write
+        here) with today's settings. Model files count by name and size, so
+        they mean the same on every PC."""
+        from . import frame_smooth
+        from . import nexus_models as models
+        from . import nexus_pipeline as pipe
+        from . import upscale_pass as up
+        st = self.state(row)
+        s, u, cfg = pipe.settings(st), pipe.upscale_settings(st), \
+            models.adapt(st)
+        scale = plan_of.parse_scale(u["scale"], u["custom_scale"])
+        hold, drop = _holds(self.plan)
+        latent = [up.HEAD_METHOD, plan_of.scale_key(scale), hold, drop]
+        if scale != plan_of.SAME_SIZE:
+            latent.append(_weight(u["upscale_model"],
+                                  lambda n: up.folder_paths.get_full_path(
+                                      "latent_upscale_models", n)))
+        if u["refine"]:
+            latent += [u["start_noise"], u["upscale_steps"],
+                       u["token_budget"], cfg["source"], cfg["patches"],
+                       s["dense_after"],
+                       _weight(cfg["model"], models._model_path),
+                       [[_weight(n.replace("\\", "/"), models._lora_path), v]
+                        for n, v in self.loras(row)]]
+        latent = _hash("upscale", latent)
+        smooth = u["smooth_model"] or frame_smooth.model_list()[0]
+        video = {"codec": u["codec"], "encode": up.encode_label(
+            u["codec"], u["crf"], u["encoder_speed"], str(tracks.KBPS),
+            pipe.gpu_encode(u["codec"])), "sound": "chain audio"}
+        if drop:
+            video["geiru_drop_last"] = drop
+        video.update(up.rate_fields(u["frame_rate"], smooth))
+        video.update(up.sharpen_field(u["sharpen"]))
+        song = tracks.sound_label(self._report(row))
+        if song:
+            video["song"] = song
+        return latent, _hash("video", latent, video, _weight(
+            cfg["vae"], models._vae_path)), video
+
+    def _report(self, row):
+        return next((r for r in tracks.report(row["chain"])
+                     if r["clip"] == row["clip"]), None)
+
+    # ---- the farm's questions ----
+    def alone(self):
+        """Another pack's node that guards the upscale works on this PC's
+        own graph."""
+        from . import nexus_pipeline as pipe
+        from . import upscale_pass as up
+        pipe.no_plugin_node(self.graph)
+        for _, node in up._guard_nodes(self.graph, self.unique_id):
+            if up._guard_class(node.get("class_type")):
+                return ("Every shot was upscaled on this PC, because the "
+                        "workflow has %s in it."
+                        % up._guard_name(node["class_type"]))
+        return ""
+
+    def needs(self):
+        st = self.state(self.todo[0])
+        known = [{"name": n, "strength_model": 1.0}
+                 for r in self.todo for n, _ in self.loras(r)]
+        st["loras"] = list(st.get("loras") or []) + [
+            l for k, l in enumerate(known) if l not in known[:k]]
+        return st
+
+    def where(self, row):
+        """An upscale that still fits is not sent anywhere: it is left alone
+        when nothing changed at all, and otherwise this PC, which can use the
+        saved latent again, only makes its video. One from before there were
+        notes is for Chain Upscale to judge, here."""
+        from . import mv_farm
+        from . import mv_movie
+        from . import upscale_pass as up
+        m = self._kept(row)
+        if m is None:
+            return mv_farm.ANY
+        if "mv_latent_key" not in m:
+            return mv_farm.HERE
+        latent, key, video = self._keys(row)
+        if m["mv_latent_key"] != latent:
+            return mv_farm.ANY
+        s, joined = m.get("settings") or {}, row["clip"] > 1
+        if mv_movie.upscaled(row, self.progress["shots"][row["id"]]) \
+                and m.get("mv_key") == key and m.get("mp4_key") == video \
+                and (not joined or m.get("decode") in up.DECODE_OK) \
+                and (not joined or not s.get("refine")
+                     or s.get("head") == up.HEAD_METHOD):
+            return mv_farm.DONE
+        return mv_farm.HERE
+
+    def _vouch(self, row):
+        """Whether the saved latent is one another PC made with today's
+        settings: Chain Upscale here cannot tell, since the model's
+        fingerprint can differ from PC to PC."""
+        m = self._kept(row) or {}
+        return bool(m.get("mv_gpu")) \
+            and m.get("mv_latent_key") == self._keys(row)[0]
+
+    def _note_keys(self, row):
+        path = self._paths(row)[1]
+        if "settings" not in plan_of.read_json(path):
+            return
+        latent, key, _ = self._keys(row)
+        from . import upscale_pass as up
+        with up._SOURCE_LOCK:
+            m = plan_of.read_json(path)
+            # only when they differ: the file's time says that the upscale
+            # was made again (mv_movie.upscales)
+            if m.get("mp4_done") and (m.get("mv_latent_key"),
+                                      m.get("mv_key")) != (latent, key):
+                plan_of.write_json(path, dict(m, mv_latent_key=latent,
+                                              mv_key=key))
+
+    # ---- here ----
+    def here(self, row, tell, lock, tag):
+        from . import nexus_pipeline as pipe
+        _own_chain(self.plan_id, row["chain"])
+        more = {"reuse_latent": True} if self._vouch(row) else {}
+        result = pipe.run_upscale(
+            self.state(row), graph=self.graph, unique_id=self.unique_id,
+            clip=row["clip"], send=tell, **more)
+        _aside("note the upscale's settings", self._note_keys, row)
+        return result
+
+    # ---- on another PC ----
+    def pack(self, row, lock, folder):
+        from . import mv_farm
+        from . import upscale_pass as up
+        chain, clip = row["chain"], row["clip"]
+        _own_chain(self.plan_id, chain)
+        parcel = mv_farm.Parcel("upscale", row, folder)
+        # every clip of a chain is refined with noise from one seed
+        low, root = up._chain_paths(reg.chain_rel(chain),
+                                    reg.upscale_rel(chain))
+        seed = int(up._chain_record(root, low)[1]["seed"])
+        with lock, up._SOURCE_LOCK, view._LOCK:
+            for k in range(1, clip + 1):
+                parcel.keep("slot", _slot(chain, k), n=k)
+            if clip > 1:
+                parcel.keep("prev_latent", plan_of.clip_latent(root, clip - 1))
+            parcel.stamps = self._stamps(row, root)
+            entry = _picked(chain, clip)[1] or {}
+        parcel.set_state(self.state(row))
+        parcel.seed = parcel.job["seed"] = seed
+        if entry.get("song"):
+            parcel.add_song(entry["song"], self.plan["song"])
+            parcel.job["take"] = {k: entry.get(k) for k in (
+                "song_at", "song_end", "song_last")}
+        return parcel
+
+    def store(self, row, parcel, files, result, gpu):
+        """Called with the farm's lock held. The stamps of a clip's files
+        differ from PC to PC, so the manifest gets the ones of this PC's
+        files, but only if those are still the files that were sent."""
+        from . import mv_farm
+        from . import upscale_pass as up
+        clip = row["clip"]
+        m = plan_of.read_json(files["manifest.json"])
+        video = next(v for k, v in files.items() if k.startswith("video."))
+        s = m.get("settings") if isinstance(m.get("settings"), dict) else {}
+        latent_key, key, want = self._keys(row)
+
+        def plain(made):
+            """Without what is named after the PC: which copy of the song it
+            was, and whether the graphics card made the video."""
+            made = dict(made) if isinstance(made, dict) else {}
+            made["song"] = bool(made.get("song"))
+            made["encode"] = str(made.get("encode")).rsplit(", ", 1)[0]
+            made["smooth_model"] = str(made.get("smooth_model")).replace(
+                "\\", "/")
+            return made
+        joined = clip > 1
+        ext = os.path.splitext(video)[1]
+        if not (m.get("latent_done") and m.get("mp4_done")
+                and s.get("seed") == parcel.seed
+                and int(m.get("frames") or 0) == row["sampled"]
+                and bool(m.get("blended")) == joined
+                and m.get("decode") in up.DECODE_OK
+                and plain(m.get("mp4_key")) == plain(want)
+                and ext == "." + plan_of.CODECS[want["codec"]][1]):
+            raise RuntimeError("the upscale came back with other settings "
+                               "than asked for.")
+        if s.get("upscale_model") and "upscale_stamp" in s:
+            s["upscale_stamp"] = up._weight_stamp(
+                "latent_upscale_models", s["upscale_model"])
+        if s.get("lora_stamps"):
+            s["lora_stamps"] = {n: up._weight_stamp("loras", n)
+                                for n in s["lora_stamps"]}
+        root, path = self._paths(row)
+        folder = os.path.dirname(path)
+        target = plan_of.clip_video(root, clip, ext[1:])
+        with up._SOURCE_LOCK, view._LOCK:
+            if self._stamps(row, root) != parcel.stamps:
+                raise mv_farm.Changed()
+            old = plan_of.clip_video(root, clip)
+            # puts every file back when one cannot be replaced
+            with view._TakeChange(folder) as change:
+                change.protect(path)
+                plan_of.write_json(path, {})
+                change.install(files["latent.safetensors"],
+                               plan_of.clip_latent(root, clip))
+                change.install(video, target)
+                if os.path.normcase(old) != os.path.normcase(target):
+                    change.install(None, old)
+                plan_of.write_json(path, {
+                    "latent_done": True, "mp4_done": True, "settings": s,
+                    "source": parcel.stamps[0], "previous": parcel.stamps[1],
+                    "blended": joined, "mp4_key": want,
+                    "frames": int(m["frames"]), "fps": m.get("fps"),
+                    "file": os.path.basename(target),
+                    "encoder": m.get("encoder"), "cut_at": m.get("cut_at"),
+                    "keyframes": m.get("keyframes") or [],
+                    "decode": m["decode"], "mv_latent_key": latent_key,
+                    "mv_key": key, "mv_gpu": gpu})
+            # the pictures of the upscale that was replaced
+            shutil.rmtree(os.path.join(folder, "frames"), ignore_errors=True)
+        return {"kind": "upscale", "clip": clip, "chain": row["chain"],
+                "path": os.path.basename(target),
+                "total": mv_farm.plain(result, ("total",)).get("total")}
+
+
 def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None,
             shots="all", revision=None):
     """Upscale the finished shots, in order within each run. Chain Upscale
@@ -996,9 +1335,10 @@ def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None,
     not finished, and so the rest of their run, are left out and named in the
     answer; or a list of shot ids, so that two servers with a graphics card
     each can share the work. A list is part of a bigger job, so the project
-    has to be the one that job was started with (revision)."""
+    has to be the one that job was started with (revision). mv_farm shares
+    the shots between the GPUs there are."""
+    from . import mv_farm
     from . import mv_project
-    from . import nexus_pipeline as pipe
     plan = copy.deepcopy(mv_project.load(plan_id))
     if shots != "all" and plan.get("revision") != revision:
         raise ValueError("[Music Video] The project was changed after this "
@@ -1009,28 +1349,14 @@ def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None,
     todo = _pick_upscales(rows, now, shots)
     skipped = [r["id"] for r in rows if now[r["id"]][0] not in USABLE] \
         if shots == "all" else []
-    by_id = {s["id"]: s for s in plan["shots"]}
     if not todo:
         raise ValueError("[Music Video] No shot is finished yet, so there is "
                          "nothing to upscale.")
     _record_picks(plan_id, progress, now)
     mv_project.set_error(plan_id, None)
-    done = []
-    for n, row in enumerate(todo, 1):
-        def tell(**fields):
-            send(**dict({"shot": row["id"], "n": n, "of": len(todo),
-                         "fraction": (n - 1) / float(len(todo))}, **fields))
-        with _job(plan_id, ctx, row, n, len(todo)):
-            _own_chain(plan_id, row["chain"])
-            tell(stage="upscale", state="live", note=label(rows, row["id"]))
-            result = pipe.run_upscale(
-                state_for(plan, row, by_id[row["id"]], rows), graph=graph,
-                unique_id=unique_id, clip=row["clip"], send=tell)
-            done.append(row["id"])
-            tell(stage="shot", state="done", note=label(rows, row["id"]),
-                 fraction=n / float(len(todo)), result=result)
-            _clean_up()
+    out = mv_farm.run(_Upscale(plan_id, plan, rows, progress, todo, graph,
+                               unique_id), ctx, send)
     notes = [] if not skipped else [
         "%s not upscaled: render first." % labels(rows, skipped)]
-    return {"kind": "upscale", "made": done, "of": len(todo),
-            "skipped": skipped, "notes": notes}
+    return dict(out, kind="upscale", of=len(todo), skipped=skipped,
+                notes=notes + out["notes"])

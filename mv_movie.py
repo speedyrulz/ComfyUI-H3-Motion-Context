@@ -277,9 +277,11 @@ def build(plan_id, upscaled=False, send=mv_render._quiet):
     # beside the movie, so the links never cross a disk
     with view._MOVIE_LOCK, tempfile.TemporaryDirectory(
             prefix=".movie_", dir=folder, ignore_cleanup_errors=True) as work:
+        # read first: whoever holds both locks takes the project's before the
+        # view's (mv_farm.py has the whole order)
+        progress = mv_project.load_progress(plan_id)
         with view._LOCK:
-            now = mv_render.current(plan, mv_project.load_progress(plan_id),
-                                    rows)
+            now = mv_render.current(plan, progress, rows)
             warnings = _check_shots(rows, now)
             made = {k: v[1] for k, v in now.items()}
             if upscaled:

@@ -445,12 +445,21 @@ def clip_sound(chain, clip):
     """(sound, rate, label) for one clip at its whole sampled length, held
     frames and tail included, or None when it was made without a track. The
     label names the track and the place, for the upscale's record."""
-    from .nexus_refs import stamp
     row = next((r for r in report(chain) if r["clip"] == clip), None)
-    if row is None or row["song"] is None or row["at"] is None:
+    label = sound_label(row)
+    if label is None:
         return None
     wave, rate = decode(row["song"])
     return (cut(until(wave, rate, row["end"]), rate, row["at"],
-                row["frames"] / FPS), rate, "%s %s at %.4f to %s" % (
-                    row["song"], stamp(row["song"]), row["at"],
-                    "its end" if row["end"] is None else "%.4f" % row["end"]))
+                row["frames"] / FPS), rate, label)
+
+
+def sound_label(row):
+    """clip_sound's label for a row of report(), or None when the clip was
+    made without a track. Reads no sound."""
+    from .nexus_refs import stamp
+    if row is None or row["song"] is None or row["at"] is None:
+        return None
+    return "%s %s at %.4f to %s" % (
+        row["song"], stamp(row["song"]), row["at"],
+        "its end" if row["end"] is None else "%.4f" % row["end"])

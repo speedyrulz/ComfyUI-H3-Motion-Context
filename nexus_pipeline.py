@@ -937,11 +937,12 @@ def gpu_encode(codec):
 
 
 def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
-                send=lambda **kw: None):
+                send=lambda **kw: None, reuse_latent=False):
     """Upscale one clip of the chain, or join the movie, with Chain
     Upscale's own run. The refine uses the low-res model set and speed
     patches; Chain Upscale swaps in each clip's own LoRAs from its record.
-    Returns what the panel shows."""
+    reuse_latent: see MiniMaxH3ChainUpscale.run. Returns what the panel
+    shows."""
     from . import clip_record, frame_smooth
     from . import upscale_plan as plan
     from .upscale_pass import MiniMaxH3ChainUpscale
@@ -1013,7 +1014,7 @@ def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
             joins=plan.CHAINED, save_copies=False, model=model,
             conditioning=None, audio_vae=ready["audio_vae"],
             soundtrack=soundtrack, clip_sound=clip_sound, latent_path=None, sharpen=u["sharpen"], unique_id=unique_id,
-            graph=upscale_graph(st, graph))
+            graph=upscale_graph(st, graph), reuse_latent=reuse_latent)
     finally:
         model = None
         # Chain Upscale on its own reads the card again

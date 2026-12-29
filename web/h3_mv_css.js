@@ -152,13 +152,27 @@ const CSS = `
 .h3mv .editor video{max-height:200px;}
 
 /* approve, render, movie */
+.h3mv .lives{display:flex;flex-direction:column;gap:10px;flex-shrink:0;}
 .h3mv .live{flex-direction:row;gap:14px;flex-shrink:0;align-items:stretch;}
-.h3mv .live[hidden]{display:none;}
 .h3mv .live .screen{flex:0 0 auto;width:520px;height:292px;display:flex;align-items:center;justify-content:center;text-align:center;background:var(--stage);border-radius:var(--rs);overflow:hidden;}
 .h3mv .live .screen>*{max-width:100%;}
 .h3mv .live video,.h3mv .live img{width:100%;height:100%;max-height:none;object-fit:contain;}
 .h3mv .live [hidden]{display:none;}
 .h3mv .live .stack{flex:1;justify-content:center;}
+/* several GPUs: cards side by side, one below the other in a narrow node */
+.h3mv .lives.many{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));grid-auto-rows:max-content;max-height:52%;overflow:auto;}
+.h3mv .lives.many .live{flex-direction:column;gap:8px;}
+.h3mv .lives.many .live .screen{width:100%;height:200px;}
+.h3mv .lives.many .live .stack{justify-content:flex-start;gap:6px;}
+.h3mv .live h3,.h3mv .why{overflow-wrap:anywhere;}
+.h3mv .chip.gpu{max-width:100%;overflow:hidden;text-overflow:ellipsis;}
+.h3mv .chip.off{opacity:.5;}
+.h3mv .seg{display:inline-flex;}
+.h3mv .seg .btn{border-radius:0;}
+.h3mv .seg .btn:first-child{border-radius:var(--rs) 0 0 var(--rs);}
+.h3mv .seg .btn:last-child{border-radius:0 var(--rs) var(--rs) 0;}
+.h3mv .seg .btn.on{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 22%,var(--panel2));}
+.h3mv .rshot .who{color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .h3mv .tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;}
 .h3mv .tile{background:var(--panel);border:1px solid var(--edge-soft);border-radius:var(--r);padding:12px 14px;}
 .h3mv .tile b{display:block;font-size:1.9em;font-weight:700;line-height:1.2;}

@@ -96,12 +96,12 @@ def main():
         return out, seen
 
     V.begin("p", "s1", 1)
-    out, seen = run(V.watch(patcher, "p", "h3mv-r1", frames))
+    out, seen = run(V.watch(patcher, "p", "s1", "h3mv-r1", frames))
     check("without KJNodes it samples as before",
           out == "sampled" and seen == [0, 1, 2] and not sent)
 
     nodes.NODE_CLASS_MAPPINGS[V.NODE] = kj.ModelPreviewOverrideKJ
-    model = V.watch(patcher, "p", "h3mv-r1", frames)
+    model = V.watch(patcher, "p", "s1", "h3mv-r1", frames)
     plain = latent_preview.LatentPreviewer.decode_latent_to_preview_image
     out, seen = run(model)
     steps = [m for m in sent if m[1]["step"] > 0]
@@ -139,14 +139,14 @@ def main():
     check("and ComfyUI's preview is put back then too",
           latent_preview.LatentPreviewer.decode_latent_to_preview_image
           is plain)
-    V.end("p")
+    V.end("p", "s1")
 
     class Broken(kj.ModelPreviewOverrideKJ):
         @classmethod
         def execute(cls, **kwargs):
             raise RuntimeError("another version")
     nodes.NODE_CLASS_MAPPINGS[V.NODE] = Broken
-    out, seen = run(V.watch(patcher, "p", "h3mv-r1", frames))
+    out, seen = run(V.watch(patcher, "p", "s1", "h3mv-r1", frames))
     check("a preview that cannot start never stops the shot",
           out == "sampled" and seen == [0, 1, 2])
 

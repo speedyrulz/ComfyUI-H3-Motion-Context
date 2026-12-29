@@ -1,0 +1,1203 @@
+"""Sharing the shots of a Render or Upscale job between several GPUs.
+
+The ComfyUI that runs the job is the master. The others are the workers
+switched on in ComfyUI-Distributed's panel, on this PC or elsewhere; that
+pack only tells which there are (server.distributed_participants), and is
+never imported. Without it, or without a worker that can be used, the master
+makes every shot, one after the other.
+
+WHO MAKES WHAT
+
+Shots that carry on from each other are made in order, each only after the
+one before it is finished and recorded. Runs do not wait for each other. A
+free GPU gets the next shot of the run with the most frames left, so that no
+long run is left over at the end.
+
+The master makes its shots in the prompt's own thread with the same code as
+ever. Each worker has a thread here that sends a shot's files, queues it,
+asks how it is doing, and fetches the result (mv_worker.py is the other end).
+Only this side writes to the project.
+
+ONE LOCK
+
+Farm.lock guards the farm, the plan and the progress. A result is put in its
+place while holding it, and only when the job is not over (closed). So Stop
+waits for a result that is being stored, for nothing else, and nothing is
+stored afterwards. Uploads, downloads and hashing are done without it. Who
+needs more than one lock takes them in this order:
+
+    Farm.lock, mv_project.LOCK, upscale_pass._SOURCE_LOCK, nexus_view._LOCK
+
+Only the prompt's thread asks ComfyUI whether Stop was pressed, because
+asking takes the answer away. It tells the others with the event `stop`.
+
+WHAT GOES WRONG
+
+A shot that fails is tried once more, on another GPU; then the job ends with
+its error once the shots being made are finished. A worker that does not
+answer, or whose shot stands still, is left out and its shot goes back.
+"""
+
+import base64
+import hashlib
+import http.client
+import json
+import logging
+import os
+import shutil
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+from . import mv_preview
+from . import mv_worker
+from . import nexus_view as view
+
+log = logging.getLogger("h3_motion_context")
+
+ANY, HERE, DONE = "any", "here", "done"     # where a shot can be made
+MASTER = "This PC"
+
+LOST = {"cloud": 120.0}     # seconds without an answer before a worker is out
+LOST_ELSE = 60.0
+QUEUED = 60.0               # seconds a shot waits behind a worker's own work
+STILL = 1800.0              # seconds a shot may show no progress
+AGAIN = 10.0                # seconds before a busy worker is asked again
+POLL = 1.0
+WAIT = 0.25                 # how often the prompt's thread looks for Stop
+JOIN = 5.0                  # seconds Stop waits for the workers' threads
+TIMEOUT = 20.0              # seconds one request may take
+ASK = 9.0                   # seconds the panel's list of GPUs may take
+TRIES = 3                   # times a shot may come back because of a change
+ANSWER_MAX = 64 << 20       # bytes of an answer that is not a file
+
+# what is taken over from a worker's answer, and as what
+TAKE = {"seed": int, "steps": int, "sampler": str, "frames": int,
+        "width": int, "height": int, "seconds": float, "prompt": str,
+        "song_at": float, "song_end": float, "song_last": bool}
+CLIP = {"frames": int, "seconds": float, "sampled": int, "held": int,
+        "geiru_drop": int, "width": int, "height": int, "has_audio": bool,
+        "seed": int, "protected": bool, "fps": int, "codec": str,
+        "format": str, "encoder": str, "total": float}
+FILES = ("latent.safetensors", "video.mp4", "video.mov", "join.npy",
+         "manifest.json")
+NEEDS = {"render": ("latent.safetensors", "video.mp4"),
+         "upscale": ("latent.safetensors", "manifest.json")}
+
+
+class NoAnswer(Exception):
+    """One request got no answer."""
+
+
+class Lost(Exception):
+    """The worker is gone, or its shot is. Says why."""
+
+
+class Refused(Exception):
+    """The worker answered with an error. Says which."""
+
+    def __init__(self, text, code=0, data=None):
+        super().__init__(text)
+        self.code, self.data = code, data or {}
+
+
+class Busy(Exception):
+    """The worker has work of its own."""
+
+
+class Changed(Exception):
+    """The clip was changed on the master while it was away."""
+
+
+class Stopped(Exception):
+    """The job is over."""
+
+
+def plain(data, keys):
+    """The known values of an answer, each only when it is of its kind."""
+    out = {}
+    if isinstance(data, dict):
+        for k, kind in (keys.items() if isinstance(keys, dict)
+                        else ((k, float) for k in keys)):
+            v = data.get(k)
+            if kind is float and type(v) is int:
+                v = float(v)
+            if type(v) is kind:
+                out[k] = v[:400] if kind is str else v
+    return out
+
+
+# ---------------------------------------------------------------------------
+# talking to a worker
+# ---------------------------------------------------------------------------
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None         # the files go to the address the user gave only
+
+
+class Client:
+    """One worker over HTTP. Its address may hold a login, so neither the
+    address nor an error that could quote it ever leaves this class."""
+
+    def __init__(self, worker, stop=None):
+        try:
+            parts = urllib.parse.urlsplit(worker["url"])
+            host, port = parts.hostname, parts.port
+        except (KeyError, ValueError, AttributeError):
+            host = None
+        if not host or parts.scheme not in ("http", "https"):
+            raise Refused("its address cannot be used")
+        host = "[%s]" % host if ":" in host else host
+        if port:
+            host += ":%d" % port
+        self.base = urllib.parse.urlunsplit(
+            (parts.scheme, host, parts.path.rstrip("/"), "", ""))
+        self.head = {"User-Agent": "h3-music-video"}
+        if parts.username is not None or parts.password is not None:
+            login = "%s:%s" % (urllib.parse.unquote(parts.username or ""),
+                               urllib.parse.unquote(parts.password or ""))
+            self.head["Authorization"] = "Basic " + base64.b64encode(
+                login.encode("utf-8")).decode("ascii")
+        self.patience = LOST.get(worker.get("type"), LOST_ELSE)
+        self.stop = stop or threading.Event()
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _Stay())
+
+    def once(self, path, data=None, timeout=None, **query):
+        """One request: a POST when there is data. -> the answer, as JSON or
+        as the bytes of a file."""
+        url = self.base + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        head = dict(self.head)
+        if data is not None and not isinstance(data, bytes):
+            data = json.dumps(data).encode("utf-8")
+            head["Content-Type"] = "application/json"
+        elif data is not None:
+            head["Content-Type"] = "application/octet-stream"
+        try:
+            with self.opener.open(urllib.request.Request(
+                    url, data=data, headers=head),
+                    timeout=timeout or TIMEOUT) as r:
+                body = r.read(ANSWER_MAX + 1)
+                kind = r.headers.get_content_type()
+        except urllib.error.HTTPError as e:
+            with e:
+                try:
+                    body = json.loads(e.read(1 << 20))
+                except (OSError, ValueError, http.client.HTTPException):
+                    body = {}
+            # a proxy that does not reach the worker
+            if e.code in (502, 503, 504) or 520 <= e.code <= 530:
+                raise NoAnswer() from None
+            raise Refused(self._why(e.code, body), e.code,
+                          body if isinstance(body, dict) else {}) from None
+        except (OSError, http.client.HTTPException, ValueError):
+            raise NoAnswer() from None
+        if len(body) > ANSWER_MAX:
+            raise Refused("its answer is too long")
+        if kind == "application/octet-stream":
+            return body
+        try:
+            return json.loads(body) if body.strip() else {}
+        except ValueError:
+            raise Refused("its answer could not be read") from None
+
+    @staticmethod
+    def _why(code, body):
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):         # ComfyUI's own answer
+            error = " ".join(str(error.get(k) or "")
+                             for k in ("message", "details"))
+        if error:
+            return str(error).strip()[:1000]
+        return {401: "it wants a login", 403: "it refused the request",
+                404: "this pack is not there"}.get(
+                    code, "it answered with error %d" % code)
+
+    def call(self, path, data=None, timeout=None, **query):
+        """once(), tried again until the worker counts as lost."""
+        since = time.monotonic()
+        while True:
+            if self.stop.is_set():
+                raise Stopped()
+            try:
+                return self.once(path, data, timeout, **query)
+            except NoAnswer:
+                if time.monotonic() - since >= self.patience:
+                    raise Lost("it does not answer any more") from None
+            self.stop.wait(POLL)
+
+    def ours(self, path, data=None, **query):
+        return self.call(ROUTE + path, data, **query)
+
+    # ---- files ----
+    def send_files(self, paths):
+        """paths: {sha256: file}."""
+        names = list(paths)
+        for name in self.ours("blobs/have", {"hashes": names})["missing"]:
+            size, at = os.path.getsize(paths[name]), 0
+            with open(paths[name], "rb") as f:
+                while True:
+                    f.seek(at)
+                    data = f.read(mv_worker.CHUNK)
+                    try:
+                        at = self.ours("blob", data, timeout=120.0, hash=name,
+                                       at=at, size=size)["size"]
+                    except Refused as e:
+                        # an answer got lost, or somebody else sends it too
+                        now = e.data.get("size")
+                        if e.code != 409 or type(now) is not int \
+                                or not 0 <= now < size or now == at:
+                            raise
+                        at = now
+                    if at >= size:
+                        break
+
+    def fetch(self, jid, item, path):
+        """One file of the finished job, checked."""
+        sha, at = hashlib.sha256(), 0
+        with open(path, "wb") as f:
+            while at < item["size"]:
+                data = self.ours("file", id=jid, name=item["name"], at=at)
+                if not isinstance(data, bytes) or not data:
+                    raise Refused("a file came back too short")
+                at += len(data)
+                sha.update(data)
+                f.write(data)
+        if at != item["size"] or sha.hexdigest() != item["sha256"]:
+            raise Refused("a file came back damaged")
+
+    # ---- a job ----
+    def submit(self, jid, job):
+        """Queues the job. -> its prompt id. The job is only sent again when
+        the worker does not know it, so a lost answer does not make the shot
+        twice."""
+        from .mv_node import NODE_ID, UI_WIDGET
+        data = {"prompt": {"1": {"class_type": NODE_ID, "inputs": {
+            UI_WIDGET: json.dumps({"job": job})}}}, "prompt_id": jid,
+            "client_id": "h3mv-" + jid}
+        since = time.monotonic()
+        while True:
+            if self.stop.is_set():
+                raise Stopped()
+            try:
+                got = self.once("/prompt", data)
+                return str(got.get("prompt_id") or jid)
+            except NoAnswer:
+                if time.monotonic() - since >= self.patience:
+                    raise Lost("it does not answer any more") from None
+            self.stop.wait(POLL)
+            if self.ours("job", id=jid)["state"] != "gone":
+                return jid
+
+    def cancel(self, jid, prompt_id, tries=2):
+        """Takes the job back, waiting or running. Never touches another
+        prompt. The worker clears up by itself."""
+        def ask(path, data=None):
+            for k in range(tries):
+                try:
+                    return self.once(path, data, timeout=JOIN)
+                except Refused:
+                    return {}
+                except NoAnswer:
+                    if k == tries - 1:
+                        raise
+        try:
+            ask("/queue", {"delete": [prompt_id]})
+            running = ask("/queue").get("queue_running") or []
+            if any(isinstance(i, list) and prompt_id in i[1:2]
+                   for i in running):
+                ask("/interrupt", {"prompt_id": prompt_id})
+            ask(ROUTE + "forget", {"id": jid})
+        except (NoAnswer, AttributeError):
+            pass
+
+
+ROUTE = "/h3_motion_context/music_video/worker/"
+
+
+# ---------------------------------------------------------------------------
+# which GPUs there are, and whether they can be used
+# ---------------------------------------------------------------------------
+
+def participants():
+    """Distributed's answer: {"master", "workers", "problems"}, or None when
+    it is not installed."""
+    try:
+        from server import PromptServer
+        ask = PromptServer.instance.distributed_participants
+    except (ImportError, AttributeError):
+        return None
+    try:
+        found = ask()
+        if found.get("api") != 1:
+            raise ValueError("another version")
+        return {"master": bool(found["master"]),
+                "workers": [dict(w) for w in found["workers"]],
+                "problems": [dict(p) for p in found.get("problems") or []]}
+    except Exception as e:
+        # its text could quote an address
+        log.warning("[Music Video] Distributed's list of workers could not "
+                    "be read (%s).", type(e).__name__)
+        return {"master": True, "workers": [], "problems": [{
+            "name": "ComfyUI-Distributed", "text": "its list of workers could "
+            "not be read. Update both packs"}]}
+
+
+def _names(workers):
+    """Every name once: the panel tells GPUs apart by it."""
+    used, out = {MASTER}, []
+    for w in workers:
+        name = base = str(w.get("name") or w.get("id") or "Worker")[:80]
+        k = 2
+        while name in used:
+            name, k = "%s (%d)" % (base, k), k + 1
+        used.add(name)
+        out.append(name)
+    return out
+
+
+def needs(st, kind):
+    """What a job wants of every GPU, as this PC has it."""
+    st = mv_worker.known(st)
+    mine = mv_worker.clean_state(st)
+    return {"state": st, "kind": kind,
+            "weights": mv_worker.weights(mine, kind),
+            "patches": mv_worker.patches(mine, kind)}
+
+
+
+def differences(want, got):
+    """Why a worker's shots would not be the same, in words; "" when they
+    would."""
+    theirs = {(w[0], w[1]): w[2] for w in got.get("weights") or []}
+    out = []
+    for what, name, size in want["weights"]:
+        have = theirs.get((what, name))
+        if have is None:
+            out.append("the %s %s is not there" % (what, name))
+        elif size is not None and have != size:
+            out.append("the %s %s is another file there" % (what, name))
+    a, b = set(want["patches"]), set(got.get("patches") or ())
+    out += ["the speed patch %s runs only %s" % (
+        p, "on this PC" if p in a else "there") for p in sorted(a ^ b)]
+    return "; ".join(out + [str(p) for p in got.get("problems") or []])[:600]
+
+
+def greet(client, seen, name):
+    """(why this worker cannot be used, or "", its hello)."""
+    try:
+        got = client.once(ROUTE + "hello", timeout=ASK)
+    except NoAnswer:
+        try:
+            got = client.once(ROUTE + "hello", timeout=ASK)
+        except NoAnswer:
+            return "it does not answer", None
+    except Refused as e:
+        return ("H3 Motion Context is not there, or is too old"
+                if e.code == 404 else str(e)), {}
+    if not isinstance(got, dict):
+        return "its answer could not be read", {}
+    if got.get("instance") == mv_worker.INSTANCE:
+        return "it is this PC's own ComfyUI", {}
+    if got.get("protocol") != mv_worker.PROTOCOL \
+            or got.get("version") != mv_worker.VERSION:
+        return "it has version %s of H3 Motion Context, this PC has %s" % (
+            str(got.get("version"))[:20], mv_worker.VERSION), {}
+    first = seen.setdefault(got.get("instance"), name)
+    if first != name:
+        return "it is the same ComfyUI as %s" % first, {}
+    return "", got
+
+
+def gpus(pid=None):
+    """For the panel: every GPU, and whether a job could use it now."""
+    found = participants()
+    here = found is None or found["master"]
+    out = [{"id": "master", "name": MASTER, "type": "master",
+            "state": "ready" if here else "out", "why": "" if here else
+            "Switched off in the Distributed panel."}]
+    if found is None:
+        return {"installed": False, "master": True, "gpus": out}
+    want = []
+    if pid:
+        from . import mv_project
+        from . import mv_render
+        settings = mv_project.load(pid).get("settings") or {}
+        for kind in mv_worker.KINDS:
+            st = {k: settings[k] for k in mv_render.CLIP_KEYS
+                  + mv_render.UPSCALE_KEYS if k in settings}
+            want.append(needs(_smooth(st), kind))
+    rows, seen, threads = [], {}, []
+
+    def ask(worker, row):
+        try:
+            client = Client(worker)
+            why, hello = greet(client, seen, row["name"])
+            if hello is None:
+                return
+            state = "out" if why else \
+                "busy" if hello.get("queue") else "ready"
+            for w in want if not why else ():
+                bad = differences(w, client.once(ROUTE + "check", {
+                    "state": w["state"], "kind": w["kind"]}, timeout=ASK))
+                if bad and w["kind"] == "render":
+                    state, why = "out", bad
+                    break
+                if bad:
+                    why = "It cannot upscale: " + bad
+            row.update(state=state, why=why)
+        except NoAnswer:
+            pass
+        except Exception as e:
+            row.update(state="out", why=str(e) if isinstance(e, Refused)
+                       else "it could not be asked")
+    for worker, name in zip(found["workers"], _names(found["workers"])):
+        row = {"id": str(worker["id"]), "name": name,
+               "type": worker.get("type"), "state": "offline",
+               "why": "it does not answer"}
+        rows.append(row)
+        threads.append(threading.Thread(target=ask, args=(worker, row),
+                                        daemon=True))
+        threads[-1].start()
+    end = time.monotonic() + ASK
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    # copies: a thread that is late may still write in its row
+    out += [dict(r) for r in rows]
+    out += [{"id": "problem-%d" % k, "name": str(p.get("name")),
+             "type": "remote", "state": "out", "why": str(p.get("text"))}
+            for k, p in enumerate(found["problems"], 1)]
+    return {"installed": True, "master": here, "gpus": out}
+
+
+def _smooth(st):
+    """The 48 fps model by its name: "" means the first one, which can be
+    another one on another PC."""
+    from . import frame_smooth
+    if st.get("frame_rate") == "48" and not st.get("smooth_model"):
+        return dict(st, smooth_model=frame_smooth.model_list()[0])
+    return st
+
+
+# ---------------------------------------------------------------------------
+# what is sent for one shot
+# ---------------------------------------------------------------------------
+
+_SHA = {}       # (disk, file, size, time) -> sha256: a link is the same file
+
+
+def _sha(path):
+    st = os.stat(path)
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if not st.st_ino or key not in _SHA:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        if len(_SHA) > 5000:
+            _SHA.clear()
+        _SHA[key] = h.hexdigest()
+    return _SHA[key]
+
+
+class Parcel:
+    """A shot's settings and files, as they are now."""
+
+    def __init__(self, what, row, folder):
+        self.folder, self.items = folder, []
+        self.song = self.length = None
+        self.job = {"kind": "worker", "what": what, "clip": row["clip"],
+                    "frames": row["sampled"]}
+
+    def set_state(self, st):
+        from . import nexus_song as tracks
+        self.job["state"] = st = mv_worker.known(_smooth(st))
+        if st.get("song_sync") not in ("", tracks.SILENCE, tracks.FREE):
+            st["song_sync"] = ""        # a file, which is sent
+
+    def keep(self, role, path, n=None):
+        """A clip, as it is at this moment: it may be replaced meanwhile."""
+        dst = os.path.join(self.folder, "send_%d" % len(self.items))
+        view._link_or_copy(path, dst)
+        self.items.append(({"role": role, "n": n, "ext": ""}, dst))
+
+    def add(self, role, name):
+        """A file from the input folder."""
+        from .nexus_refs import input_path
+        path = input_path(name)
+        if not path:
+            raise FileNotFoundError("[Music Video] %s is not in the input "
+                                    "folder any more." % name)
+        item = {"role": role, "n": None,
+                "ext": os.path.splitext(path)[1][1:].lower()}
+        self.items.append((item, path))
+        return item
+
+    def add_song(self, name, song):
+        """song: the project's record of its song, with the length it was
+        decoded to here."""
+        self.song = self.add("song", name)
+        self.length = [song.get("samples"), song.get("rate")] \
+            if name == song.get("name") else None
+
+    def seal(self):
+        """-> {sha256: path} of everything there is to send."""
+        for item, path in self.items:
+            item["hash"] = _sha(path)
+        self.job["files"] = [item for item, _ in self.items]
+        return {item["hash"]: path for item, path in self.items}
+
+
+# ---------------------------------------------------------------------------
+# the job
+# ---------------------------------------------------------------------------
+
+class _Gpu:
+    def __init__(self, name, kind="master", client=None):
+        self.name, self.kind, self.client = name, kind, client
+        self.out = ""           # why it is not used
+        self.ready = client is None     # a worker says so itself first
+        self.busy = False
+        self.ask_at = 0.0       # not before this time
+        self.strikes = 0        # errors in a row
+        self.made = 0
+        self.preview = False
+        self.length = None      # the song's, once it was found the same there
+        self.instance = None
+
+
+class _Shot:
+    def __init__(self, row):
+        self.row, self.state = row, "waiting"   # running, done, skipped
+        self.where = None
+        self.failed = []        # the GPUs it failed on, and
+        self.why = None         # the last error
+        self.first = False      # the user wants it again now
+        self.back = 0
+
+
+class _Try:
+    """A shot being made."""
+
+    def __init__(self, shot, gpu, attempt, tag):
+        self.shot, self.gpu, self.attempt, self.tag = shot, gpu, attempt, tag
+        self.stage, self.note = "", ""
+        self.since = time.monotonic()
+        self.job = None         # its id on a worker, from when it is sent
+        self.prompt = None      # the prompt's, once the worker has it
+        self.recalled = self.stored = False
+
+
+class Farm:
+    def __init__(self, job, ctx, send):
+        self.job, self.ctx, self.send = job, ctx or {}, send
+        self.lock = threading.Condition(threading.RLock())
+        self.stop = threading.Event()
+        self.closed = False
+        self.shots = [_Shot(r) for r in job.todo]
+        self.running = []
+        self.attempt = 0
+        self.error = None       # (shot, exception)
+        self.left_out = []
+        self.notes = []
+        self.master = _Gpu(MASTER)
+        self.workers, self.threads = [], []
+        self.takes_part = True
+        self.seen = {}
+        self.waiting = None
+        self.client_id = None
+
+    # ---- starting and ending ----
+    def run(self):
+        from . import mv_render as R
+        R._stop_check()
+        self._gather()
+        try:
+            while True:
+                R._stop_check()
+                with self.lock:
+                    if self._over():
+                        break
+                    this = self._take(self.master)
+                    if this is None:
+                        self._say_waiting()
+                        self.lock.wait(WAIT)
+                        continue
+                self._here(this)
+        finally:
+            self._close()
+        if self.error is not None:
+            shot, error = self.error
+            R._aside("save the error", self._project().set_error,
+                     self.job.plan_id, {"shot": shot.row["id"],
+                                        "text": str(error)[:2000]})
+            raise error
+        every = [self.master] + self.workers
+        return {"made": [s.row["id"] for s in self.shots
+                         if s.state == "done"],
+                "skipped": [s.row["id"] for s in self.shots
+                            if s.state == "skipped"],
+                "gpus": {g.name: g.made for g in every if g.made},
+                "notes": self.notes + ["%s was not used: %s." % (
+                    x["name"], x["why"].rstrip(".")) for x in self.left_out]}
+
+    @staticmethod
+    def _project():
+        from . import mv_project
+        return mv_project
+
+    def _gather(self):
+        """The workers there are. Each is asked in its own thread, so the
+        master starts at once."""
+        found = participants() if self.ctx.get("gpus") != "this" else None
+        if found is None or not (found["workers"] or found["problems"]
+                                 or not found["master"]):
+            return
+        alone = self.job.alone()
+        if alone:
+            self.notes.append(alone)
+            return
+        self.takes_part = found["master"]
+        self.left_out = [{"name": str(p.get("name")),
+                          "why": str(p.get("text"))}
+                         for p in found["problems"]]
+        if not found["workers"]:
+            return
+        try:
+            from server import PromptServer
+            self.client_id = PromptServer.instance.client_id
+        except (ImportError, AttributeError):
+            pass
+        self.want = needs(self.job.needs(), self.job.kind)
+        for w, name in zip(found["workers"], _names(found["workers"])):
+            gpu = _Gpu(name, w.get("type"))
+            self.workers.append(gpu)
+            try:
+                gpu.client = Client(w, self.stop)
+            except Refused as e:
+                self._leave_out(gpu, str(e))
+                continue
+            self.threads.append(threading.Thread(
+                target=self._serve, args=(gpu,), daemon=True,
+                name="music video: " + name))
+        for t in self.threads:
+            t.start()
+
+    def _close(self):
+        """From here on nothing is stored. Waits for a result that is being
+        stored, since that holds the lock, and a moment for the rest."""
+        with self.lock:
+            self.closed = True
+            self.stop.set()
+            # one that is being sent right now is recalled by its own thread
+            away = [t for t in self.running if t.prompt]
+            for t in self.running:      # too late to give one up
+                mv_preview.end(self.job.plan_id, t.shot.row["id"])
+            self.lock.notify_all()
+        from . import mv_render as R
+        helpers = [threading.Thread(target=self._recall, args=(t,),
+                                    daemon=True) for t in away]
+        for t in helpers:
+            t.start()
+        end = time.monotonic() + JOIN
+        for t in helpers + self.threads:
+            t.join(max(0.0, end - time.monotonic()))
+        R._aside("clear the running mark", self._project().set_running,
+                 self.job.plan_id, None)
+
+    # ---- what the panel sees; all of it with the lock held ----
+    def _done(self):
+        return sum(s.state == "done" for s in self.shots)
+
+    def _count(self):
+        """GPUs working in this job."""
+        return max(1, int(self._master_may()) + sum(
+            g.ready and not g.out for g in self.workers))
+
+    def _list(self):
+        return [{"shot": t.shot.row["id"], "attempt": t.attempt
+                 if self.job.kind == "render" else None, "gpu": t.gpu.name,
+                 "stage": t.stage, "note": t.note, "preview": t.gpu.preview
+                 if self.job.kind == "render" else False}
+                for t in self.running]
+
+    def _about(self, this):
+        """The fields that say how the job is doing, about one try."""
+        n = sum(s.state != "waiting" for s in self.shots)
+        out = {"shot": this.shot.row["id"], "n": n, "of": len(self.shots)}
+        if self.job.kind == "render":
+            out.update(attempt=this.attempt, preview=this.gpu.preview)
+        return out
+
+    def _tell(self, this, **fields):
+        with self.lock:
+            if self.closed:
+                return
+            if fields.get("stage") != "shot":
+                this.stage = str(fields.get("stage", this.stage) or "")
+                this.note = str(fields.get("note", this.note) or "")
+            of = len(self.shots)
+            self.send(**dict(
+                self._about(this), **dict(
+                    fields, fraction=self._done() / float(of),
+                    gpu=this.gpu.name, running=self._list(),
+                    done=self._done(), gpus=self._count(),
+                    left_out=list(self.left_out))))
+
+    def _mark(self):
+        """The running mark in progress.json, for a panel that is opened
+        while the job runs."""
+        from . import mv_render as R
+        if self.closed:
+            return
+        mark = None
+        if self.running:
+            mark = dict({"prompt_id": self.ctx.get("prompt_id")},
+                        **self._about(self.running[0]), jobs=self._list(),
+                        done=self._done(), gpus=self._count())
+        R._aside("mark the shot as running", self._project().set_running,
+                 self.job.plan_id, mark)
+
+    def _say_waiting(self):
+        """Nothing is being made: say on whom the job waits."""
+        text = None
+        if not self.running:
+            text = ", ".join(g.name for g in self.workers
+                             if g.busy and not g.out)
+            text = "Waiting: %s is busy with other work." % text if text \
+                else "Asking the other GPUs."
+        if text and text != self.waiting:
+            self.send(stage=self.job.kind, state="live", note=text,
+                      shot=None, of=len(self.shots), gpu=None, running=[],
+                      n=sum(s.state != "waiting" for s in self.shots),
+                      done=self._done(), gpus=self._count(),
+                      fraction=self._done() / float(len(self.shots)),
+                      left_out=list(self.left_out))
+        self.waiting = text
+
+    # ---- handing out; with the lock held ----
+    def _shared(self):
+        return any(not g.out for g in self.workers)
+
+    def _master_may(self):
+        """The master makes shots, or has to: nobody else is left."""
+        return self.takes_part or not self._shared()
+
+    def _others(self, shot):
+        """Who can still try a shot that failed."""
+        left = [] if shot.where == HERE else [
+            g for g in self.workers if not g.out]
+        if self._master_may() or shot.where == HERE:
+            left.append(self.master)
+        left = [g for g in left if g not in shot.failed]
+        # the last try is for the PC the project was made on
+        return [self.master] if shot.failed and self.master in left else left
+
+    def _over(self):
+        if self.running:
+            return False
+        if self.error is not None:
+            return True
+        for s in self.shots:
+            if s.state == "waiting" and s.failed and not self._others(s):
+                self.error = (s, s.why)     # the other GPU is gone by now
+                return True
+        return all(s.state in ("done", "skipped") for s in self.shots)
+
+    def _next(self, gpu):
+        """The shot this GPU should make now, or None."""
+        chains, ready = {}, []
+        for s in self.shots:
+            left = chains.setdefault(s.row["chain"], [])
+            if s.state in ("done", "skipped"):
+                continue
+            left.append(s)
+            if len(left) > 1 or s.state != "waiting":
+                continue
+            if any(o.state == "skipped" for o in self.shots) \
+                    and self.job.blocked(s.row):
+                s.state = "skipped"
+                left.pop()
+                continue
+            if s.where is None:
+                s.where = self._where(s) if self._shared() else HERE
+                if s.where == DONE:
+                    self._leave_as_it_is(s)
+                    left.pop()
+                    continue
+            ready.append(s)
+        if self.error is not None or self.closed:
+            return None
+        ready = [s for s in ready if gpu in self._others(s)]
+        if not ready:
+            return None
+        if any(s.first for s in ready):
+            return next(s for s in ready if s.first)
+        if not self._shared():
+            return ready[0]
+        return max(ready, key=lambda s: sum(
+            o.row["sampled"] for o in chains[s.row["chain"]]))
+
+    def _where(self, shot):
+        try:
+            return self.job.where(shot.row)
+        except Exception:
+            log.warning("[Music Video] could not see whether the upscale "
+                        "still fits", exc_info=True)
+            return HERE         # Chain Upscale knows
+
+    def _take(self, gpu):
+        shot = self._next(gpu)
+        if shot is None:
+            return None
+        self.attempt += 1       # over the whole job: no two tries share one
+        this = _Try(shot, gpu, self.attempt, "h3mv-%s-%d" % (
+            self.ctx.get("request_id") or self.job.plan_id, self.attempt))
+        shot.state, shot.first = "running", False
+        self.running.append(this)
+        if gpu is self.master:
+            gpu.preview = mv_preview.available()
+        this.stage, this.note = self.job.kind, self.job.label(shot.row)
+        if self.job.kind == "render":
+            mv_preview.begin(self.job.plan_id, shot.row["id"], this.attempt)
+        self._mark()
+        self._tell(this, stage=this.stage, state="live", note=this.note)
+        return this
+
+    def _leave_as_it_is(self, shot):
+        """An upscale that is current: nobody has to make it."""
+        shot.state = "done"
+        this = _Try(shot, self.master, None, "")
+        self._tell(this, stage="shot", state="done", seconds=0.0,
+                   note=self.job.label(shot.row))
+
+    # ---- how a try ended; with the lock held ----
+    def _end(self, this, state):
+        if self.job.kind == "render":
+            mv_preview.end(self.job.plan_id, this.shot.row["id"])
+        this.shot.state = state
+        self.running.remove(this)
+        self._mark()
+        self.lock.notify_all()
+
+    def _finish(self, this, result):
+        this.gpu.made += 1
+        this.gpu.strikes = 0
+        self._end(this, "done")
+        self._tell(this, stage="shot", state="done", result=result,
+                   note=self.job.label(this.shot.row),
+                   seconds=round(time.monotonic() - this.since, 1))
+
+    def _dropped(self, this):
+        """The user gave the shot up: once more with another seed, or
+        not in this job."""
+        row = this.shot.row
+        again = mv_preview.asked(self.job.plan_id, row["id"]) \
+            == mv_preview.AGAIN
+        try:
+            self.job.again(row)
+        finally:
+            this.shot.first = again
+            self._end(this, "waiting" if again else "skipped")
+        self._tell(this, stage="shot", state="dropped",
+                   note=self.job.label(row))
+
+    def _back(self, this):
+        """Nobody's fault: the shot is handed out again."""
+        this.shot.where = None
+        self._end(this, "waiting")
+
+    def _fail(self, this, error):
+        self._end(this, "failed")
+        if self.error is None:
+            self.error = (this.shot, error)
+
+    def _strike(self, this, error, text):
+        shot, gpu = this.shot, this.gpu
+        log.warning("[Music Video] %s failed on %s: %s",
+                    self.job.label(shot.row), gpu.name, text)
+        shot.failed.append(gpu)
+        shot.why = error
+        gpu.strikes += 1
+        if gpu.strikes >= 2 and gpu is not self.master:
+            self._leave_out(gpu, "two shots in a row failed there: %s"
+                            % text[:300])
+        if len(shot.failed) > 1 or not self._others(shot):
+            self._fail(this, error)
+        else:
+            self._end(this, "waiting")
+
+    def _leave_out(self, gpu, why):
+        with self.lock:
+            if gpu.out or self.closed:
+                return
+            gpu.out = why
+            self.left_out.append({"name": gpu.name, "why": why})
+            log.warning("[Music Video] %s is not used: %s", gpu.name, why)
+            self.lock.notify_all()
+            if self.running:
+                first = self.running[0]
+                self._tell(first, stage=first.stage, state="live",
+                           note=first.note)
+
+    # ---- on this PC, in the prompt's own thread ----
+    def _here(self, this):
+        from . import mv_render as R
+        row = this.shot.row
+
+        def tell(**fields):
+            self._tell(this, **fields)
+        try:
+            result = self.job.here(row, tell, self.lock, this.tag)
+        except mv_preview.Dropped:
+            with self.lock:
+                self._dropped(this)
+        except R._interrupted():
+            raise                   # Stop; _close does the rest
+        except Exception as e:
+            with self.lock:
+                self._strike(this, e, str(e))
+            if self.error is not None and self.error[1] is e:
+                return
+        else:
+            with self.lock:
+                self._finish(this, result)
+        R._clean_up()
+
+    # ---- on a worker, in that worker's thread ----
+    def _serve(self, gpu):
+        try:
+            self._greet(gpu)
+            while True:
+                with self.lock:
+                    if self.closed or gpu.out:
+                        return
+                    left = gpu.ask_at - time.monotonic()
+                    if left > 0 or self._next(gpu) is None:
+                        self.lock.wait(left if left > 0 else AGAIN)
+                        continue
+                if self._free(gpu):
+                    with self.lock:
+                        this = None if self.closed else self._take(gpu)
+                    if this is not None:
+                        self._there(this)
+        except Stopped:
+            return
+        except (Lost, NoAnswer):
+            self._leave_out(gpu, "it does not answer")
+        except Refused as e:
+            self._leave_out(gpu, str(e))
+        except Exception as e:
+            log.exception("[Music Video] the thread of %s ended", gpu.name)
+            self._leave_out(gpu, "it could not be used (%s)"
+                            % type(e).__name__)
+
+    def _greet(self, gpu):
+        why, hello = greet(gpu.client, self.seen, gpu.name)
+        if not why:
+            why = differences(self.want, gpu.client.ours("check", {
+                "state": self.want["state"], "kind": self.want["kind"]}))
+        if why:
+            return self._leave_out(gpu, why)
+        with self.lock:
+            gpu.ready, gpu.preview = True, bool(hello.get("preview"))
+            gpu.instance = hello["instance"]
+
+    def _free(self, gpu):
+        """Whether the worker has nothing of its own to do."""
+        hello = gpu.client.ours("hello")
+        if hello.get("instance") != gpu.instance:
+            raise Refused("it was started again")
+        with self.lock:
+            gpu.busy = bool(hello.get("queue"))
+            if gpu.busy:
+                gpu.ask_at = time.monotonic() + AGAIN
+        return not gpu.busy
+
+    def _recall(self, this, tries=2):
+        """Takes a shot back from its worker, once."""
+        with self.lock:
+            if this.recalled or this.job is None:
+                return
+            this.recalled = True
+        this.gpu.client.cancel(this.job, this.prompt or this.job, tries)
+
+    def _there(self, this):
+        gpu, client = this.gpu, this.gpu.client
+        staging, tries = None, 2
+        try:
+            try:
+                root = view.output_dir()
+                os.makedirs(root, exist_ok=True)
+                # outside Nexus/, where no chain can see it
+                staging = tempfile.mkdtemp(prefix=".nexus-", dir=root)
+                parcel = self.job.pack(this.shot.row, self.lock, staging)
+                files = parcel.seal()
+            except Exception as e:
+                # this PC's own trouble: another GPU would not help
+                with self.lock:
+                    self._fail(this, e)
+                return
+            client.send_files(files)
+            self._same_song(gpu, parcel)
+            mv_preview.check(self.job.plan_id, this.shot.row["id"])
+            jid = str(uuid.uuid4())
+            parcel.job.update(id=jid, tag=this.tag)
+            this.job = jid
+            this.prompt = client.submit(jid, parcel.job)
+            got = self._watch(this, client)
+            back = self._fetch(client, jid, got, staging)
+            with self.lock:
+                if self.closed:
+                    raise Stopped()
+                result = self.job.store(this.shot.row, parcel, back,
+                                        got.get("result"), gpu.name)
+                this.stored = True
+                self._finish(this, result)
+        except mv_preview.Dropped:
+            self._recall(this)      # it may still wait there
+            with self.lock:
+                if self.closed:
+                    raise Stopped() from None
+                self._dropped(this)
+        except Stopped:
+            raise
+        except Busy:
+            self._recall(this)      # before anyone else gets it
+            with self.lock:
+                gpu.busy = True
+                gpu.ask_at = time.monotonic() + AGAIN
+                self._back(this)
+        except Changed:
+            with self.lock:
+                this.shot.back += 1
+                if this.shot.back < TRIES:
+                    self._back(this)
+                else:
+                    self._fail(this, RuntimeError(
+                        "[Music Video] %s was changed again and again while "
+                        "it was being upscaled. Try again when nothing else "
+                        "works on this project."
+                        % self.job.label(this.shot.row)))
+        except Lost as e:
+            tries = 1
+            with self.lock:
+                self._leave_out(gpu, str(e))
+                self._back(this)
+        except Exception as e:
+            text = str(e) or type(e).__name__
+            with self.lock:
+                self._strike(this, RuntimeError(
+                    "[Music Video] %s failed on %s: %s" % (
+                        self.job.label(this.shot.row), gpu.name, text)),
+                    text)
+        finally:
+            if staging:
+                shutil.rmtree(staging, ignore_errors=True)
+            if this.stored:
+                try:
+                    client.once(ROUTE + "forget", {"id": this.job})
+                except (NoAnswer, Refused):
+                    pass                # it goes by itself after a day
+            else:
+                self._recall(this, tries)
+
+    def _same_song(self, gpu, parcel):
+        """The song has to be as long there as it is here, sample for
+        sample, or the lips are off. Asked with the first shot."""
+        want = parcel.length
+        if want is None or gpu.length == want:
+            return
+        got = gpu.client.ours("check", dict(
+            state=self.want["state"], kind=self.want["kind"],
+            song=parcel.song), timeout=120.0).get("song")
+        if got != want:
+            raise Lost("it reads the song differently (%s samples at %s Hz, "
+                       "here %s at %s)" % (tuple(got or (0, 0))[:2]
+                                           + tuple(want)))
+        gpu.length = want
+
+    def _watch(self, this, client):
+        """Follows the shot until it is made. -> the worker's last word."""
+        pid, shot = self.job.plan_id, this.shot.row["id"]
+        jid, seen, gone, sign = this.job, 0, 0, None
+        since = queued = time.monotonic()
+        while True:
+            how = mv_preview.asked(pid, shot)
+            got = client.ours("job", id=jid, seen=seen)
+            state, now = got.get("state"), time.monotonic()
+            gone = gone + 1 if state == "gone" else 0
+            if gone > 1:
+                raise Lost("it lost the shot. Was it started again?")
+            if state == "queued":
+                if how:
+                    raise mv_preview.Dropped()
+                if now - queued > QUEUED:
+                    raise Busy()
+            elif state == "running":
+                if how:
+                    client.ours("drop", {"id": jid})
+                mark = (got.get("stage"), got.get("note"), got.get("ticks"))
+                if mark[:2] != (sign or (None, None))[:2] and mark[0]:
+                    self._tell(this, stage=str(mark[0]), state="live",
+                               note=str(mark[1] or "")[:400])
+                if mark != sign:
+                    sign, since = mark, now
+                elif now - since > STILL:
+                    raise Lost("its shot stood still for %d minutes"
+                               % (STILL // 60))
+                if got.get("preview"):
+                    self._show(this, got["preview"])
+                seen = got.get("seen") or 0
+            elif state == "done":
+                return got
+            elif state == "dropped" and how:
+                raise mv_preview.Dropped()
+            elif state in ("error", "dropped"):
+                raise Refused(str(got.get("error")
+                                  or "it was given up there")[:2000])
+            self.stop.wait(POLL)
+            if self.stop.is_set():
+                raise Stopped()
+
+    def _show(self, this, picture):
+        """The worker's preview, for the browser tab that started the job."""
+        if not isinstance(picture, dict):
+            return
+        try:
+            from server import PromptServer
+            with self.lock:
+                if not self.closed:
+                    PromptServer.instance.send_sync(
+                        mv_worker.PREVIEW_EVENT,
+                        dict(picture, node_id=this.tag), self.client_id)
+        except (ImportError, AttributeError):
+            pass
+
+    def _fetch(self, client, jid, got, staging):
+        """{name: path} of the shot's files."""
+        out = {}
+        for item in got.get("files") or []:
+            name, size = item.get("name"), item.get("size")
+            if name not in FILES or name in out or type(size) is not int \
+                    or not 0 < size <= mv_worker.BLOB_MAX:
+                raise Refused("it sent a file nobody asked for")
+            out[name] = os.path.join(staging, name)
+            client.fetch(jid, item, out[name])
+        if any(n not in out for n in NEEDS[self.job.kind]) \
+                or not any(n.startswith("video.") for n in out):
+            raise Refused("a file of the shot is missing")
+        return out
+
+
+def run(job, ctx, send):
+    """Makes the shots of a job (mv_render._Render or _Upscale) on every GPU
+    that can be used. -> {"made", "skipped", "gpus", "notes"}."""
+    return Farm(job, ctx, send).run()

@@ -430,6 +430,14 @@ def download(job, report):
     return {"model": model}
 
 
+def _free_llm():
+    """One being used by a story written from a panel finishes first; then
+    the LLM gives its memory back."""
+    from . import nexus_llm, story_node
+    story_node.let_writing_finish()
+    nexus_llm.stop()
+
+
 class MiniMaxH3MusicVideo:
     @classmethod
     def INPUT_TYPES(cls):
@@ -464,6 +472,13 @@ class MiniMaxH3MusicVideo:
                          "note": IDLE_NOTE})
             return {"ui": {}, "result": ()}
         kind = job.get("kind")
+        if kind == "worker":
+            # a shot for another ComfyUI: no project here is touched, not
+            # even when both share this PC's folders
+            from . import mv_worker
+            _free_llm()
+            mv_worker.run(job, prompt, unique_id)
+            return {"ui": {}, "result": ()}
         if kind not in KINDS:
             raise ValueError("[Music Video] Unknown job: %s" % str(kind)[:40])
         prompt_id = _prompt_id()
@@ -490,11 +505,7 @@ class MiniMaxH3MusicVideo:
                 raise ValueError("[Music Video] No project. Choose a song on "
                                  "the Song step first.")
             if kind in HEAVY:
-                # One being used by a story written from a panel finishes
-                # first; then the LLM gives its memory back.
-                from . import nexus_llm, story_node
-                story_node.let_writing_finish()
-                nexus_llm.stop()
+                _free_llm()
             result = self._do(kind, pid, job, prompt, unique_id, io_id,
                               prompt_id, report, progress)
         except _interrupted():
@@ -532,7 +543,7 @@ class MiniMaxH3MusicVideo:
             return mv_movie.build(pid, bool(job.get("upscaled")), report)
         from . import mv_render
         ctx = {"io_id": io_id, "unique_id": unique_id, "prompt_id": prompt_id,
-               "request_id": job.get("request_id")}
+               "request_id": job.get("request_id"), "gpus": job.get("gpus")}
         if kind == "upscale":
             shots = job.get("shots")
             return mv_render.upscale(pid, prompt, unique_id, report, ctx=ctx,

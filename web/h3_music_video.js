@@ -23,6 +23,11 @@ const BASE = "/h3_motion_context/music_video";
 const NEXUS = "/h3_motion_context/nexus";
 const FPS = 24;
 const POLL_MS = 3000;
+const GPU_KEY = "h3mv-gpus";
+// what /gpus says about a GPU: the word shown, and the chip's look
+const GPU_STATE = { ready: ["ready", "done"], busy: ["busy", "look"], offline: ["offline", "missing"], out: ["cannot be used", "hard"] };
+// stages the pack itself names; on any other, a shared card shows the server's note
+const STAGES = ["started", "render", "shot", "load", "prompt", "hold", "sample", "refine"];
 
 const STEPS = [["song", "Song"], ["cast", "Cast"], ["lyrics", "Lyrics"], ["shots", "Shot list"],
   ["approve", "Approve"], ["render", "Render"], ["movie", "Movie"]];
@@ -93,7 +98,9 @@ function createPanel(node) {
   let ioId = "", projectId = "", data = null, projects = [], models = [];
   let step = "song", shotId = "", zoom = 1;
   let job = null, notice = null, notes = [], ended = "";
-  let live = { key: "", url: "", step: 0, total: 0, asked: "" };       // the preview of the shot being made
+  const lives = new Map();             // a card for each shot being made, by try
+  const farm = { for: "", seq: 0, busy: false, project: "", answer: null };     // the GPUs /gpus listed
+  let picked = "all";                   // the switch, when the browser cannot keep it
   let seq = 0, applied = 0, removed = false, attached = false, poll = null;
   let drafts = {}, lists = null, listsAsked = false;
   let songName = "", songInfo = null;
@@ -119,14 +126,7 @@ function createPanel(node) {
     <nav class="steps" data-steps></nav>
     <div class="next-bar" data-next></div>
     <div class="banner" data-banner role="alert" hidden></div>
-    <div class="card live" data-live hidden>
-      <div class="screen"><video data-livevideo muted loop autoplay playsinline hidden></video><img data-liveimg alt="" hidden><span class="dim" data-livewait></span></div>
-      <div class="stack"><h3 data-livetitle></h3><span class="dim" data-livestep></span>
-        <div class="bar wide" data-livebar><i></i></div>
-        <div class="words" data-livewords></div>
-        <div class="row"><button class="btn primary" data-act="live-again" title="Gives up this try and starts the same shot again with a new seed">Try a new seed</button>
-          <button class="btn" data-act="live-skip" title="Gives up this shot and goes on with the next one. Render makes it later, with a new seed.">Skip this shot</button></div>
-        <span class="dim small" data-liveask></span></div></div>
+    <div class="lives" data-live hidden></div>
     <div class="view" data-view></div>
     <input type="file" data-file hidden>`;
   const $ = (q) => root.querySelector(q);
@@ -211,11 +211,21 @@ function createPanel(node) {
       } else job.prompt_id = job.prompt_id || active.prompt_id;
       startPoll();
       job.waiting = !active.running;
-      const running = view.progress?.running;
-      if (running && active.running) {
-        const { shot, n, of, attempt, preview } = running;
+      const mark = view.progress?.running;
+      if (mark && active.running) {
+        const { shot, n, of, attempt, preview, jobs, done, gpus } = mark;
+        if (Array.isArray(jobs)) {
+          job.told = true;
+          // status events are newer than what was last written down
+          if (!job.heard) {
+            Object.assign(job, { shot, n, of, attempt, preview, gpus });
+            if (done != null) job.done = Math.max(done, job.done || 0);
+            const list = jobs.filter((e) => e && !job.gone?.has(tryOf(e)));
+            spread(list);
+            if (list.length || job.shared) job.running = list;
+          }
         // a status event may be ahead of this answer
-        if (!(attempt < job.attempt)) Object.assign(job, { shot, n, of, attempt, preview });
+        } else if (!(attempt < job.attempt)) Object.assign(job, { shot, n, of, attempt, preview });
       }
       track();
     } else if (job && !job.queuing && job.since < asked) {
@@ -329,6 +339,8 @@ function createPanel(node) {
   }
   // called whenever the shot being rendered may have changed
   function track(over) {
+    // a server that lists the running shots times each one itself ("seconds")
+    if (job?.told) { seen = { shot: null, at: 0, clean: false }; return; }
     const shot = !over && job?.kind === "render" ? job.shot || null : null;
     if (shot === seen.shot) return;
     const now = Date.now();
@@ -347,10 +359,77 @@ function createPanel(node) {
     return gaps.length ? gaps[Math.floor(gaps.length / 2)] : null;
   }
   function estimate() {
-    const left = todo().reduce((sum, s) => sum + sampledOf(s.id), 0);
+    const list = todo();
+    const left = list.reduce((sum, s) => sum + sampledOf(s.id), 0);
     const r = rate();
-    return r && left ? spell(r * left) : null;
+    if (!r || !left) return null;
+    // Only a time per shot is divided by the GPUs at work: the one worked out
+    // from when shots finished already has their shared work in it.
+    const n = job?.kind === "render" && storedRate()?.rate ? job.gpus || 1 : 1;
+    if (n <= 1) return spell(r * left);
+    // shots that carry on from each other are made one after the other
+    let run = 0, longest = 0;
+    for (const s of shots()) {
+      run = (s.join === "continue" ? run : 0) + (list.includes(s) ? sampledOf(s.id) : 0);
+      longest = Math.max(longest, run);
+    }
+    return spell(r * Math.max(left / n, longest));
   }
+
+  // ---- the GPUs (ComfyUI-Distributed's workers) ----
+  function choice() {
+    try { picked = localStorage.getItem(GPU_KEY) || picked; } catch { /* private window */ }
+    return picked === "this" ? "this" : "all";
+  }
+  function choosePick(value) {
+    picked = value;
+    try { localStorage.setItem(GPU_KEY, value); } catch { /* private window */ }
+    render();
+  }
+  // asked once each time the Render step is opened, never while a job runs
+  function checkGpus() {
+    const want = !removed && step === "render" && !job && plan() ? projectId : "";
+    if (want === farm.for) return;
+    farm.for = want;
+    if (want) fetchGpus();
+  }
+  async function fetchGpus() {
+    const id = projectId, asked = ++farm.seq;
+    if (farm.project !== id) { farm.project = id; farm.answer = null; }
+    farm.busy = true;                    // the answer can take 10 seconds
+    let answer = null;                   // an older server has no such list: show nothing
+    try { answer = await call(`${BASE}/gpus?id=${encodeURIComponent(id)}`); } catch { /* nothing to show */ }
+    if (asked !== farm.seq) return;
+    farm.answer = answer;
+    farm.busy = false;
+    if (!removed) render();
+  }
+  // ---- which shots are being made, and where ----
+  const tryOf = (e) => `${e.shot}|${e.attempt ?? ""}`;
+  // several GPUs, or one that is not this one: from then on the panel names them
+  function spread(list) {
+    const home = farm.answer?.gpus?.find((g) => g.id === "master")?.name;
+    if (job.gpus > 1 || list.length > 1 || (home && list.some((e) => e.gpu && e.gpu !== home))) job.shared = true;
+  }
+  function runs() {
+    if (!job) return [];
+    if (Array.isArray(job.running)) return job.running.filter((e) => e && e.shot);
+    // an older server says one shot at a time
+    return job.shot ? [{ shot: job.shot, attempt: job.attempt, gpu: "", stage: job.stage, preview: job.preview }] : [];
+  }
+  // the running list of a status event
+  function hear(list, detail) {
+    job.heard = true;
+    spread(list);
+    // on one GPU the card stays until the next shot starts
+    if (job.shared && detail.stage === "shot" && ["done", "dropped"].includes(detail.state)) (job.gone ||= new Set()).add(tryOf(detail));
+    // an event sent late by another GPU does not bring a finished one back
+    const now = list.filter((e) => !job.gone?.has(tryOf(e)));
+    if (now.length || job.shared) job.running = now;
+  }
+  // "3 of 24 done, 2 GPUs working"
+  const tally = () => (job?.shared && job.of && job.done != null
+    ? `${job.done} of ${job.of} done${job.gpus ? `, ${many(job.gpus, "GPU")} working` : ""}` : "");
 
   // ---------------------------------------------------------------- queueing
   function pathOf(graph, prefix, seenGraphs) {
@@ -392,7 +471,8 @@ function createPanel(node) {
         keep[id] = { ...out[id], inputs: { ...out[id].inputs } };
         for (const v of Object.values(keep[id].inputs)) if (Array.isArray(v) && v.length === 2) wanted.push(String(v[0]));
       }
-      const sent = { kind, project: projectId, revision: data?.plan?.revision ?? null, request_id: mine.request_id, ...extra };
+      const sent = { kind, project: projectId, revision: data?.plan?.revision ?? null, request_id: mine.request_id,
+        ...(["render", "upscale"].includes(kind) ? { gpus: choice() } : {}), ...extra };
       keep[key].inputs[WIDGET] = JSON.stringify({ version: 1, io_id: ensureIoId(), project: projectId, job: sent });
       if (job !== mine) return;          // Stop was pressed meanwhile
       const result = await api.queuePrompt(0, { output: keep, workflow: p.workflow });
@@ -466,86 +546,148 @@ function createPanel(node) {
     if (detail.final) return finish(detail);
     job.prompt_id = detail.prompt_id || job.prompt_id;
     job.waiting = false;
+    const list = Array.isArray(detail.running) ? detail.running : null;
+    const seconds = Number(detail.seconds);
+    if (list || seconds > 0) job.told = true;
+    if (job.kind === "render" && detail.stage === "shot" && detail.state === "done" && seconds > 0) {
+      // a GPU's first shot also loads the models: a rough figure only
+      const gpu = detail.gpu || "";
+      job.warm ||= new Set();
+      record(detail.shot, seconds, job.warm.has(gpu));
+      job.warm.add(gpu);
+    }
     if (detail.state === "dropped") {
       seen = { shot: null, at: 0, clean: false };       // not a time to go by
       track();
       load();                            // the shot has a new seed
     }
-    for (const k of ["stage", "note", "fraction", "shot", "n", "of", "attempt", "preview"]) if (detail[k] !== undefined && detail[k] !== null) job[k] = detail[k];
+    for (const k of ["stage", "note", "fraction", "shot", "n", "of", "attempt", "preview", "done", "gpus", "left_out"]) {
+      if (detail[k] !== undefined && detail[k] !== null) job[k] = detail[k];
+    }
+    if (list) hear(list, detail);
     track();
     render();
   }
-  // ---- the shot being made, step by step (KJNodes' Model Preview Override) ----
-  function clearLive(key = "") {
-    if (live.url) URL.revokeObjectURL(live.url);
-    live = { key, url: "", step: 0, total: 0, asked: "" };
-    const video = $("[data-livevideo]"), img = $("[data-liveimg]");
+  // ---- the shots being made, step by step (KJNodes' Model Preview Override) ----
+  const cardKey = (e) => `${job.request_id}|${e.attempt || `u:${e.shot}`}`;
+  function makeCard(key) {
+    const el = document.createElement("div");
+    el.className = "card live";
+    el.dataset.card = key;
+    el.innerHTML = `
+      <div class="screen"><video data-livevideo muted loop autoplay playsinline hidden></video><img data-liveimg alt="" hidden><span class="dim" data-livewait></span></div>
+      <div class="stack"><h3 data-livetitle></h3><span class="dim" data-livestep></span>
+        <div class="bar wide" data-livebar><i></i></div>
+        <div class="words" data-livewords></div>
+        <div class="row" data-livebtns><button class="btn primary" data-act="live-again" title="Gives up this try and starts the same shot again with a new seed">Try a new seed</button>
+          <button class="btn" data-act="live-skip" title="Gives up this shot and goes on with the next one. Render makes it later, with a new seed.">Skip this shot</button></div>
+        <span class="dim small" data-liveask></span></div>`;
+    el.querySelector("video").muted = true;
+    return { key, el, shot: "", attempt: null, url: "", step: 0, total: 0, asked: "" };
+  }
+  function freeCard(card) {
+    if (card.url) URL.revokeObjectURL(card.url);
+    card.url = "";
+    const video = card.el.querySelector("[data-livevideo]"), img = card.el.querySelector("[data-liveimg]");
     video.hidden = img.hidden = true;
     if (video.src) { video.removeAttribute("src"); video.load(); }
     img.removeAttribute("src");
+    card.el.remove();
+    lives.delete(card.key);
   }
+  function clearLive() { for (const card of [...lives.values()]) freeCard(card); }
   function onPreview({ detail }) {
-    if (removed || job?.kind !== "render" || !job.attempt || detail?.node_id !== `h3mv-${job.request_id}-${job.attempt}`) return;
+    const tag = `h3mv-${job?.request_id}-`, id = String(detail?.node_id ?? "");
+    if (removed || job?.kind !== "render" || !id.startsWith(tag)) return;
     renderLive();                        // a new shot starts empty
-    live.step = detail.step || 0;
-    live.total = detail.total || 0;
+    const card = lives.get(`${job.request_id}|${id.slice(tag.length)}`);
+    if (!card) return;                   // a try that is over
+    card.step = detail.step || 0;
+    card.total = detail.total || 0;
     // step 0 is only noise
-    if (live.step && detail.image) {
+    if (card.step && detail.image) {
       const raw = Uint8Array.from(atob(detail.image), (c) => c.charCodeAt(0));
-      const old = live.url, video = $("[data-livevideo]"), img = $("[data-liveimg]");
+      const old = card.url, video = card.el.querySelector("[data-livevideo]"), img = card.el.querySelector("[data-liveimg]");
       const film = /^video\//.test(detail.mime || "");
-      live.url = URL.createObjectURL(new Blob([raw], { type: detail.mime || "image/jpeg" }));
+      card.url = URL.createObjectURL(new Blob([raw], { type: detail.mime || "image/jpeg" }));
       video.hidden = !film; img.hidden = film;
       if (film) {
         const at = video.currentTime || 0;       // goes on where it was
         video.onloadedmetadata = () => { if (at < video.duration) video.currentTime = at; };
-        video.src = live.url;
+        video.src = card.url;
         video.play()?.catch(() => {});
-      } else img.src = live.url;
+      } else img.src = card.url;
       if (old) URL.revokeObjectURL(old);
     }
     renderLive();
   }
   function renderLive() {
-    // an older server names no attempt: then there is nothing to show or drop
-    const on = job?.kind === "render" && !!job.attempt && !!job.shot;
-    const key = on ? `${job.request_id}|${job.attempt}` : "";
-    if (key !== live.key) clearLive(key);
+    // an older server names no attempt: then there is nothing to show or drop.
+    // An upscale has no tries; it gets cards only when it is shared.
+    const list = job?.kind === "render" ? runs().filter((e) => e.attempt)
+      : job?.kind === "upscale" && job.shared ? runs() : [];
+    const keys = new Set(list.map(cardKey));
+    for (const card of [...lives.values()]) if (!keys.has(card.key)) freeCard(card);
     const box = $("[data-live]");
-    box.hidden = !on || !["shots", "render"].includes(step);
-    if (!on) return;
-    const s = shots().find((x) => x.id === job.shot), sampling = ["sample", "refine"].includes(job.stage);
-    $("[data-livetitle]").textContent = `Shot ${number(job.shot) || "?"} is being rendered`;
-    $("[data-livestep]").textContent = live.total && sampling
-      ? `${job.stage === "refine" ? "Refining, step" : "Step"} ${live.step} of ${live.total}`
-      : { save: "Saving", decode: "Making the video" }[job.stage] || "Getting ready";
-    $("[data-livebar]").firstElementChild.style.width = `${live.total ? Math.round(live.step / live.total * 100) : 0}%`;
-    $("[data-livewords]").textContent = s ? shotWords(s) || s.action || "" : "";
-    const wait = $("[data-livewait]");
-    wait.hidden = !!live.url;
-    wait.textContent = job.preview ? "The picture appears after the first step"
-      : "Install the KJNodes pack to see the shot while it is made";
-    for (const b of box.querySelectorAll("button")) b.disabled = !!live.asked;
-    $("[data-liveask]").textContent = live.asked === "again" ? "Starting over after the current step..."
-      : live.asked === "skip" ? "Skipping after the current step..." : "";
+    box.hidden = !list.length || !["shots", "render"].includes(step);
+    box.classList.toggle("many", !!job?.shared);
+    list.forEach((e, i) => {
+      const key = cardKey(e);
+      let card = lives.get(key);
+      if (!card) lives.set(key, card = makeCard(key));
+      // only moved when it must be: moving a video stops it
+      if (box.children[i] !== card.el) {
+        box.insertBefore(card.el, box.children[i] || null);
+        const video = card.el.querySelector("video");
+        if (video.src) video.play()?.catch(() => {});
+      }
+      paint(card, e);
+    });
   }
-  async function dropShot(how) {
-    if (job?.kind !== "render" || !job.attempt || live.asked) return;
-    const mine = live;
-    live.asked = how;
+  function paint(card, e) {
+    card.shot = e.shot;
+    card.attempt = e.attempt || null;
+    const q = (sel) => card.el.querySelector(sel);
+    const s = shots().find((x) => x.id === e.shot), no = number(e.shot) || "?", upscale = !card.attempt;
+    const sampling = ["sample", "refine"].includes(e.stage);
+    q("[data-livetitle]").textContent = job.shared && e.gpu ? `Shot ${no} on ${e.gpu}` : `Shot ${no} is being ${upscale ? "upscaled" : "rendered"}`;
+    q("[data-livestep]").textContent = card.total && sampling
+      ? `${e.stage === "refine" ? "Refining, step" : "Step"} ${card.step} of ${card.total}`
+      : { save: "Saving", decode: "Making the video", upscale: "Upscaling" }[e.stage]
+        || (job.shared && !STAGES.includes(e.stage) && e.note) || "Getting ready";
+    const bar = q("[data-livebar]");
+    bar.classList.toggle("busy", upscale);       // an upscale has no steps to count
+    bar.firstElementChild.style.width = upscale ? "" : `${card.total ? Math.round(card.step / card.total * 100) : 0}%`;
+    q("[data-livewords]").textContent = s ? shotWords(s) || s.action || "" : "";
+    q(".screen").hidden = q("[data-livebtns]").hidden = upscale;
+    const wait = q("[data-livewait]");
+    wait.hidden = !!card.url;
+    wait.textContent = e.preview ? "The picture appears after the first step"
+      : "Install the KJNodes pack to see the shot while it is made";
+    for (const b of card.el.querySelectorAll("button")) b.disabled = !!card.asked;
+    q("[data-liveask]").textContent = card.asked === "again" ? "Starting over after the current step..."
+      : card.asked === "skip" ? "Skipping after the current step..." : "";
+  }
+  async function dropShot(how, button) {
+    const card = lives.get(button?.closest("[data-card]")?.dataset.card);
+    if (job?.kind !== "render" || !card?.attempt || card.asked) return;
+    card.asked = how;
     renderLive();
     try {
-      await call(`${BASE}/drop`, { id: projectId, shot: job.shot, attempt: job.attempt, how });
+      await call(`${BASE}/drop`, { id: projectId, shot: card.shot, attempt: card.attempt, how });
     } catch (e) {
-      mine.asked = "";
-      if (!removed && live === mine) say("error", e.message);
+      card.asked = "";
+      if (!removed && lives.get(card.key) === card) say("error", e.message);
     }
   }
   const mineRun = (detail) => job?.prompt_id && detail?.prompt_id === job.prompt_id;
   const onSuccess = ({ detail }) => { if (mineRun(detail)) finish({ kind: job.kind }); };
   const onError = ({ detail }) => { if (mineRun(detail)) finish({ kind: job.kind, error: detail.exception_message || "ComfyUI reported an error." }); };
   const onStopped = ({ detail }) => { if (mineRun(detail)) finish({ kind: job.kind, state: "stopped" }); };
-  const onReconnect = () => load();
+  const onReconnect = () => {
+    if (job) job.heard = false;          // events may have been missed
+    load();
+  };
   const onUp = () => {
     if (!pointerDown) return;
     pointerDown = false;
@@ -567,8 +709,10 @@ function createPanel(node) {
     $("[data-jobline]").hidden = !job;
     $("[data-jobgap]").hidden = !!job;
     if (!job) return;
-    const where = job.kind === "render" && job.of ? `Shot ${job.n} of ${job.of}` : "";
-    $("[data-jobtext]").textContent = [KIND[job.kind] || "Working", where, job.note || (job.waiting ? "waiting its turn" : "")]
+    const share = tally();
+    const where = share || (job.kind === "render" && job.of ? `Shot ${job.n} of ${job.of}` : "");
+    // a shared job's note is about one of its shots only
+    $("[data-jobtext]").textContent = [KIND[job.kind] || "Working", where, (share ? "" : job.note) || (job.waiting ? "waiting its turn" : "")]
       .filter(Boolean).join(" · ");
     const bar = $("[data-jobbar]"), f = fraction();
     bar.classList.toggle("busy", f === null);
@@ -576,6 +720,7 @@ function createPanel(node) {
   }
   function fraction() {
     if (!job) return null;
+    if (["render", "upscale"].includes(job.kind) && job.of && job.done != null) return Math.min(1, Math.max(0, job.done) / job.of);
     if (job.kind === "render" && job.of) return Math.min(1, Math.max(0, job.n - 1) / job.of);
     return Number.isFinite(job.fraction) ? Math.min(1, Math.max(0, job.fraction)) : null;
   }
@@ -633,6 +778,7 @@ function createPanel(node) {
   function render() {
     if (removed) return;
     if (pointerDown || drag) { pending = true; return; }
+    checkGpus();
     renderHead();
     renderSteps();
     renderBanner();
@@ -654,7 +800,7 @@ function createPanel(node) {
   const writing = () => off(["analyse", "plan", "write"]);
   const jobBar = (kinds) => job && kinds.includes(job.kind)
     ? `<div class="bar wide${fraction() === null ? " busy" : ""}"><i style="${fraction() === null ? "" : `width:${Math.round(fraction() * 100)}%`}"></i></div>
-       <p class="dim">${esc(job.note || KIND[job.kind])}</p>` : "";
+       <p class="dim">${esc(tally() || job.note || KIND[job.kind])}</p>` : "";
 
   // ---- Song ----
   function modelsCard() {
@@ -954,12 +1100,38 @@ function createPanel(node) {
   }
 
   // ---- Render ----
+  // while a job runs: the workers it does without
+  function leftOut() {
+    const list = ["render", "upscale"].includes(job?.kind) && Array.isArray(job.left_out) ? job.left_out : [];
+    return list.length ? `<p class="dim small why">Not used for this job: ${list.map((w) => `${esc(w.name)} (${esc(w.why)})`).join("; ")}</p>` : "";
+  }
+  function gpuRow() {
+    if (job) return leftOut();
+    const got = farm.answer, checking = farm.busy ? '<p class="dim small">GPUs: Checking...</p>' : "";
+    if (!got) return checking;
+    if (!got.installed) return '<p class="dim small">With ComfyUI-Distributed installed, several GPUs can share the shots.</p>';
+    const list = got.gpus || [];
+    if (!list.some((g) => g.id !== "master")) return checking;
+    const only = choice() === "this";
+    const chip = (g) => {
+      const [word, look] = GPU_STATE[g.state] || GPU_STATE.out;
+      return `<span class="chip gpu ${look}${only && g.id !== "master" ? " off" : ""}" title="${esc(g.why || "")}">${esc(g.name)} · ${word}</span>`;
+    };
+    const side = (value, label, title) => `<button class="btn sm${(value === "this") === only ? " on" : ""}" data-pick="${value}" aria-pressed="${(value === "this") === only}" title="${title}">${label}</button>`;
+    return `<div class="row"><b>GPUs</b>${list.map(chip).join("")}
+        <button class="btn sm" data-act="gpus-refresh" title="Ask every GPU again"${farm.busy ? " disabled" : ""}>Refresh</button>
+        ${farm.busy ? '<span class="dim small">Checking...</span>' : ""}<span class="sp"></span>
+        <span class="seg" role="group" aria-label="Which GPUs make the shots">${side("all", "All GPUs", "Render and upscale share the shots between the GPUs")}${side("this", "Only this one", "Only this ComfyUI renders and upscales")}</span></div>
+      ${list.filter((g) => g.state !== "ready" && g.why).map((g) => `<p class="small why ${g.state === "out" ? "warn" : "dim"}">${esc(g.name)}: ${esc(g.why)}</p>`).join("")}`;
+  }
   function renderView() {
     if (!shots().length) return emptyView("There is nothing to render yet.", "go:song", "Open Song");
     const count = (name) => shots().filter((s) => status(s.id) === name).length;
     const left = todo().length, changed = left + count("look"), ready = shots().length - left;
     const last = data.progress?.last_error;
     const gate = approved() ? "" : " disabled";
+    // a shared upscale marks its shots too
+    const making = job?.kind === "render" || (job?.kind === "upscale" && job.shared) ? runs() : [];
     return `<div class="card">
         ${approved() ? "" : '<div class="row"><span class="warn">Approve the shot list first, then render.</span><button class="btn sm" data-act="go:approve">Go to Approve</button></div>'}
         <div class="row">
@@ -967,13 +1139,15 @@ function createPanel(node) {
           <button class="btn" data-act="render-changed"${gate || (!count("look") ? " disabled" : off())} title="Also renders shots whose prompt, models or pictures changed">${count("look") ? `Render ${many(changed, "shot")}, changed ones too` : "No changed shots"}</button>
           <button class="btn" data-act="upscale"${!ready ? " disabled" : off()} title="Upscales the finished shots with the Upscale settings">Upscale finished shots</button>
           <span class="sp"></span><span class="dim">${ready} of ${shots().length} rendered${estimate() ? ` · about ${estimate()} left` : ""}</span></div>
+        ${gpuRow()}
         ${jobBar(["render", "upscale"])}
         ${last && !job ? `<p class="warn">${number(last.shot) ? `Shot ${number(last.shot)} stopped the last run: ` : "The last run stopped: "}${esc(last.text)}</p>` : ""}
       </div>
       <div class="renders">${shots().map((s, i) => {
-        const st = status(s.id), words = shotWords(s), now = job?.kind === "render" && job.shot === s.id;
+        const st = status(s.id), words = shotWords(s), on = making.find((e) => e.shot === s.id), now = !!on;
         return `<div class="rshot${now ? " now" : ""}"><div class="row"><b>Shot ${i + 1}</b><span class="dim mono">${clock(s.start / FPS)}</span><span class="sp"></span>
-            <span class="chip ${now ? "look" : st}" title="${STATUS[st]?.[1] || ""}">${now ? "Rendering" : STATUS[st]?.[0] || esc(st)}</span></div>
+            <span class="chip ${now ? "look" : st}" title="${STATUS[st]?.[1] || ""}">${now ? (job.kind === "upscale" ? "Upscaling" : "Rendering") : STATUS[st]?.[0] || esc(st)}</span></div>
+          ${now && job.shared && on.gpu ? `<div class="who small" title="${esc(on.gpu)}">on ${esc(on.gpu)}</div>` : ""}
           <div class="words dim small" title="${esc(words)}">${esc(words || s.action || "no words")}</div>
           <div class="row"><button class="btn sm" data-goshot="${esc(s.id)}">Edit</button>
             <button class="btn sm" data-redo="${esc(s.id)}"${off()} title="${st === "missing" ? "Renders only this shot" : "Renders only this shot again with a new seed"}">${st === "missing" ? "Render" : "Redo"}</button></div></div>`;
@@ -1233,8 +1407,9 @@ function createPanel(node) {
       try { await call(`${BASE}/delete`, { id: projectId }); open(""); step = "song"; render(); } catch (e) { say("error", e.message); }
     },
     stop: stopJob,
-    "live-again": () => dropShot("again"),
-    "live-skip": () => dropShot("skip"),
+    "live-again": (button) => dropShot("again", button),
+    "live-skip": (button) => dropShot("skip", button),
+    "gpus-refresh": () => { if (!job) { fetchGpus(); render(); } },
     analyse: async () => {
       if (shots().length && !window.confirm("Analyse again? The shot list is made again. Shots whose times stay the same keep their video and ideas; other changes you made to shots are lost.")) return;
       step = "song"; render();
@@ -1300,7 +1475,8 @@ function createPanel(node) {
     const d = t.dataset;
     if (d.step) return go(d.step);
     if (d.act?.startsWith("go:")) return go(d.act.slice(3));
-    if (d.act) { e.stopPropagation(); return void ACTS[d.act]?.(); }
+    if (d.act) { e.stopPropagation(); return void ACTS[d.act]?.(t); }
+    if (d.pick) return choosePick(d.pick);
     if (d.open) return void (mayLeave() && open(d.open));
     if (d.shot) { shotId = d.shot; return render(); }
     if (d.goshot) { shotId = d.goshot; return go("shots"); }

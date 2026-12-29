@@ -351,7 +351,8 @@ def _weight_stamp(folder, name):
     """The fingerprint of the file the loader would use, made without
     opening it. None when it cannot be found."""
     try:
-        path = folder_paths.get_full_path(folder, name)
+        path = clip_record.either_name(
+            name, lambda n: folder_paths.get_full_path(folder, n))[1]
         return clip_record.weight_stamp(path) if path else None
     except (AttributeError, KeyError, OSError):
         return None
@@ -1097,8 +1098,9 @@ def _model_for_clip(model, record, lora_source, index):
     # clip's, at the clip's strengths, it is used as it is: stripping and
     # applying them again would re-patch the whole model for nothing.
     carried = getattr(model, "h3mc_loras", None)
-    if carried is not None and carried == [(e["name"], float(e["strength"]))
-                                           for e in record["loras"]]:
+    if carried is not None and clip_record.same_names(
+            carried, [(e["name"], float(e["strength"]))
+                      for e in record["loras"]]):
         _LOG.info("%s: %s: the model already carries the clip's LoRAs",
                   PREFIX, label)
         return model
@@ -2028,7 +2030,14 @@ class MiniMaxH3ChainUpscale:
             lora_source=clip_record.FROM_CLIP, run_upscale=False,
             joins=plan.CHAINED, save_copies=False, model=None, conditioning=None,
             audio_vae=None, soundtrack=None, latent_path=None,
-            sharpen=0.0, clip_sound=None, unique_id=None, graph=None):
+            sharpen=0.0, clip_sound=None, unique_id=None, graph=None,
+            reuse_latent=False):
+        # reuse_latent is for a caller that knows the saved upscale was made
+        # with these very settings (H3 Music Video, for a clip another PC
+        # upscaled). Not a node input. The settings hold a fingerprint of the
+        # loaded model, which can differ between two PCs with the same files,
+        # so then only the source clip and the clip before it are compared.
+        #
         # clip_sound is for callers that know the clip's own audio track
         # (Nexus): (sound (2, samples), sample rate, label) for the whole
         # clip, used in its video instead of decoding the chain audio. Not a
@@ -2166,8 +2175,10 @@ class MiniMaxH3ChainUpscale:
 
         os.makedirs(root, exist_ok=True)
         record_path, record = _chain_record(root, low)
-        make_thumbs(vae, root, found, n, lambda stage: _report(
-            unique_id, index, n, stage))
+        if plan.SKIP_DIRS[1] not in _chain_id(low).split("/"):
+            # nobody looks at a clip made for another ComfyUI here
+            make_thumbs(vae, root, found, n, lambda stage: _report(
+                unique_id, index, n, stage))
         seed = int(record["seed"])
 
         if make_movie:
@@ -2286,7 +2297,9 @@ class MiniMaxH3ChainUpscale:
 
         with _SOURCE_LOCK:
             manifest = plan.read_json(manifest_path)
-            reuse = plan.latent_valid(manifest, settings, source, previous) \
+            reuse = plan.latent_valid(
+                manifest, manifest.get("settings") if reuse_latent
+                else settings, source, previous) \
                 and os.path.isfile(latent_path)
             if not reuse:
                 os.makedirs(plan.clip_dir(root, index), exist_ok=True)

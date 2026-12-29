@@ -8,6 +8,25 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.4.0 - 2026-12-28
+
+Requires ComfyUI 0.34.0 or newer. With no worker switched on, everything works
+as before.
+
+**New in H3 Music Video: render and upscale on several graphics cards at once**,
+with [speedyrulz/ComfyUI-Distributed](https://github.com/speedyrulz/ComfyUI-Distributed)
+on this PC. Workers can be a second card here, another computer or a cloud GPU.
+See "Several GPUs at once" in the README.
+
+- Shots that cut to a new picture run side by side. A shot that carries on from
+  another waits until that one is saved.
+- The Render step shows every GPU and why one cannot be used, and has an **All
+  GPUs** / **Only this one** switch.
+- While a job runs, each shot being made has its own live card, with **Try a new
+  seed** and **Skip this shot**, and its tile says which GPU makes it.
+- Workers need this same version of the pack and the same models. Your song,
+  pictures and clips are copied to them as needed.
+
 ## 1.3.0 - 2026-12-28
 
 Requires ComfyUI 0.34.0 or newer. The panel works as before.
