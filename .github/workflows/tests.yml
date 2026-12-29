@@ -1,0 +1,76 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject.toml asks for Python 3.10 or later.
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # .claude/hooks/cloud-setup.mjs installs the same packages.
+      - name: Install CPU-only test packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy scipy pillow av aiohttp safetensors
+      - name: Run the tests
+        run: python tests/run_all.py
+
+  comfyui:
+    # The tests skipped above, because they load a real ComfyUI and KJNodes.
+    # They run on the CPU, with no models.
+    name: Real ComfyUI ${{ matrix.comfyui }} (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # ComfyUI master moves daily: report a break there without blocking a PR.
+    continue-on-error: ${{ matrix.comfyui == 'master' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - comfyui: v0.50.0
+            kjnodes: 01cec8f4519e35fdbd4f3e40c8e72bcf3fe692db
+          - comfyui: master
+            kjnodes: main
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: comfyanonymous/ComfyUI
+          ref: ${{ matrix.comfyui }}
+          path: comfyui-core
+      - uses: actions/checkout@v4
+        with:
+          repository: kijai/ComfyUI-KJNodes
+          ref: ${{ matrix.kjnodes }}
+          path: comfyui-core/custom_nodes/ComfyUI-KJNodes
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ComfyUI on the CPU
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install -r comfyui-core/requirements.txt -r comfyui-core/custom_nodes/ComfyUI-KJNodes/requirements.txt
+      - name: Run the tests that need ComfyUI
+        run: python tests/run_all.py --comfyui comfyui-core --no-skips disk_torch mv_preview
