@@ -93,6 +93,7 @@ def main():
           and plan["shots"] == [] and plan["stem"]["source"] == "none"
           and plan["settings"]["pace"] == "medium"
           and plan["settings"]["lr_refine"] is True
+          and plan["settings"]["gpu_models"] == {}
           and M.markers(plan) == (0, 240))
     check("load returns it", P.load(pid) == plan)
     long = P.create("My Song \u00e9!.wav", "\u6b4c " * 80)
@@ -137,6 +138,7 @@ def main():
     q = P.load(pid)
     q["settings"]["steps"] = 30
     q["settings"]["seed"] = 5
+    q["settings"]["gpu_models"] = {"0": {"model_file": "q4.safetensors"}}
     q["name"] = "Other"
     s = P.save(q, 2)
     check("a save that changes nothing rendered carries the approval over",

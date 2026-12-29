@@ -297,6 +297,8 @@ def stage_keys(s, cfg, cond, weights, plugins, track=None):
     mods = []
     if s["mode"] == reg.MODE_REF:
         mods = [(row, refs.refmod_stamp(row["name"])) for row in s["refmods"]]
+    # where the encoder and VAEs are loaded changes nothing that is made
+    cfg = {k: v for k, v in cfg.items() if k not in vram.GPU_KEYS}
     main = _key("main", cond, cfg, weights, mods, s["seed"], s["steps"],
                 s["sampler"], s["sigmas"] or s["scheduler"], s["hold"], s["sound"],
                 s["release"], s["geiru"], s["dense_after"], slots, plugins,

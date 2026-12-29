@@ -39,6 +39,7 @@ from . import nexus_registry as reg
 from . import nexus_song as tracks
 from . import nexus_view as view
 from . import upscale_plan as plan_of
+from . import vram
 
 log = logging.getLogger("h3_motion_context")
 
@@ -299,10 +300,12 @@ def own_name(name):
 
 def known(st):
     """The part of a state that goes to a worker. Not the memory setting,
-    since every PC reads its own card, and no names of files or folders:
+    since every PC reads its own card, nor which card holds the encoder and
+    VAEs, since a worker loads them on its own, and no names of files or folders:
     those are chosen on the worker."""
     from . import mv_render
-    keys = set(mv_render.CLIP_KEYS + mv_render.UPSCALE_KEYS) - {"memory"} | {
+    keys = set(mv_render.CLIP_KEYS + mv_render.UPSCALE_KEYS) \
+        - {"memory", *vram.GPU_KEYS} | {
         "mode", "user_prompt", "seed", "frames", "clip_index", "song_start",
         "song_end", "song_sync"}
     return {k: copy.deepcopy(v) for k, v in st.items() if k in keys}
@@ -586,7 +589,17 @@ def hello():
     busy = [i for i in running + waiting if not any(_holds(i, k)
                                                     for k in over)]
     return {"protocol": PROTOCOL, "version": VERSION, "instance": INSTANCE,
-            "preview": mv_preview.available(), "queue": len(busy)}
+            "preview": mv_preview.available(), "queue": len(busy),
+            # the card this ComfyUI renders on, so a master whose encoder or
+            # VAEs are on that very card leaves it out
+            "card": vram.main_card()}
+
+
+def models():
+    """What this PC's own panel offers as video model and text encoder."""
+    from .routes_nexus import model_lists
+    got = model_lists()
+    return {"models": got["diffusion"] + got["gguf"], "clips": got["clip"]}
 
 
 def _holds(item, jid):
@@ -709,6 +722,9 @@ def register(routes, prefix, off):
     async def _hello(request):
         return await off(hello)
 
+    async def _models(request):
+        return await off(models)
+
     async def _check(request):
         return await off(check, await body(request))
 
@@ -746,7 +762,8 @@ def register(routes, prefix, off):
         return await off(forget, (await body(request)).get("id"))
 
     for method, name, work in (
-            ("get", "hello", _hello), ("post", "check", _check),
+            ("get", "hello", _hello), ("get", "models", _models),
+            ("post", "check", _check),
             ("post", "blobs/have", _have), ("post", "blob", _add),
             ("get", "job", _job), ("get", "file", _piece),
             ("post", "drop", _drop), ("post", "forget", _forget)):

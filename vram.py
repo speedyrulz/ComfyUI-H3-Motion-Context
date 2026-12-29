@@ -16,12 +16,166 @@ them (no Dynamic VRAM) both helpers do exactly what the code did before.
 Torch-free.
 """
 
+import contextlib
 import logging
 
 _LOG = logging.getLogger("h3_motion_context")
 
 FREE_ALL = 1e30       # more than any model holds: free_memory frees it all
 UNLOAD_ALL = 1e32     # the same, for a model's own partially_unload
+
+
+# ---------------------------------------------------------------------------
+# a second graphics card, for the text encoder and the VAEs
+# ---------------------------------------------------------------------------
+
+# The panel's two settings. "" is the main card; otherwise the card's UUID as
+# text. Never its number: numbers change with ComfyUI's start flags.
+GPU_KEYS = ("text_encoder_gpu", "vae_gpu")
+MAIN = 0              # ComfyUI's main card is the first one it sees. Not the
+                      # current device: that is another one inside on_card
+_CARDS = [None]       # read once: the cards do not change while ComfyUI runs
+_UNKNOWN = set()      # saved cards that are not there, each said once
+
+
+def _scan():
+    """[{"id", "name", "gb", "main", "index"}] of the cards ComfyUI sees, []
+    on the CPU or when they cannot be read."""
+    if _CARDS[0] is not None:
+        return _CARDS[0]
+    try:
+        try:
+            import comfy.model_management as mm
+        except ImportError:
+            mm = None
+        cpu = getattr(mm, "cpu_mode", None)
+        if callable(cpu) and cpu():
+            return []
+        import torch
+        if not torch.cuda.is_available():
+            return []
+        main = MAIN
+        found = []
+        for i in range(torch.cuda.device_count()):
+            p = torch.cuda.get_device_properties(i)
+            found.append({"id": str(p.uuid), "name": str(p.name),
+                          "gb": round(p.total_memory / GB, 1),
+                          "main": i == main, "index": i})
+    except Exception:
+        return []
+    _CARDS[0] = found
+    return found
+
+
+def cards():
+    """The cards for the panels: [{"id", "name", "gb", "main"}]."""
+    return [{k: c[k] for k in ("id", "name", "gb", "main")} for c in _scan()]
+
+
+def main_card():
+    """The UUID of the main card, or "" when there is none."""
+    return next((c["id"] for c in _scan() if c["main"]), "")
+
+
+def chosen(value):
+    """The card a saved setting stands for, or None: the main card. Unset,
+    malformed, the main card's own and a card that is not there all mean the
+    main card; a card that is not there is logged once."""
+    if not isinstance(value, str) or not value:
+        return None
+    for c in _scan():
+        if c["id"] == value:
+            return None if c["main"] else c
+    if value not in _UNKNOWN:
+        _UNKNOWN.add(value)
+        _LOG.warning("[H3 MC] The saved graphics card %s is not found; the "
+                     "main card is used.", value[:80])
+    return None
+
+
+def card_device(card):
+    import torch
+    return torch.device("cuda", card["index"])
+
+
+def elsewhere(device):
+    """Whether this device is a graphics card other than the main one."""
+    index = getattr(device, "index", None)
+    if index is None or getattr(device, "type", None) in ("cpu", "mps"):
+        return False
+    return index != MAIN
+
+
+@contextlib.contextmanager
+def on_card(mm, device):
+    """ComfyUI's cuda_device_context, when this ComfyUI has it."""
+    context = getattr(mm, "cuda_device_context", None)
+    if not callable(context):
+        yield
+        return
+    with context(device):
+        yield
+
+
+def unload_from(patcher):
+    """Unload this model and every copy of it from its own card, when that
+    is not the main one. unload_now only reaches the main card. Call it while
+    the model is still alive."""
+    device = getattr(patcher, "load_device", None)
+    if not elsewhere(device):
+        return
+    try:
+        import comfy.model_management as mm
+        base = getattr(patcher, "clone_base_uuid", None)
+
+        def same(entry):
+            m = getattr(entry, "model", None)
+            return m is not None and (m is patcher or (
+                base is not None
+                and getattr(m, "clone_base_uuid", None) == base))
+        loaded = list(getattr(mm, "current_loaded_models", None) or [])
+        if not any(same(e) for e in loaded):
+            return
+        with on_card(mm, device):
+            mm.free_memory(FREE_ALL, device,
+                           keep_loaded=[e for e in loaded if not same(e)])
+            mm.soft_empty_cache()
+    except Exception as e:
+        _LOG.warning("[H3 MC] Could not unload a model from the second "
+                     "graphics card (%s).", e)
+
+
+def unload_main_card():
+    """mm.unload_all_models(), except that models on another card stay
+    there: freeing the main card is no reason to drop the text encoder or
+    the VAEs that were put on a second one."""
+    import comfy.model_management as mm
+    loaded = getattr(mm, "current_loaded_models", None) or []
+    if any(elsewhere(getattr(e, "device", None)) for e in loaded):
+        mm.free_memory(FREE_ALL, mm.get_torch_device())
+    else:
+        mm.unload_all_models()
+
+
+def empty_caches():
+    """Hand back the cached memory of every card. soft_empty_cache only
+    reaches the current one."""
+    try:
+        import comfy.model_management as mm
+        mm.soft_empty_cache()
+    except Exception:
+        return
+    for c in _scan():
+        if c["main"]:
+            continue
+        try:
+            import torch
+            # a card nothing was put on is not woken up for this
+            if torch.cuda.memory_reserved(c["index"]):
+                with on_card(mm, card_device(c)):
+                    mm.soft_empty_cache()
+        except Exception:
+            pass
 
 
 def _dynamic(model):
@@ -63,7 +217,8 @@ def free_vram_keep_ram():
             dead = bool(lm.is_dead())
         except Exception:
             dead = False
-        if m is None or dead or not _dynamic(m):
+        if m is None or dead or not _dynamic(m) \
+                or elsewhere(getattr(lm, "device", None)):
             continue
         if _vram_only(m):
             keep.append(lm)
@@ -310,7 +465,8 @@ def aimdo_text():
 
 
 def free_all(why=""):
-    """Unload every model, from the graphics card and from RAM, before a
+    """Unload every model, from the graphics card and from RAM (models on a
+    second card stay there), before a
     step that needs the whole machine: the decode and 48 fps. Keeping RAM
     copies left too little RAM and VRAM there, and those steps ran many
     times slower; loading the models again for the next clip costs
@@ -325,7 +481,7 @@ def free_all(why=""):
     import comfy.model_management as mm
     before = memory_text()
     orphans = _orphans()
-    mm.unload_all_models()
+    unload_main_card()
     did = ["models unloaded"]
     graph = _release_compiler_graph(mm)
     if graph:

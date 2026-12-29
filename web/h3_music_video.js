@@ -50,6 +50,7 @@ const SOUND = [["auto", "Automatic"], ["vocals", "The vocals"], ["mix", "The who
   ["silence", "Silence"], ["free", "Its own sound (not locked)"]];
 const DEFAULTS = {
   source_type: "diffusion", model_file: "", clip_file: "", vae_file: "", vae_audio_file: "", loras: [],
+  text_encoder_gpu: "", vae_gpu: "", gpu_models: {},
   patches: {}, width: 864, height: 480, steps: 20, sampler_name: "res_multistep", scheduler: "simple",
   seed: 0, context_length: 22, geiru_drop: false, dense_after: 12, lr_refine: true, lr_start_noise: 63,
   lr_refine_steps: 4, memory: "auto", upscale_model: "", scale: "2x", custom_scale: 2, frame_rate: "24",
@@ -57,7 +58,7 @@ const DEFAULTS = {
   crf: 14, encoder_speed: "slow", keep_frames: true, sharpen: false, sharpen_amount: 0.35,
   min_frames: 124, max_frames: 192, pace: "medium", cutaways: true, use_llm: false,
 };
-const OWN_ONLY = ["min_frames", "max_frames", "pace", "cutaways", "use_llm"];
+const OWN_ONLY = ["min_frames", "max_frames", "pace", "cutaways", "use_llm", "gpu_models"];
 const FIXED = ["width", "height", "context_length", "geiru_drop"];
 const MODEL_KEYS = ["model_file", "clip_file", "vae_file", "vae_audio_file"];
 
@@ -386,9 +387,9 @@ function createPanel(node) {
     try { localStorage.setItem(GPU_KEY, value); } catch { /* private window */ }
     render();
   }
-  // asked once each time the Render step is opened, never while a job runs
+  // asked once each time the Render step or the settings are opened, never while a job runs
   function checkGpus() {
-    const want = !removed && step === "render" && !job && plan() ? projectId : "";
+    const want = !removed && ["render", "settings"].includes(step) && !job && plan() ? `${step}|${projectId}` : "";
     if (want === farm.for) return;
     farm.for = want;
     if (want) fetchGpus();
@@ -882,6 +883,62 @@ function createPanel(node) {
   const check = (key, title, sub, disabled = writing()) => `<label class="check"><input type="checkbox" data-set="${key}"${settings()[key] ? " checked" : ""}${disabled}>
     <span><b>${title}</b>${sub ? `<small>${sub}</small>` : ""}</span></label>`;
 
+  // Which card holds the text encoder and the VAEs. spec.cards: the cards
+  // ComfyUI sees; a saved one that is not there stays chosen
+  function cardFields(spec) {
+    const cards = spec.cards;
+    if (!Array.isArray(cards)) return "";
+    const s = settings();
+    const found = (id) => cards.find((c) => c.id === id);
+    const lost = (key) => s[key] && !found(s[key]);
+    const text = (c) => `${c.name}, ${Math.round(c.gb)} GB${cards.filter((o) => o.name === c.name).length > 1 ? ` (…${String(c.id).slice(-4)})` : ""}`;
+    const note = (label) => `<p class="warn small">${label}: not found; the main card is used.</p>`;
+    const names = { text_encoder_gpu: "Text encoder on", vae_gpu: "VAEs on" };
+    if (cards.length < 2) {
+      const gone = Object.keys(names).filter(lost).map((k) => note(names[k])).join("");
+      return (cards.length || gone ? '<span class="dim small">Start ComfyUI so that it sees both graphics cards to put the text encoder or VAEs on the second one. See the README.</span>' : "") + gone;
+    }
+    const main = cards.find((c) => c.main);
+    const field = (key, extra) => {
+      const value = lost(key) ? String(s[key]) : found(s[key]) && !found(s[key]).main ? s[key] : "";
+      const opts = [["", main ? `Main card (${text(main)})` : "Main card"],
+        ...cards.filter((c) => !c.main).map((c) => [c.id, text(c)]),
+        ...(lost(key) ? [[s[key], "Saved card (not found)"]] : [])];
+      return `<label class="field"><span>${names[key]}</span><select data-set="${key}"${writing()}>${opts.map(([v, l]) =>
+        `<option value="${esc(v)}"${String(v) === value ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></label>${
+        extra}${lost(key) ? note(names[key]) : ""}`;
+    };
+    const gguf = String(s.clip_file || "").toLowerCase().endsWith(".gguf")
+      ? '<span class="dim small">A GGUF text encoder stays on the main card.</span>' : "";
+    return field("text_encoder_gpu", gguf) + field("vae_gpu", "");
+  }
+
+  // A video model and a text encoder of its own for each worker: another
+  // quant for a smaller card. Names and lists come from other computers.
+  const ownFiles = (id) => {
+    const every = settings().gpu_models || {};
+    return Object.hasOwn(every, id) ? every[id] || {} : {};
+  };
+  function gpuModels() {
+    // the rows without lists are this PC and what Distributed itself reports
+    const got = farm.project === projectId ? farm.answer?.gpus || [] : [];
+    const workers = got.filter((g) => Array.isArray(g.models) && Array.isArray(g.clips))
+      .filter((g) => g.state !== "offline" || Object.keys(ownFiles(g.id)).length);
+    if (!workers.length) return "";
+    const s = settings();
+    const field = (g, key, label, names) => {
+      const value = ownFiles(g.id)[key] || "";
+      const answered = g.models.length || g.clips.length;     // else nobody knows whether it is there
+      const opts = [["", `Same as this PC (${leaf(s[key]) || "none picked"})`], ...names.map((n) => [n, n]),
+        ...(value && !names.includes(value) ? [[value, answered ? `${value} (not found)` : value]] : [])];
+      return `<label class="field"><span>${label}</span><select data-own="${key}" data-worker="${esc(g.id)}"${writing()}>${opts.map(([v, l]) =>
+        `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></label>`;
+    };
+    return `${workers.map((g) => `<div class="stack" data-gpumodels><b class="why">${esc(g.name)}</b><div class="grid2">${
+      field(g, "model_file", "Video model", g.models)}${field(g, "clip_file", "Text encoder", g.clips)}</div></div>`).join("")}
+      <span class="dim small">Use another quant of the same model. A different finetune would make shots look different.</span>`;
+  }
+
   // ---- Settings ----
   function select(key, label, options, tip = "", disabled = writing()) {
     const value = String(settings()[key] ?? "");
@@ -908,6 +965,8 @@ function createPanel(node) {
         ${select("clip_file", "Text encoder", pick(lists.clip))}
         ${select("vae_file", "Video VAE", pick(lists.vae))}
         ${select("vae_audio_file", "Audio VAE", pick(lists.vae))}
+        ${cardFields(spec)}
+        ${gpuModels()}
         <span class="dim small">LoRAs</span>
         ${(s.loras || []).map((l, i) => `<div class="row" style="flex-wrap:nowrap"><select data-lora="${i}" aria-label="LoRA"${writing()}>${pick(lists.loras).concat(
           l.name && !(lists.loras || []).includes(l.name) ? [[l.name, `${l.name} (not found)`]] : []).map((o) => {
@@ -1524,6 +1583,17 @@ function createPanel(node) {
       if (["context_length", "min_frames", "max_frames"].includes(d.set)) v = Number(v);
       el.blur();
       return void patch(() => ({ settings: { [d.set]: v } }));
+    }
+    if (d.own) {
+      const id = d.worker, v = el.value;
+      el.blur();
+      return void patch(() => {
+        const files = { ...ownFiles(id), [d.own]: v };
+        if (!v) delete files[d.own];
+        // the whole setting is sent, with the workers that are not listed now
+        const every = Object.entries(settings().gpu_models || {}).filter(([k]) => k !== id);
+        return { settings: { gpu_models: Object.fromEntries(Object.keys(files).length ? [...every, [id, files]] : every) } };
+      });
     }
     if (d.ptoggle) {
       const on = el.checked, specs = lists.spec?.model_patches || [];

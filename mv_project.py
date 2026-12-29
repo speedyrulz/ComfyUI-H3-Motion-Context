@@ -46,6 +46,10 @@ DEFAULT_SETTINGS = {
     # Nexus's own execState keys
     "source_type": reg.SOURCE_DIFFUSION, "model_file": "", "clip_file": "",
     "vae_file": "", "vae_audio_file": "", "loras": [], "patches": {},
+    # "" is the main card, otherwise a second card's UUID
+    "text_encoder_gpu": "", "vae_gpu": "",
+    # {worker id: {"model_file", "clip_file"}}: what a worker uses instead
+    "gpu_models": {},
     "width": reg.DEFAULTS["width"], "height": reg.DEFAULTS["height"],
     "steps": reg.SAMPLING["steps"], "sampler_name": reg.SAMPLING["sampler"],
     "scheduler": reg.SAMPLING["scheduler"], "seed": 0,

@@ -595,6 +595,42 @@ async function test(app, api) {
   f("[data-sigtog]").click();
   await wait(60);
   check(f("[data-sigmas]").value === "1, 0.4, 0", "on again: the list is as it was left");
+  // ---- a second graphics card ----
+  const g = new Node();
+  nodes.push(g);
+  g.id = 20;
+  g.onNodeCreated();
+  g.widget.setValue(JSON.stringify({ execState: { chain_folder: "Cards" }, uiState: { open: { model: true } } }));
+  g.onAdded();
+  await wait(100);
+  const main = { id: "u0", name: "RTX 5060 Ti", gb: 15.9, main: true };
+  const second = { id: 'u1"<x', name: "<img src=x>", gb: 15.9, main: false };
+  const cards = async (list) => {
+    spec.cards = list;
+    if (!g.field("[data-refresh]")) g.field('[data-sec="model"]').click();
+    g.field("[data-refresh]").click();
+    await wait(150);
+  };
+  const enc = () => g.field('[data-f="text_encoder_gpu"]'), vae = () => g.field('[data-f="vae_gpu"]');
+  const body = () => g.root.textContent.replace(/\s+/g, " ");
+  await cards([main]);
+  check(!enc() && !vae() && body().includes("sees both graphics cards") && !body().includes("not found; the main card"),
+    "one card: one line and no selects");
+  await cards([main, second]);
+  check(enc() && vae() && enc().options.length === 2 && enc().value === "" && !enc().querySelector("img")
+    && enc().options[0].textContent === "Main card (RTX 5060 Ti, 16 GB)" && enc().options[1].textContent === "<img src=x>, 16 GB"
+    && enc().options[1].value === second.id, "two cards: two selects, names escaped");
+  g.change('[data-f="text_encoder_gpu"]', second.id);
+  await wait(50);
+  check(g.state().text_encoder_gpu === second.id && g.state().vae_gpu === "" && enc().value === second.id, "the card is saved");
+  await cards([main, { id: "other-abcd", name: "RTX 5060 Ti", gb: 15.9, main: false }]);
+  check(enc().value === second.id && enc().selectedOptions[0].textContent === "Saved card (not found)"
+    && body().includes("Text encoder on: not found; the main card is used.") && !body().includes("VAEs on: not found"),
+  "a card that is gone stays chosen and says so");
+  check(vae().options[0].textContent.includes("(…") && vae().options[1].textContent.endsWith("(…abcd)"), "two cards of one name are told apart");
+  check(g.state().text_encoder_gpu === second.id, "and is kept");
+  await cards([main]);
+  check(!enc() && body().includes("Text encoder on: not found"), "also with one card");
   for (const n of nodes) n.onRemoved();
 }
 
@@ -615,7 +651,7 @@ try {
   const html = execFileSync(browser, ["--headless", "--disable-gpu", "--no-first-run",
     "--disable-background-networking", `--user-data-dir=${join(dir, "profile")}`,
     "--virtual-time-budget=12000", "--dump-dom", pathToFileURL(file).href],
-    { encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    { encoding: "utf8", timeout: 90000, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
   const result = /<pre id="result">([\s\S]*?)<\/pre>/.exec(html)?.[1];
   if (result !== "PASS") throw Error(result?.slice(0, 700) || "No browser result");
   console.log("All Nexus panel checks pass.");

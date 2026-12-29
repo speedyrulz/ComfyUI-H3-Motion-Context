@@ -622,6 +622,36 @@ def stem_checks():
           and gone["name"] == "", gone)
 
 
+def gpu_model_checks():
+    """What a worker uses instead of the project's models."""
+    import mvnode_pkg.routes_mv as R
+
+    def put(value, **old):
+        return R.apply_patch({"settings": old}, {"settings": {
+            "gpu_models": value}})["settings"]
+    fine = {"w-1": {"model_file": "sub/q4.gguf", "clip_file": "te.gguf"},
+            "0": {"clip_file": "te.gguf"}}
+    check("the models of single workers are kept as they are",
+          put(fine) == {"gpu_models": fine}, put(fine))
+    got = put({"a": {"model_file": " q4.gguf ", "vae_file": "v", "x": 1},
+               "b": {"model_file": "", "clip_file": None}, "c": {}}, steps=8)
+    check("what is not known or empty is dropped",
+          got == {"gpu_models": {"a": {"model_file": "q4.gguf"}},
+                  "steps": 8}, got)
+    check("they can all be taken back", put({}, gpu_models=fine)
+          == {"gpu_models": {}})
+    check("another setting leaves them alone", R.apply_patch(
+        {"settings": {"gpu_models": fine}}, {"settings": {"steps": 9}})[
+            "settings"] == {"gpu_models": fine, "steps": 9})
+    for bad in ([], "x", None, {"a": "q4.gguf"}, {"a": ["q4.gguf"]},
+                {"a": {"model_file": 5}}, {"a": {"model_file": ["x"]}},
+                {"a": {"model_file": "x" * 401}}, {"a": {"clip_file": "x\n"}},
+                {"": {}}, {" ": {}}, {"x" * 201: {}}, {"a\x00": {}},
+                {str(k): {"clip_file": "x"} for k in range(65)}):
+        check("refused: %s" % repr(bad)[:50], "wrong shape" in str(
+            raises(lambda: put(bad), ValueError)))
+
+
 async def route_checks():
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -639,7 +669,8 @@ async def route_checks():
         "POST delete", "POST drop", "POST save", "POST edit", "POST rebuild",
         "POST downbeat", "POST approve", "GET gpus",
         # for the Music Video of another ComfyUI
-        "GET hello", "POST check", "POST have", "POST blob", "GET job",
+        "GET hello", "GET models", "POST check", "POST have", "POST blob",
+        "GET job",
         "GET file", "POST drop", "POST forget"]), paths)
 
     app = web.Application()
@@ -871,6 +902,7 @@ if __name__ == "__main__":
         node_checks()
         lock_checks()
         stem_checks()
+        gpu_model_checks()
         asyncio.run(route_checks())
     finally:
         shutil.rmtree(WORK, ignore_errors=True)

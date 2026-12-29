@@ -521,8 +521,11 @@ def _decode_video_to_disk(vae, video, frames_dir, trim_frames, lead=None):
 
     noncausal = getattr(model, "noncausal", False)
     chunk_tokens = model.tokens_chunk_size + model.token_overlap
-    vae.prepare_decode(tuple(latent.shape) if noncausal
-                       else (1, 24, chunk_tokens, 16, 64))
+    # a VAE on a second card is loaded with that card current
+    from .vram import on_card
+    with on_card(mm, vae.device):
+        vae.prepare_decode(tuple(latent.shape) if noncausal
+                           else (1, 24, chunk_tokens, 16, 64))
     mean = model.latents_mean.view(1, -1, 1, 1, 1).to(
         device="cpu", dtype=torch.float32)
     std = model.latents_std.view(1, -1, 1, 1, 1).to(

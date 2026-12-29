@@ -37,6 +37,7 @@ import logging
 import os
 
 from . import nexus_registry as reg
+from . import vram
 from .nexus_bridge import first, has_node, node_class
 
 log = logging.getLogger("h3_motion_context")
@@ -91,6 +92,10 @@ def adapt(st):
         "audio_vae": (st.get("vae_audio_file") or "").strip(),
         "loras": loras,
         "patches": dict(st.get("patches") or {}),
+        # which card (vram.GPU_KEYS): a choice of where to load, never part
+        # of what a clip is made from
+        **{k: st.get(k).strip() if isinstance(st.get(k), str) else ""
+           for k in vram.GPU_KEYS},
     }
 
 
@@ -154,6 +159,35 @@ def _file_key(name, resolve):
 
 def _vae_keys(cfg):
     return {p: _file_key(cfg[p], _vae_path) for p in ("vae", "audio_vae")}
+
+
+def clip_card(cfg):
+    """The card the text encoder is loaded on, or None: the main card. A
+    GGUF text encoder is loaded by another pack's node, which takes none."""
+    card = vram.chosen(cfg.get("text_encoder_gpu"))
+    if card and (cfg.get("clip") or "").lower().endswith(".gguf"):
+        note = ("[Nexus] A GGUF text encoder cannot be put on another card; "
+                "it stays on the main card.")
+        if note not in _SAID:
+            _SAID.add(note)
+            log.info(note)
+        return None
+    return card
+
+
+def vae_card(cfg):
+    """The card both VAEs are loaded on, or None: the main card."""
+    return vram.chosen(cfg.get("vae_gpu"))
+
+
+def _placed(key, card):
+    """A loaded file's key, with its card when that is not the main one."""
+    return key if key is None or card is None else _key(key, card["id"])
+
+
+def _vae_wants(cfg, files):
+    card = vae_card(cfg)
+    return {p: _placed(files[p], card) for p in ("vae", "audio_vae")}
 
 
 def file_keys(cfg):
@@ -257,32 +291,38 @@ def load_clip(cfg):
     if kind is None:
         raise RuntimeError("[Nexus] This ComfyUI has no MiniMax text "
                            "encoder type. Update ComfyUI.")
+    card = clip_card(cfg)
+    # only said when another card is chosen: otherwise ComfyUI's own call
+    where = {} if card is None else {
+        "model_options": {"load_device": vram.card_device(card)}}
     return comfy.sd.load_clip(
         ckpt_paths=[path],
         embedding_directory=folder_paths.get_folder_paths("embeddings"),
-        clip_type=kind)
+        clip_type=kind, **where)
 
 
-def load_vae(f, label):
+def load_vae(f, label, card=None):
     import comfy.sd
     import comfy.utils
     path = _vae_path(f)
     if not path:
         raise FileNotFoundError("[Nexus] %s VAE not found: %s" % (label, f))
     sd, meta = comfy.utils.load_torch_file(path, return_metadata=True)
-    vae = comfy.sd.VAE(sd=sd, metadata=meta)
+    where = {} if card is None else {"device": vram.card_device(card)}
+    vae = comfy.sd.VAE(sd=sd, metadata=meta, **where)
     vae.throw_exception_if_invalid()
     return vae
 
 
 def part_keys(cfg, files=None):
     """What decides each loaded file: the diffusion model by its file and
-    kind, the others by their file."""
+    kind, the others by their file and, when it is not the main one, their
+    card."""
     if files is None:
         files = file_keys(cfg)
     return {"model": _key("model", cfg["source"], files["model"]),
-            "clip": files["clip"], "vae": files["vae"],
-            "audio_vae": files["audio_vae"]}
+            "clip": _placed(files["clip"], clip_card(cfg)),
+            **_vae_wants(cfg, files)}
 
 
 def load_raw(cfg, need_clip=True):
@@ -292,8 +332,8 @@ def load_raw(cfg, need_clip=True):
     return {
         "model": load_model(cfg),
         "clip": load_clip(cfg) if need_clip else None,
-        "vae": load_vae(cfg["vae"], "Video"),
-        "audio_vae": load_vae(cfg["audio_vae"], "Audio")
+        "vae": load_vae(cfg["vae"], "Video", vae_card(cfg)),
+        "audio_vae": load_vae(cfg["audio_vae"], "Audio", vae_card(cfg))
         if cfg["audio_vae"] else None,
     }
 
@@ -600,12 +640,13 @@ def _unload(model):
 
 
 def _fill_vaes(raw, cfg):
+    card = vae_card(cfg)
     if raw.get("vae") is None:
-        raw["vae"] = load_vae(cfg["vae"], "Video")
+        raw["vae"] = load_vae(cfg["vae"], "Video", card)
     if cfg["audio_vae"] == cfg["vae"]:
         raw["audio_vae"] = raw["vae"]
     elif raw.get("audio_vae") is None:
-        raw["audio_vae"] = load_vae(cfg["audio_vae"], "Audio") \
+        raw["audio_vae"] = load_vae(cfg["audio_vae"], "Audio", card) \
             if cfg["audio_vae"] else None
 
 
@@ -634,13 +675,30 @@ class ModelCache:
     def drop_work(self):
         self.drop_sample()
         if self.work is not None:
+            # a LoRA'd copy of a text encoder on another card: _unload only
+            # reaches the main one, and a copy dropped while loaded stays
+            clip = self.work[1] if isinstance(self.work, tuple) else None
+            if clip is not None and clip is not (self.raw or {}).get("clip"):
+                vram.unload_from(getattr(clip, "patcher", None))
             _unload(self.work[0] if isinstance(self.work, tuple) else self.work)
             self.work = None
             self.work_key = None
             gc.collect()
 
-    def clear(self):
+    def _let_go(self, parts):
+        """Unload, from their own card, parts on another card that are about
+        to be dropped."""
+        for part in parts:
+            obj = (self.raw or {}).get(part)
+            if obj is not None:
+                vram.unload_from(getattr(obj, "patcher", None))
+
+    def clear(self, keep=None):
+        """Drop the set. keep: parts that are going straight into the next
+        one, which stay where they are."""
         self.drop_work()
+        self._let_go(p for p in ("clip", "vae", "audio_vae")
+                     if (keep or {}).get(p) is None)
         self.raw = None
         self.raw_key = None
         self.part_keys = {}
@@ -658,10 +716,11 @@ class ModelCache:
         ever loaded. A VAE-only set counts as loaded for Free memory and
         clear() drops it just like a full set.
         """
-        want = _vae_keys(cfg)
+        want = _vae_wants(cfg, _vae_keys(cfg))
         keep = self._retained(want)
         if len(keep) != len(want):
             _check_vaes(cfg)
+            self._let_go([p for p in want if p not in keep])
             _fill_vaes(keep, cfg)
             if self.raw is None:
                 self.raw = {"model": None, "clip": None}
@@ -697,7 +756,7 @@ class ModelCache:
             # Each file is kept apart: changing a VAE or the text encoder
             # loads that file only, never the diffusion model again.
             raw = self._retained(want)
-            self.clear()          # what changed leaves memory before its new copy loads
+            self.clear(raw)       # what changed leaves memory before its new copy loads
             if raw.get("model") is None:
                 raw["model"] = load_model(cfg)
             if raw.get("clip") is None:
@@ -751,6 +810,7 @@ class ModelCache:
     def release_clip(self):
         """Let the text encoder go once this run's prompt is encoded."""
         if self.raw is not None and self.raw.get("clip") is not None:
+            self._let_go(("clip",))
             self.raw["clip"] = None
             if self.work is not None:
                 self.work = (self.work[0], None)
