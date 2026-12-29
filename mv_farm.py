@@ -526,7 +526,10 @@ def gpus(pid=None):
             why, hello = greet(client, seen, row["name"])
             if hello is None:
                 return
-            there = not why
+            if not why:     # beside the checks, which can take a while
+                threads.append(threading.Thread(
+                    target=lambda: row.update(_lists(client)), daemon=True))
+                threads[-1].start()
             why = why or taken(hello, cards)
             state = "out" if why else \
                 "busy" if hello.get("queue") else "ready"
@@ -539,8 +542,6 @@ def gpus(pid=None):
                 if bad:
                     why = "It cannot upscale: " + bad
             row.update(state=state, why=why)
-            if there:       # last: the state does not wait for the lists
-                row.update(_lists(client))
         except NoAnswer:
             pass
         except Exception as e:
@@ -558,7 +559,7 @@ def gpus(pid=None):
             daemon=True))
         threads[-1].start()
     end = time.monotonic() + ASK
-    for t in threads:
+    for t in threads:       # grows while it is gone through
         t.join(max(0.0, end - time.monotonic()))
     # copies: a thread that is late may still write in its row
     out += [dict(r) for r in rows]

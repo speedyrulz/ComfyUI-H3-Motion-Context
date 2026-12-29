@@ -1388,6 +1388,21 @@ def quant_checks(m, a, b):
                   row["state"] == "out" and word in row["why"]
                   and "q4.safetensors" in row["models"]
                   and "te.safetensors" in row["clips"], row)
+        # a slow worker: the lists are asked for beside the checks
+        m.project(TWO)
+        once, ask = m.F.Client.once, m.F.ASK
+
+        def slow(self, path, *args, **kw):
+            if path.endswith(("/check", "/models")):
+                time.sleep(1.2)
+            return once(self, path, *args, **kw)
+        m.F.Client.once, m.F.ASK = slow, 3.4
+        try:
+            row = m.F.gpus(m.id)["gpus"][1]
+        finally:
+            m.F.Client.once, m.F.ASK = once, ask
+        check("a slow worker that is ready also says which models it has",
+              row["state"] == "ready" and row["models"] and row["clips"], row)
         # the master has other files of these names
         for n in ("q4", "te"):
             with open(os.path.join(m.root, "models", n + ".safetensors"),
