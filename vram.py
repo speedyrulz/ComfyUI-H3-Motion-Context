@@ -248,6 +248,84 @@ def unload_now(model):
     mm.soft_empty_cache()
 
 
+# ---------------------------------------------------------------------------
+# "Clear the main card between steps" switched off
+# ---------------------------------------------------------------------------
+
+_KEEP = [False]       # set for one run by main_card_kept
+_HELD = []            # copies of a model that were left loaded (let_go)
+
+
+@contextlib.contextmanager
+def main_card_kept(on):
+    """While this lasts, and on is true, the pack unloads no model from the
+    main card between steps. ComfyUI still moves models out of the way by
+    itself when one that has to load needs the room."""
+    before, _KEEP[0] = _KEEP[0], bool(on)
+    try:
+        yield
+    finally:
+        _KEEP[0] = before
+
+
+def keeping():
+    return _KEEP[0]
+
+
+def let_go(model):
+    """A copy of a model is about to be dropped. Unloads it (unload_now), or,
+    with the clean-up switched off, leaves it on the card and holds on to the
+    loaded copies: ComfyUI hands the weights over to the next copy it loads,
+    which it can only do while the last one is still alive. Copies that are
+    no longer loaded are let go."""
+    loaded = None
+    if model is not None and _KEEP[0]:
+        try:
+            import comfy.model_management as mm
+            loaded = getattr(mm, "current_loaded_models", None)
+        except ImportError:
+            pass
+    if loaded is None:
+        unload_now(model)
+        forget_unloaded()
+        return
+    base = getattr(model, "clone_base_uuid", None)
+
+    def same(m):
+        if m is model or any(m is h for h in _HELD):
+            return True
+        if base is not None and getattr(m, "clone_base_uuid", None) == base:
+            return True
+        try:
+            return bool(m.is_clone(model))
+        except Exception:
+            return False
+    models = [getattr(e, "model", None) for e in list(loaded)]
+    _HELD[:] = [m for m in models if m is not None and same(m)]
+
+
+def forget_unloaded():
+    """Drop the held copies ComfyUI no longer has loaded."""
+    if not _HELD:
+        return
+    try:
+        import comfy.model_management as mm
+        loaded = [getattr(e, "model", None) for e in
+                  list(getattr(mm, "current_loaded_models", None) or [])]
+    except ImportError:
+        loaded = []
+    _HELD[:] = [h for h in _HELD if any(h is m for m in loaded)]
+
+
+def make_room(size):
+    """Ask ComfyUI for this many free bytes on the main card. It moves out
+    only as much as that takes, and nothing when there is room already."""
+    import comfy.model_management as mm
+    _release_compiler_graph(mm)
+    mm.soft_empty_cache()
+    mm.free_memory(size, mm.get_torch_device())
+
+
 def _orphans():
     """Names of loaded-model entries whose model copy is gone while its
     weights are still alive: ComfyUI cannot unload them."""
@@ -608,7 +686,18 @@ def memory_class():
 def clear_for(why):
     """Before the decode and 48 fps. 8 and 16: everything out of VRAM and
     RAM (free_all). 24 and 32: the graphics card only, RAM copies kept, so
-    the next step loads from RAM."""
+    the next step loads from RAM. With the clean-up switched off
+    (main_card_kept) no model is unloaded: only what is left over from the
+    last pass goes."""
+    if _KEEP[0]:
+        import comfy.model_management as mm
+        before = memory_text()
+        graph = _release_compiler_graph(mm)
+        mm.soft_empty_cache()
+        _LOG.info("[H3 MC] models left loaded for %s (clearing the main card "
+                  "is switched off)%s. Before: %s. After: %s", why,
+                  ": " + graph if graph else "", before, memory_text())
+        return
     cls = memory_class()
     if cls not in KEEP_RAM_CLASSES:
         free_all(why)

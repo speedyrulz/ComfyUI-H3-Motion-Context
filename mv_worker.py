@@ -301,11 +301,12 @@ def own_name(name):
 def known(st):
     """The part of a state that goes to a worker. Not the memory setting,
     since every PC reads its own card, nor which card holds the encoder and
-    VAEs, since a worker loads them on its own, and no names of files or folders:
+    VAEs or whether the main card is cleared between steps, since a worker
+    has everything on its one card, and no names of files or folders:
     those are chosen on the worker."""
     from . import mv_render
     keys = set(mv_render.CLIP_KEYS + mv_render.UPSCALE_KEYS) \
-        - {"memory", *vram.GPU_KEYS} | {
+        - {"memory", "clear_card", *vram.GPU_KEYS} | {
         "mode", "user_prompt", "seed", "frames", "clip_index", "song_start",
         "song_end", "song_sync"}
     return {k: copy.deepcopy(v) for k, v in st.items() if k in keys}

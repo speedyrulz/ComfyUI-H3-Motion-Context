@@ -831,7 +831,7 @@ def name_checks(folder):
           C.same_names([("a/b", 1.0)], [("a\\b", 1.0)])
           and not C.same_names([("a/b", 1.0)], [("a/b", 0.5)]))
     got = W.clean_state({"model_file": "a/b", "loras": [{"name": "a\\b"}],
-                         "memory": "32", "chain_folder": "x", "exe": 1,
+                         "memory": "32", "clear_card": False, "chain_folder": "x", "exe": 1,
                          "text_encoder_gpu": "uuid-b", "vae_gpu": "uuid-b"})
     check("only known settings are read, with this PC's own slash",
           got == {"model_file": W.own_name("a\\b"),

@@ -433,6 +433,11 @@ async function scenario() {
     await choose(enc(), gpu2.id);
     check("choosing a card saves only its key", JSON.stringify(posts("save").at(-1).body.patch) === JSON.stringify({ settings: { text_encoder_gpu: gpu2.id } })
       && enc().value === gpu2.id, posts("save").at(-1).body.patch);
+    const clear = () => $('[data-set="clear_card"]');
+    check("the clean-up between steps is on unless switched off", clear()?.checked === true);
+    await click('[data-set="clear_card"]');
+    await wait(200);
+    check("switching it off saves only its key", JSON.stringify(posts("save").at(-1).body.patch) === '{"settings":{"clear_card":false}}' && clear().checked === false, posts("save").at(-1).body.patch);
     await setCards([main, { id: "other-abcd", name: "RTX 5060 Ti", gb: 15.9, main: false }]);
     check("a card that is gone stays chosen and says so", enc().value === gpu2.id && enc().selectedOptions[0].textContent === "Saved card (not found)"
       && /Text encoder on: not found; the main card is used\./.test(text()) && !/VAEs on: not found/.test(text()));

@@ -102,6 +102,10 @@ def test_windows_stay_on_the_cycle():
 
 def test_tile_sizes():
     assert plan.tile_for_free_memory(0, 4) == plan.MIN_TILE
+    for h, w, scale in ((30, 54, 2), (54, 30, 1.5), (68, 120, 4)):
+        need = plan.memory_for_whole(h, w, scale)
+        assert plan.tile_for_free_memory(need, scale) >= max(h, w)
+        assert plan.tile_for_free_memory(need * 0.8, scale) < max(h, w)
     fit = plan.tile_for_free_memory(7 * 1024 ** 3, 4)
     assert plan.MIN_TILE < fit < 64 and fit % 2 == 0
     tile = fit

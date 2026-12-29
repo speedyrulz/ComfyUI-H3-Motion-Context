@@ -623,6 +623,11 @@ async function test(app, api) {
   g.change('[data-f="text_encoder_gpu"]', second.id);
   await wait(50);
   check(g.state().text_encoder_gpu === second.id && g.state().vae_gpu === "" && enc().value === second.id, "the card is saved");
+  const clear = () => g.field('[data-keepcard]');
+  check(clear() && clear().getAttribute("aria-pressed") === "true" && g.state().clear_card === true, "the clean-up is on unless switched off");
+  clear().click();
+  await wait(50);
+  check(g.state().clear_card === false && clear().getAttribute("aria-pressed") === "false" && body().includes("stays on the main card"), "switching it off is saved and said");
   await cards([main, { id: "other-abcd", name: "RTX 5060 Ti", gb: 15.9, main: false }]);
   check(enc().value === second.id && enc().selectedOptions[0].textContent === "Saved card (not found)"
     && body().includes("Text encoder on: not found; the main card is used.") && !body().includes("VAEs on: not found"),

@@ -27,6 +27,7 @@ H3 Chain Upscale and Seam Probe work on it unchanged.
 torch and comfy are imported inside the functions that need them.
 """
 
+import functools
 import hashlib
 import json
 import logging
@@ -618,6 +619,18 @@ def _prepare_sample(s, cfg, key, stage, timings, track=None):
     return ready, positive, latent, (plain, trim, drop)
 
 
+def _card_setting(run):
+    """Runs with the panel's "Clear the main card between steps": on unless
+    it was switched off. Never part of what a clip is made from."""
+    @functools.wraps(run)
+    def with_setting(st, *args, **kwargs):
+        off = isinstance(st, dict) and st.get("clear_card") is False
+        with vram.main_card_kept(off):
+            return run(st, *args, **kwargs)
+    return with_setting
+
+
+@_card_setting
 def make_clip(st, graph=None, send=lambda **kw: None, watch=None):
     """Make one clip. send(**fields) reports progress to the panel.
     watch(model) -> model is the last to touch the sampling model.
@@ -938,6 +951,7 @@ def gpu_encode(codec):
         return False
 
 
+@_card_setting
 def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
                 send=lambda **kw: None, reuse_latent=False):
     """Upscale one clip of the chain, or join the movie, with Chain

@@ -50,7 +50,7 @@ const SOUND = [["auto", "Automatic"], ["vocals", "The vocals"], ["mix", "The who
   ["silence", "Silence"], ["free", "Its own sound (not locked)"]];
 const DEFAULTS = {
   source_type: "diffusion", model_file: "", clip_file: "", vae_file: "", vae_audio_file: "", loras: [],
-  text_encoder_gpu: "", vae_gpu: "", gpu_models: {},
+  text_encoder_gpu: "", vae_gpu: "", clear_card: true, gpu_models: {},
   patches: {}, width: 864, height: 480, steps: 20, sampler_name: "res_multistep", scheduler: "simple",
   seed: 0, context_length: 22, geiru_drop: false, dense_after: 12, lr_refine: true, lr_start_noise: 63,
   lr_refine_steps: 4, memory: "auto", upscale_model: "", scale: "2x", custom_scale: 2, frame_rate: "24",
@@ -966,6 +966,9 @@ function createPanel(node) {
         ${select("vae_file", "Video VAE", pick(lists.vae))}
         ${select("vae_audio_file", "Audio VAE", pick(lists.vae))}
         ${cardFields(spec)}
+        ${check("clear_card", "Clear the main card between steps", settings().clear_card === false
+          ? "Off: the H3 model stays on the main card. Best with the text encoder and VAEs on a second card."
+          : "Turn off to keep the H3 model on the main card, when a second card holds the text encoder and VAEs.")}
         ${gpuModels()}
         <span class="dim small">LoRAs</span>
         ${(s.loras || []).map((l, i) => `<div class="row" style="flex-wrap:nowrap"><select data-lora="${i}" aria-label="LoRA"${writing()}>${pick(lists.loras).concat(

@@ -159,10 +159,27 @@ is on the main card, as before. The Story node is not affected.
 
 - The text encoder and VAEs are no longer loaded onto the main card and off it
   again. They load on the second card and stay out of the diffusion model's way.
-- It does not make sampling itself faster. The pack still clears the diffusion
-  model off the main card between the stages of a clip, as before.
+- It does not make sampling itself faster. Unless you turn it off (next), the
+  pack still clears the diffusion model off the main card between the stages of
+  a clip, as before.
 - If all the models together do not fit in your PC's RAM, the text encoder is
   still let go after each new prompt and loaded again for the next one.
+
+**Keep the diffusion model on the main card**
+
+Turn off **Clear the main card between steps**, under the two card choices. The
+pack then does not unload the diffusion model after sampling, before the decode,
+or before 48 fps, and the next clip or shot starts with it in place.
+
+- The latent upscaler and the 48 fps model also run on the main card. When they
+  need more room than is free, only as much as they need is moved out.
+- ComfyUI itself can still move models when something else has to load. With the
+  VAEs on the main card that happens at every decode, so put them on the second
+  card too.
+- If a step runs out of memory or gets very slow, turn it back on.
+- It is for this PC only: workers clear their own card as before. Making room for
+  the LLM, and for the vocals and lyrics models, is not affected.
+- Changing it never makes a finished clip, shot or upscale count as changed.
 
 **ComfyUI has to see both cards**
 

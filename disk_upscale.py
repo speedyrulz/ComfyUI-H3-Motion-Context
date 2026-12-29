@@ -47,6 +47,7 @@ from .tile_plan import (
     smaller_tile,
     target_size,
     temporal_windows,
+    memory_for_whole,
     tile_for_free_memory,
 )
 
@@ -228,9 +229,13 @@ def upscale_video(video, model_name, scale):
     module = _upscaler_module()
     device = mm.get_torch_device()
     # the graphics card for the upscaler; a Dynamic VRAM model keeps its
-    # RAM copy, so the next clip does not read it from disk again
-    from .vram import free_vram_keep_ram
-    free_vram_keep_ram()
+    # RAM copy, so the next clip does not read it from disk again. With the
+    # clean-up switched off, only the room this step can use
+    from . import vram
+    if vram.keeping():
+        vram.make_room(memory_for_whole(height, width, scale))
+    else:
+        vram.free_vram_keep_ram()
     tile = tile_for_free_memory(mm.get_free_memory(device), scale)
     model = module.load_upscale_model(model_name, device, PRECISION)
 

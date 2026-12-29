@@ -635,8 +635,8 @@ def sage_wanted(overrides):
 # ---------------------------------------------------------------------------
 
 def _unload(model):
-    from .vram import unload_now
-    unload_now(model)
+    vram.unload_now(model)
+    vram.forget_unloaded()
 
 
 def _fill_vaes(raw, cfg):
@@ -667,8 +667,9 @@ class ModelCache:
     # one dropped while loaded leaves its weights on the graphics card for
     # good (ComfyUI's "Potential memory leak" warning)
     def drop_sample(self):
+        """Unloaded, unless the panel's clean-up is off (vram.let_go)."""
         if self.sample is not None:
-            _unload(self.sample)
+            vram.let_go(self.sample)
             self.sample = None
             gc.collect()
 

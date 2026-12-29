@@ -402,6 +402,54 @@ def kinds(name):
     return [c for c in CALLS if c[0] == name]
 
 
+def keep_checks(vram, mm, Model, Loaded, calls):
+    """"Clear the main card between steps" off: nothing is unloaded."""
+    saved = dict(mm.__dict__)
+    base = Model(True)
+    copy_, other = Model(True, base), Model(False)
+    mm.current_loaded_models = [Loaded(copy_), Loaded(other)]
+    mm.get_torch_device = lambda: "cuda"
+    mm.free_memory = lambda need, dev, keep_loaded=(): calls.append(("free", need, dev))
+    del calls[:]
+    try:
+        with vram.main_card_kept(True):
+            vram.clear_for("the decode")
+            assert calls == [("empty",)] and not copy_.vram_freed, calls
+            del calls[:]
+            vram.let_go(base)
+            assert calls == [], "the model was unloaded: %s" % calls
+            assert vram._HELD == [copy_], "only its loaded copies are held on to"
+            # another copy took its place: the first may go
+            newer = Model(True, base)
+            mm.current_loaded_models[0] = Loaded(newer)
+            vram.let_go(base)
+            assert vram._HELD == [newer], vram._HELD
+            vram.make_room(5)
+            assert ("free", 5, "cuda") in calls, "asks for what a step needs only: %s" % calls
+        del calls[:]
+        assert not vram.keeping(), "the setting outlived the run"
+        mm.current_loaded_models = []
+        vram.let_go(base)
+        assert calls[0][:2] == ("clones", base) and not vram._HELD, (calls, vram._HELD)
+        try:
+            with vram.main_card_kept(True):
+                raise ValueError
+        except ValueError:
+            pass
+        assert not vram.keeping(), "the setting outlived a failed run"
+        with vram.main_card_kept(True):
+            del calls[:]
+            del mm.current_loaded_models
+            vram.let_go(base)
+            assert calls[0][0] == "clones", "a ComfyUI that cannot say what is loaded unloads"
+    finally:
+        for k in list(mm.__dict__):
+            if k not in saved:
+                delattr(mm, k)
+        mm.__dict__.update(saved)
+    print("VRAM: with the clean-up off nothing is unloaded, and only for that run")
+
+
 def vram_checks():
     """Dynamic VRAM models give up only the graphics card and keep their RAM
     copy; every other model is unloaded fully, as before; a ComfyUI without
@@ -541,6 +589,7 @@ def vram_checks():
         vram.unload_now(dyn)
         assert calls[0] == ("clones", dyn, False) and calls[-1] == ("empty",), calls
         vram.unload_now(None)
+        keep_checks(vram, mm, Model, Loaded, calls)
 
         class Inner:
             pass
