@@ -95,6 +95,11 @@ PIXEL_FORMAT = "yuv420p"
 START_NOISE_DEFAULT = 63.0
 UPSCALE_STEPS_DEFAULT = 4
 
+# How the refine works. refine: noise the enlarged clip and clean it up.
+# reference: the same with much more noise, and the low-res clip given to H3
+# as a reference video while it does.
+REFINE_MODE, REFERENCE_MODE = "refine", "reference"
+
 
 # ===========================================================================
 # folders and files
@@ -2031,7 +2036,10 @@ class MiniMaxH3ChainUpscale:
             joins=plan.CHAINED, save_copies=False, model=None, conditioning=None,
             audio_vae=None, soundtrack=None, latent_path=None,
             sharpen=0.0, clip_sound=None, unique_id=None, graph=None,
-            reuse_latent=False):
+            reuse_latent=False, upscale_mode=REFINE_MODE):
+        # upscale_mode is for callers that offer the choice (Nexus and H3
+        # Music Video): REFINE_MODE or REFERENCE_MODE. Not a node input.
+        #
         # reuse_latent is for a caller that knows the saved upscale was made
         # with these very settings (H3 Music Video, for a clip another PC
         # upscaled). Not a node input. The settings hold a fingerprint of the
@@ -2152,6 +2160,10 @@ class MiniMaxH3ChainUpscale:
                     "needs conditioning wired. Or turn refine off. Clips made "
                     "with Save Latent's conditioning input wired carry their "
                     "own." % (PREFIX, index))
+        if upscale_mode not in (REFINE_MODE, REFERENCE_MODE):
+            raise ValueError("%s: unknown upscale mode %r."
+                             % (PREFIX, upscale_mode))
+        by_reference = bool(refine) and upscale_mode == REFERENCE_MODE
         sampler = sigmas = None
         if refine and not make_movie:
             sampler = _build_sampler(sampler_name)
@@ -2258,6 +2270,10 @@ class MiniMaxH3ChainUpscale:
                 "sampler": _sampler_id(sampler),
                 "conditioning": plan.fingerprint(conditioning),
             })
+            if by_reference:
+                # only written for this mode, so upscales made before there
+                # was a choice still count as current
+                settings["mode"] = REFERENCE_MODE
             if joined:
                 # refined with the clip before it pinned in the
                 # conditioning; clips refined any other way are out of date
@@ -2316,6 +2332,7 @@ class MiniMaxH3ChainUpscale:
         else:
             report("loading the source clip")
             video, audio = _load_av(found[index])
+            low_video = video if by_reference else None
             if scale_f == plan.SAME_SIZE:
                 _LOG.info("%s: 1x: the clip keeps its size, the upscale "
                           "model is skipped", PREFIX)
@@ -2352,9 +2369,10 @@ class MiniMaxH3ChainUpscale:
                     cond, sampler, sigmas, video, audio,
                     seed, index, start, overlap_steps, token_budget,
                     tile_overlap, min_tile_size, held=head,
-                    protection=guard)
+                    protection=guard,
+                    **({"reference": low_video} if by_reference else {}))
                 del guard
-                del cond, head
+                del cond, head, low_video
             blended = False
             if p_vid is not None and refine:
                 del p_vid

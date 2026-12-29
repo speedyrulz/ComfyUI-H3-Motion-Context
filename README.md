@@ -1223,6 +1223,29 @@ newest video or image sequence this workflow wrote (saved or preview). It
 moves to the next clip once the last one's output appears. After a ComfyUI
 restart it looks in the folders of the workflow's save nodes instead.
 
+### Two upscale modes
+
+With the refine on, **Upscale mode** in Nexus and H3 Music Video picks how the
+enlarged clip is redrawn:
+
+- **Refine** adds some noise to the enlarged clip and cleans it up. This is the
+  default: 63% noise, 4 steps.
+- **Reference** starts from the enlarged clip too, but with much more noise, and
+  gives H3 the low-res clip as a reference video at every step. It has its own
+  noise and steps: 83.5% and 4.
+
+Good to know about Reference:
+
+- It is slower. At 2x the reference adds about a quarter more work to each step,
+  and it counts toward the **Tile budget**, so a clip may need more tiles.
+- It redraws more, so faces and small details can change. Lower the noise to stay
+  closer to the enlarged clip. The picture can come out slightly darker.
+- It uses the prompt and references saved with the clip, so the text encoder is
+  not loaded. The sound is not remade.
+- Every clip of a chain should use the same mode, or the picture can change where
+  one clip continues another.
+- Switching the mode redoes the upscales. Finished ones stay until you do.
+
 ### Story in Nexus
 
 Set the Prompt tab to **Story**. It's the same writer as the Story node, with
@@ -1807,6 +1830,7 @@ python tests/_mock_harness.py        # the layout checks against a fake stock mo
 python tests/_node_smoke_test.py     # Motion Context, Trim and Save/Load end to end
 python tests/_disk_plan_test.py      # upscale tiling, decode resume and audio fit math
 python tests/_sparse_hold_test.py    # which rows run dense at the join, Sol-Attn, Spark and SLA
+python tests/_reference_torch_test.py # Reference upscale: each tile's part of the low-res clip (needs torch)
 python tests/_upscale_plan_test.py   # chain upscale: clip state, joined movie and sound
 python tests/_upscale_node_test.py   # chain upscale end to end with fakes
 python tests/_geiru_drop_test.py     # Geiru drop from Motion Context through Trim, Save Latent and the upscale

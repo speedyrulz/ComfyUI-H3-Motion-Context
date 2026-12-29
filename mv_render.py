@@ -72,6 +72,7 @@ CLIP_KEYS = ("source_type", "model_file", "clip_file", "vae_file",
              "memory", "text_encoder_gpu", "vae_gpu", "clear_card")
 UPSCALE_KEYS = ("upscale_model", "scale", "custom_scale", "frame_rate",
                 "smooth_model", "refine", "start_noise", "upscale_steps",
+                "upscale_mode", "reference_noise", "reference_steps",
                 "token_budget", "codec", "crf", "encoder_speed",
                 "keep_frames", "sharpen", "sharpen_amount")
 
@@ -1158,6 +1159,9 @@ class _Upscale(_Job):
                        _weight(cfg["model"], models._model_path),
                        [[_weight(n.replace("\\", "/"), models._lora_path), v]
                         for n, v in self.loras(row)]]
+        if u["reference"]:
+            # only in this mode, so upscales from before the choice stay done
+            latent.append("reference")
         latent = _hash("upscale", latent)
         smooth = u["smooth_model"] or frame_smooth.model_list()[0]
         video = {"codec": u["codec"], "encode": up.encode_label(

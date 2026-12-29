@@ -38,7 +38,8 @@ SETTINGS = frozenset((
     "text_encoder_gpu", "vae_gpu", "clear_card", "gpu_models",
     # the upscale's
     "upscale_model", "scale", "custom_scale", "frame_rate", "smooth_model",
-    "refine", "start_noise", "upscale_steps", "token_budget", "codec", "crf",
+    "refine", "start_noise", "upscale_steps", "upscale_mode",
+    "reference_noise", "reference_steps", "token_budget", "codec", "crf",
     "encoder_speed", "keep_frames", "sharpen", "sharpen_amount",
     # the music video's own
     "min_frames", "max_frames", "pace", "cutaways", "use_llm"))

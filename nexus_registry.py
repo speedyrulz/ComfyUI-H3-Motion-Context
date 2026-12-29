@@ -394,6 +394,10 @@ LR_LIMITS = {"lr_start_noise": (5.0, 100.0), "lr_refine_steps": (1, 20)}
 UP_SCALES = ("1x", "1.5x", "2x", "3x", "4x", "Custom")
 UP_CUSTOM = (1.1, 4.0)
 UP_CODECS = ("H.264", "H.265", "ProRes")
+# Refine cleans the enlarged clip up. Reference redraws it with much more
+# noise while the low-res clip guides it as a reference video; it has its own
+# noise and steps, so switching keeps both.
+UP_MODES = ("Refine", "Reference")
 UP_RATES = ("24", "48")
 UP_SPEEDS = ("veryfast", "faster", "fast", "medium", "slow", "slower",
              "veryslow")
@@ -401,6 +405,7 @@ UP_DEFAULTS = {
     "auto_upscale": "off", "upscale_model": "", "scale": "2x",
     "custom_scale": 2.0, "frame_rate": "24", "smooth_model": "",
     "refine": True, "start_noise": 63.0, "upscale_steps": 4,
+    "upscale_mode": "Refine", "reference_noise": 83.5, "reference_steps": 4,
     "token_budget": 50176,
     "codec": "H.264", "crf": 14, "encoder_speed": "slow",
     "keep_frames": True,
@@ -408,6 +413,7 @@ UP_DEFAULTS = {
     "sharpen": False, "sharpen_amount": 0.35,
 }
 UP_LIMITS = {"start_noise": (5.0, 100.0), "upscale_steps": (1, 20),
+             "reference_noise": (5.0, 100.0), "reference_steps": (1, 20),
              "token_budget": (4096, 1000000), "crf": (0, 51),
              "sharpen_amount": (0.05, 1.0)}
 
@@ -481,6 +487,7 @@ def client_spec():
         "lowres_refine": {"defaults": dict(LR_DEFAULTS),
                           "limits": {k: list(v) for k, v in LR_LIMITS.items()}},
         "upscale": {"scales": list(UP_SCALES), "custom": list(UP_CUSTOM),
+                    "modes": list(UP_MODES),
                     "codecs": list(UP_CODECS), "rates": list(UP_RATES),
                     "speeds": list(UP_SPEEDS), "defaults": dict(UP_DEFAULTS),
                     "limits": {k: list(v) for k, v in UP_LIMITS.items()},

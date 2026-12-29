@@ -1348,6 +1348,29 @@ def upscale_checks(P):
           kw.get("upscale_model") == "up2x.safetensors" and kw.get("scale") == "2x"
           and kw.get("start_noise") == 50.0 and kw.get("upscale_steps") == 6
           and kw.get("gpu_encode") is True and kw.get("pin_length") == "22")
+    check("upscale: Refine is the default and stays as it was",
+          kw.get("upscale_mode") == "refine" and not u["reference"])
+    ref = P.upscale_settings(dict(st, upscale_mode="Reference"))
+    check("Reference mode has its own noise and steps",
+          ref["reference"] and ref["start_noise"] == 83.5
+          and ref["upscale_steps"] == 4, str(ref))
+    off = P.upscale_settings(dict(st, upscale_mode="Reference", refine=False))
+    check("Reference mode does nothing with the refine off",
+          not off["reference"] and off["start_noise"] == 50.0, str(off))
+    check("an unknown upscale mode is Refine",
+          P.upscale_settings({"upscale_mode": "x"})["upscale_mode"] == "Refine")
+    del CALLS[:]
+    P.run_upscale(dict(st, upscale_mode="Reference", reference_noise=70,
+                       reference_steps=3), graph={"g": 1}, unique_id="7", clip=2)
+    rk = (of("upscale") or [(None, {})])[0][1]
+    check("Reference mode reaches Chain Upscale",
+          rk.get("upscale_mode") == "reference" and rk.get("start_noise") == 70.0
+          and rk.get("upscale_steps") == 3, str(rk.get("upscale_mode")))
+    plain = P.refine_plan(864, 480, 124, {"scale": "2x", "token_budget": 50176})
+    more = P.refine_plan(864, 480, 124, {"scale": "2x", "token_budget": 50176,
+                                         "upscale_mode": "Reference"})
+    check("the tile plan counts the reference",
+          0 < more["tokens"] <= 50176 and "gb" in more and more != plain, str(more))
     check("sharpen: the amount when on, kept 0.05 to 1, 0 when off",
           P.upscale_settings(dict(st, sharpen=True, sharpen_amount=0.5))["sharpen"] == 0.5
           and P.upscale_settings(dict(st, sharpen=True, sharpen_amount=7))["sharpen"] == 1.0

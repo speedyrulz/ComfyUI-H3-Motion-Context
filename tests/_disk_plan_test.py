@@ -160,6 +160,46 @@ def test_refine_grid():
     assert plan.TOKEN_CEILING == 74898
 
 
+def test_reference_grid():
+    # 864x480 to 1728x960, 37 steps: whole picture, plus the low-res clip
+    full = ((1728, 960), (864, 480), 37, 64)
+    got, total = plan.solve_reference_grid(*full, 80000, 256)
+    assert got == (1, 1, 1728, 960, 0, 0), got
+    assert total == 54 * 30 * 37 + 27 * 15 * 37 == 74925, total
+    # smaller budgets: each tile and its part of the low-res clip fit, and
+    # the low-res part covers the same picture exactly
+    for frame, low in (((1728, 960), (864, 480)), ((1312, 736), (864, 480)),
+                       ((1088, 1920), (544, 960)), ((864, 480), (864, 480)),
+                       ((960, 544), (864, 480)), ((3456, 1920), (864, 480))):
+        for budget in (20000, 34000, 50176):
+            solved = plan.solve_reference_grid(frame, low, 37, 64, budget, 256)
+            if solved is None:
+                continue
+            (rows, cols, tw, th, ow, oh), total = solved
+            assert total <= budget
+            most = 0
+            for i in range(rows):
+                for j in range(cols):
+                    y, x = i * (th - oh), j * (tw - ow)
+                    assert y + th <= frame[1] or rows == 1
+                    sides = []
+                    for at, tile, size, small in (
+                            (y, th, frame[1], low[1]), (x, tw, frame[0], low[0])):
+                        a, n = plan.reference_window(
+                            at // 16, tile // 16, size // 16, small // 16)
+                        assert n % 2 == 0 and a >= 0 and a + n <= small // 16
+                        # never less than what is under the tile
+                        assert a * size <= at // 16 * small
+                        assert (a + n) * size >= (at + tile) // 16 * small
+                        sides.append(n // 2)
+                    most = max(most, sides[0] * sides[1] * 37)
+            assert plan.tokens_per_forward(tw, th, 37) + most <= total
+    # at 2x every tile sits exactly on whole low-res tokens
+    (r, c, tw, th, ow, oh), _ = plan.solve_reference_grid(*full, 34000, 256)
+    assert r * c > 1 and not any(v % 64 for v in (tw, th, ow, oh)), (tw, th)
+    assert plan.solve_reference_grid(*full, 100, 256) is None
+
+
 def test_audio_fit():
     assert plan.fit_audio_samples(66240, 22, 102, 32000) == (29333, 136000)
 
