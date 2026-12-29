@@ -1226,7 +1226,17 @@ def card_checks(m, a, b):
         a.reset(), b.reset()
         m.use(master=None)
         m.job()
-        m.change(lambda p: p["settings"].update(text_encoder_gpu="uuid-b"))
+        st = m.J.load(m.id)["settings"]
+        check("the clean-up between steps is on unless switched off",
+              st["clear_card"] is True, st)
+        m.change(lambda p: p["settings"].update(text_encoder_gpu="uuid-b",
+                                                clear_card=False))
+        render = sys.modules[m.M.__package__ + ".mv_render"]
+        rows = render.rows_of(m.J.load(m.id))
+        plan = m.J.load(m.id)
+        check("switching it off reaches the render",
+              render.state_for(plan, rows[0], plan["shots"][0])["clear_card"]
+              is False)
         check("choosing a card leaves finished shots current",
               set(m.status().values()) == {"done"}, m.status())
         m.use(a, master=False)

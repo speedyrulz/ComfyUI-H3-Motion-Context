@@ -1032,6 +1032,27 @@ def card_checks(M, R):
         check("with nothing on another card it is unload_all_models, as before",
               cards.all_unloads == 1)
 
+        # the clean-up switched off: the sampled copy stays on the card
+        gone = []
+        cards.mm.unload_model_and_clones = lambda model, **kw: gone.append(model)
+        real_lora, sd.load_lora_for_models = sd.load_lora_for_models, load_lora_for_models
+        cfg = M.adapt(state(loras=[], text_encoder_gpu="uuid-1", vae_gpu="uuid-1"))
+        for keep in (False, True):
+            ready = cache.get(cfg)
+            del gone[:]
+            with V.main_card_kept(keep):
+                cache.sampler_model(ready["model"], {})
+                cache.drop_sample()
+            check("clean-up %s: the sampled model is %s" % (
+                "off" if keep else "on", "left loaded" if keep else "unloaded"),
+                  bool(gone) is not keep and cache.sample is None, str(gone))
+        del gone[:]
+        with V.main_card_kept(True):
+            cache.clear()
+        check("changing the model still unloads the old one", len(gone) >= 1)
+        sd.load_lora_for_models = real_lora
+        cards.mm.unload_model_and_clones = lambda model, **kw: None
+
         # Free memory drops everything, on every card
         M.CACHE.clear()
         del cards.loaded[:]

@@ -771,6 +771,8 @@ app.registerExtension({
         model_file: "", clip_file: "", vae_file: "", vae_audio_file: "",
         // which card: "" is the main one, otherwise a second card's UUID
         text_encoder_gpu: "", vae_gpu: "",
+        // off: the diffusion model stays on the main card between steps
+        clear_card: true,
         loras: [],
         patches: {},
         plugins: {},
@@ -1675,6 +1677,9 @@ app.registerExtension({
               <select class="nx-sel" data-f="vae_audio_file">${optList(LISTS.vae, st.vae_audio_file, "Pick")}</select></div>
           </div>
           ${cardFields()}
+          ${sw("data-keepcard", st.clear_card !== false, "Clear the main card between steps", st.clear_card !== false
+            ? "Turn off to keep the diffusion model on the main card, when a second card holds the text encoder and VAEs"
+            : "Off: the diffusion model stays on the main card. Best with the text encoder and VAEs on a second card")}
           <div class="nx-sub-head">Loaded now</div>
           <div class="nx-row">
             <span class="nx-note" style="flex:1">${s && s.loaded ? "A model set is in memory." : "Nothing loaded."}</span>
@@ -1692,7 +1697,9 @@ app.registerExtension({
         return `<div class="nx-field" title="How big a graphics card Nexus plans for. Picking one sets the refine's Tile budget; you can still change that by hand."><span class="nx-lbl">Memory</span>
           <div class="nx-seg full" role="group" aria-label="Memory">${opts.map(([v, l]) =>
             `<button data-memseg data-v="${v}" class="${st.memory === v ? "on" : ""}" aria-pressed="${st.memory === v}">${esc(l)}</button>`).join("")}</div>
-          <span class="nx-note">${["24", "32"].includes(eff)
+          <span class="nx-note">${st.clear_card === false
+            ? "The diffusion model stays on the card between steps (set under Model)"
+            : ["24", "32"].includes(eff)
             ? "Models stay in RAM between steps, so each step starts sooner"
             : "Models are cleared from the card and RAM before the decode and 48 fps, so they get the room"} · tile budget ${st.token_budget}</span></div>
           <div class="nx-ctl-sep"></div>`;
@@ -3458,6 +3465,9 @@ app.registerExtension({
         $$("[data-f]").forEach((el) => {
           stop(el);
           el.onchange = () => { st[el.dataset.f] = el.value; renderRail(); };
+        });
+        $$("[data-keepcard]").forEach((b) => b.onclick = (e) => {
+          e.stopPropagation(); st.clear_card = st.clear_card === false; renderRail();
         });
         $$("[data-plugon]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation();

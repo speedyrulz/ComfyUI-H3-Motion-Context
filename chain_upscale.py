@@ -388,6 +388,6 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
         # off the graphics card, fully and while this copy is still alive:
         # the caller throws the copy away, and a copy dropped while loaded
         # leaves its weights on the card for good
-        from .vram import unload_now
-        unload_now(model)
+        from .vram import let_go
+        let_go(model)
     return x

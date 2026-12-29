@@ -176,6 +176,7 @@ export const HELP = [
       "Sparse Attention methods: Sol-Attn and Spark work with any H3 model. SLA is for models or LoRAs trained for it. Spark groups similar parts of the picture together before it picks what to look at closely. Its Keep percent starts at 20; higher is closer to normal attention and slower. Spark needs ComfyUI 0.48.0 or newer, and is not in the list on an older one.",
       "Free memory under Model drops the loaded models.",
       "Memory: how big a graphics card Nexus plans for. Auto reads your card. Picking one sets the refine's Tile budget (you can still change it by hand). On 8 and 16 GB the models are cleared from the card and RAM before the decode and 48 fps, so those get the room; on 24 and 32 GB they stay in RAM, so each step starts sooner.",
+      "Clear the main card between steps (under Model): on unless you turn it off. Off, Nexus does not unload the diffusion model from the main card. Use it when a second card holds the text encoder and VAEs. A step that needs more room still makes ComfyUI move part of it out.",
       "For 48 fps, RIFE is the fastest. FILM is slower but handles large motion better. FILM also needs much more memory as the frame gets bigger: how much fits depends on what the card has free, which Nexus measures at each upscale (the desktop takes some of it when the processor has no graphics of its own). With about 6.7 GB free, FILM fits up to about 2 million pixels: 1440x1440 fits, 1344x2048 does not. Past that it runs very slowly, and the Upscale section warns you.",
     ],
   },

@@ -873,6 +873,33 @@ def between_steps_checks(P):
               P.vram.between_steps() is False and not order)
 
 
+def clean_up_checks(P):
+    """clear_card off reaches every clean-up of the run, and only that run."""
+    seen = []
+    cache = P.models.CACHE
+    real = cache.drop_sample
+
+    def drop():
+        seen.append(P.vram.keeping())
+        real()
+    with patch.object(cache, "drop_sample", drop):
+        for name, make in (("clip", P.make_clip), ("upscale", P.run_upscale)):
+            for extra, want in (({}, False), ({"clear_card": True}, False),
+                                ({"clear_card": None}, False),
+                                ({"clear_card": False}, True)):
+                del seen[:]
+                make(base(user_prompt="keep %s" % extra, scale="1x", **extra))
+                check("%s, %s: the model is %s" % (name, extra or "not set",
+                                                   "kept" if want else "cleared"),
+                      seen and set(seen) == {want}, str(seen))
+                check("and the setting ends with the run", not P.vram.keeping())
+    one, two = base(), base(clear_card=False)
+    check("it changes nothing a clip is made from",
+          P.settings(one) == P.settings(two)
+          and P.models.adapt(one) == P.models.adapt(two)
+          and P.upscale_settings(one) == P.upscale_settings(two))
+
+
 def memory_checks(P):
     cache = P.models.CACHE
     with patch.object(P.models, "set_fits_in_ram", return_value=False) as fits:
@@ -1432,6 +1459,7 @@ def main(output):
     publication_checks(P)
     memory_checks(P)
     between_steps_checks(P)
+    clean_up_checks(P)
     sigma_checks(P, make)
     lowres_refine_checks(P)
     stage_checks(P, make)

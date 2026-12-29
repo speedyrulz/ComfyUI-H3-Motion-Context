@@ -83,6 +83,14 @@ def tile_for_free_memory(free_bytes, scale):
     return max(MIN_TILE, even(side_out / scale))
 
 
+def memory_for_whole(height, width, scale):
+    """Free bytes with which tile_for_free_memory gives one tile for a whole
+    picture of this latent size, so more would not be used."""
+    side_out = (even(max(height, width) + 1) + 1) * scale
+    return MODEL_RESERVE_BYTES + side_out ** 2 * (
+        MAX_WINDOW_TOKENS * BYTES_PER_OUTPUT_VOXEL) / USABLE_FRACTION
+
+
 def overlap_for_tile(tile):
     return max(4, even(tile // 4))
 

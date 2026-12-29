@@ -48,6 +48,8 @@ DEFAULT_SETTINGS = {
     "vae_file": "", "vae_audio_file": "", "loras": [], "patches": {},
     # "" is the main card, otherwise a second card's UUID
     "text_encoder_gpu": "", "vae_gpu": "",
+    # off: the video model stays on the main card between steps
+    "clear_card": True,
     # {worker id: {"model_file", "clip_file"}}: what a worker uses instead
     "gpu_models": {},
     "width": reg.DEFAULTS["width"], "height": reg.DEFAULTS["height"],
