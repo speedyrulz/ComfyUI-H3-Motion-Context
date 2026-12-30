@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 _PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CALLS = []
+QUALITY = []       # the CRF of every clip video written
 
 
 def check(name, ok, detail=""):
@@ -29,6 +30,9 @@ class Img:
 
     def __init__(self, n, h=480, w=864):
         self.shape = (n, h, w, 3)
+
+    def __getitem__(self, k):
+        return Img(len(range(*k.indices(self.shape[0]))))
 
 
 # ---------------------------------------------------------------------------
@@ -249,8 +253,9 @@ class Cache:
         self.calls.append(("sampler_model", dict(patches)))
         return work + "+speed"
 
-    def drop_sample(self):
-        self.calls.append(("drop_sample",))
+    def drop_sample(self, memory=None):
+        self.calls.append(("drop_sample",) if memory is None
+                          else ("drop_sample", memory))
 
     def release_clip(self):
         self.calls.append(("release_clip",))
@@ -295,7 +300,8 @@ def wire(P, M, R):
     P.call_node = call_node
     P.first = lambda name, **kw: call_node(name, **kw)[0]
 
-    def video_file(images, audio, path):
+    def video_file(images, audio, path, crf=None):
+        QUALITY.append(crf)
         CALLS.append(("video", path, images.shape[0]))
         Path(path).write_bytes(b"video")
         return "libx264"
@@ -744,6 +750,31 @@ def publication_checks(P):
         return {p.relative_to(root): p.read_bytes()
                 for p in (root / P.reg.chain_rel(chain)).rglob("*") if p.is_file()}
 
+    ending = Path(P.view.end_path(video))
+    del CALLS[:]
+    P.make_clip(dict(st, geiru_drop=True))
+    check("Geiru drop: the 17 frames it cuts are kept beside the clip",
+          ending.is_file() and [c[2] for c in of("video")][1:] == [17]
+          and not list(video.parent.glob("*.part.mp4")), of("video"))
+    whole = P.write_clip_video
+
+    def no_ending(images, audio, path, **kw):
+        if path.endswith(".part.mp4"):
+            raise OSError("disk full")
+        return whole(images, audio, path, **kw)
+
+    with patch.object(P, "write_clip_video", no_ending):
+        P.make_clip(dict(st, geiru_drop=True))
+    check("an ending that cannot be written costs only the ending",
+          video.is_file() and not ending.exists())
+    P.make_clip(dict(st, geiru_drop=True))
+    del CALLS[:]
+    with patch.object(P, "first", with_audio), \
+            patch.object(P.view, "join_sound", return_value=[[0.25]]):
+        P.make_clip(st)
+    check("without Geiru drop there is none, and the one before it goes",
+          not ending.exists() and len(of("video")) == 1)
+
     before = snapshot()
     for target, name, failure in (
             (P, "write_clip_video", KeyboardInterrupt()),
@@ -762,6 +793,44 @@ def publication_checks(P):
     P.make_clip(st)
     check("a new take without join clears only the live join",
           not join.exists() and P.view.list_takes(chain, 2)["takes"][0]["has_join"])
+
+
+def sampling_checks(P):
+    """ComfyUI's samplers and schedulers, with the ones other packs add."""
+    reg = P.reg
+    # a real ComfyUI may be importable here: keep it out for this one
+    real = sys.modules.get("comfy.samplers")
+    sys.modules["comfy.samplers"] = None
+    try:
+        check("lists outside ComfyUI: ours", reg.sampling_lists() == (list(reg.SAMPLERS), list(reg.SCHEDULERS)))
+    finally:
+        if real is None:
+            del sys.modules["comfy.samplers"]
+        else:
+            sys.modules["comfy.samplers"] = real
+    comfy, cs = types.ModuleType("comfy"), types.ModuleType("comfy.samplers")
+    comfy.samplers = cs
+    cs.SAMPLER_NAMES = ["euler", "heun", "res_multistep", "res_2m"]
+    cs.SCHEDULER_NAMES = ["simple", "beta", "kl_optimal"]
+    with patch.dict(sys.modules, {"comfy": comfy, "comfy.samplers": cs}):
+        check("ours first, then the rest", reg.sampling_lists() == (
+            ["res_multistep", "euler", "heun", "res_2m"], ["simple", "beta", "kl_optimal"]), reg.sampling_lists())
+        why = reg.sampling_problem("euler", "beta57")
+        check("missing scheduler named", "scheduler beta57" in why, why)
+        cs.SCHEDULER_NAMES.append("beta57")
+        check("one a pack adds later is there", not reg.sampling_problem("res_2m", "beta57")
+              and "beta57" in reg.sampling_lists()[1])
+
+        def stops(**kw):
+            try:
+                P.check_sampling(P.settings(base(**kw)))
+            except ValueError as e:
+                return str(e)
+            return ""
+        check("a run stops on a missing one", "bong_tangent" in stops(scheduler="bong_tangent")
+              and "sampler res_9" in stops(sampler_name="res_9"))
+        check("custom sigmas need no scheduler", not stops(
+            scheduler="bong_tangent", custom_sigmas=True, sigmas="1, 0.5, 0"))
 
 
 def sigma_checks(P, make):
@@ -879,9 +948,9 @@ def clean_up_checks(P):
     cache = P.models.CACHE
     real = cache.drop_sample
 
-    def drop():
+    def drop(memory=None):
         seen.append(P.vram.keeping())
-        real()
+        real(memory)
     with patch.object(cache, "drop_sample", drop):
         for name, make in (("clip", P.make_clip), ("upscale", P.run_upscale)):
             for extra, want in (({}, False), ({"clear_card": True}, False),
@@ -917,6 +986,11 @@ def memory_checks(P):
                 raised = str(exc) == "patch failed"
         check("failed clone setup drops the clone for %s" % name,
               raised and cache.calls[-1] == ("drop_sample",))
+        cache.calls.clear()
+        P.clear_stages()
+        operation(base(scale="1x", memory="32", seed=4242))
+        check("a %s that went well keeps to the memory class" % name,
+              ("drop_sample", "32") in cache.calls, cache.calls)
 
 
 def refs_checks(R):
@@ -947,6 +1021,23 @@ def refs_checks(R):
           r["ref_videos"] == [{"name": "v.mp4", "use_audio": False},
                               {"name": "w.mp4", "use_audio": True}]
           and r["ref_image_size"] == "match", str(r))
+    px = lambda v: R.clean_refs({"ref_image_size": "size", "ref_image_px": v})["ref_image_px"]
+    check("reference size: in steps of 32 and inside the limits",
+          [px(v) for v in (1024, 1000, "768", 10, 99999, None, "x", float("inf"))]
+          == [1024, 992, 768, 256, 2048, 1024, 1024, 1024])
+    check("reference size: the shape is kept, and nothing is enlarged",
+          R.shrunk_size(3840, 2160, 1024) == (1824, 1024)
+          and R.shrunk_size(2000, 3000, 768) == (768, 1152)
+          and R.shrunk_size(1024, 1024, 1024) is None and R.shrunk_size(500, 900, 768) is None)
+    seen = []
+    with patch.object(R, "load_image", lambda name: name), \
+            patch.object(R, "shrink", lambda im, px: seen.append((im, px)) or im + " small"):
+        got = [R.load_reference_set(R.clean_refs(
+            {"ref_images": ["a.png"], "ref_image_size": v, "ref_image_px": 768}), 24)
+            for v in ("match", "size", "max")]
+    check("only Size shrinks, and the H3 node is told max",
+          seen == [("a.png", 768)] and [(g["ref_images"], g["ref_image_size"]) for g in got]
+          == [(["a.png"], "match"), (["a.png small"], "max"), (["a.png"], "max")], got)
     root = sys.modules["folder_paths"].get_output_directory()
     open(os.path.join(root, "ok.png"), "w").close()
     sys.modules["folder_paths"].get_input_directory = lambda: root
@@ -1031,7 +1122,8 @@ def stage_checks(P, make):
     del CALLS[:]
     make(base(seed=77), graph=None)
     check("stages: a first run samples", len(samplings()) == 1)
-    del CALLS[:]; del stages[:]
+    del CALLS[:]
+    del stages[:]
     res = make(base(seed=77), graph=None, send=send)
     check("stages: the same run again samples nothing",
           samplings() == [] and ("sample", "done", "reused") in stages
@@ -1121,7 +1213,7 @@ def song_checks(P, make):
     rows = []
     sounds = []
 
-    def video(images, audio, path, kbps=0):
+    def video(images, audio, path, kbps=0, crf=0):
         CALLS.append(("video", audio["waveform"], kbps))
         Path(path).write_bytes(b"video")
 
@@ -1238,6 +1330,68 @@ def song_checks(P, make):
     P.clear_stages()
 
 
+def preview_checks(P, make):
+    """The live preview watches both passes, and never changes a run."""
+    P.clear_stages()
+    import nxpipe_pkg.nexus_preview as pv
+    seen = []
+
+    class Watch:
+        def __init__(self, show, trim, drop):
+            seen.append(("made", trim, drop))
+            self.show = show
+
+        def ready(self, model):
+            seen.append(("ready", model))
+
+        def guider(self, guider, refine=False):
+            seen.append(("guider", refine, guider))
+            self.show(step=1)
+            return guider
+
+        def close(self):
+            seen.append(("closed",))
+    real, pv.Watch = pv.Watch, Watch
+    said = []
+    send = lambda **kw: said.append(kw)
+    try:
+        make(base(lr_refine=True), graph=None, send=send)
+        check("no live preview unless it's switched on", not seen)
+        make(base(lr_refine=True, live_preview=True), graph=None, send=send)
+        check("switching it on samples nothing again", not seen, str(seen))
+        P.clear_stages()
+        make(base(lr_refine=True, live_preview=True, clip_index=2), graph=None, send=send)
+        check("it watches the main pass and the refine, then lets go",
+              [e[0] for e in seen] == ["made", "ready", "guider", "guider", "closed"]
+              and seen[0][1] > 0 and [e[1] for e in seen[2:4]] == [False, True], str(seen))
+        check("and its loops reach the panel", any(k.get("stage") == "preview" and k.get("step") == 1 for k in said))
+        # with Music Video's own watch, and the refine without Spectrum. The
+        # guider here is its model's name, to tell the two passes apart
+        P.clear_stages()
+        del seen[:]
+        first = P.first
+        with patch.object(P.models, "full_steps", lambda m: m + "-spectrum"), \
+                patch.object(P, "first", lambda name, **kw: kw["model"]
+                             if name == "BasicGuider" else first(name, **kw)):
+            make(base(lr_refine=True, live_preview=True), graph=None,
+                 watch=lambda m: seen.append(("caller",)) or "watched")
+        check("a caller's own watch and the live preview work together, and "
+              "the refine is watched without Spectrum",
+              seen[1:] == [("caller",), ("ready", "watched"),
+                           ("guider", False, "watched"),
+                           ("guider", True, "watched-spectrum"), ("closed",)],
+              str(seen))
+    finally:
+        pv.Watch = real
+    P.clear_stages()
+    del CALLS[:]
+    make(base(lr_refine=False, live_preview=True), graph=None)
+    check("a model it can't read is sampled all the same",
+          len([c for c in of("node") if c[1] == "SamplerCustomAdvanced"]) == 1)
+    P.clear_stages()
+    del CALLS[:]
+
+
 def lowres_refine_checks(P):
     s = P.settings({})
     check("low-res refine is on by default at 63% and 4 steps",
@@ -1245,6 +1399,10 @@ def lowres_refine_checks(P):
     s = P.settings({"lr_refine_steps": 99, "lr_start_noise": 1})
     check("low-res refine settings are pulled back into range",
           s["lr_refine_steps"] == 20 and s["lr_start_noise"] == 5.0, str(s))
+    check("low-res quality: 16, or what's set, in range", s["lr_crf"] == 16
+          and P.settings({"lr_crf": 11})["lr_crf"] == 11 and P.settings({"lr_crf": 99})["lr_crf"] == 51)
+    P.make_clip(base(lr_crf=11, crf=30))
+    check("low-res quality reaches the clip's video, not the upscale's", QUALITY[-1] == 11, QUALITY[-1])
     del CALLS[:]
     stages = []
     P.make_clip(base(lr_refine=True, lr_start_noise=55, lr_refine_steps=3),
@@ -1491,6 +1649,7 @@ def main(output):
     refs_checks(R)
     wire(P, M, R)
     settings_checks(P)
+    sampling_checks(P)
     key_checks(P, M)
     adapter_checks(P)
     run_checks(P, R)
@@ -1499,6 +1658,7 @@ def main(output):
     between_steps_checks(P)
     clean_up_checks(P)
     sigma_checks(P, make)
+    preview_checks(P, make)
     lowres_refine_checks(P)
     stage_checks(P, make)
     song_checks(P, make)

@@ -170,7 +170,8 @@ def main():
         check("the name used is reported: built in when the saved one is gone",
               enh.prompt_used(user, "t2v", "Gone") == enh.BUILT_IN
               and enh.prompt_used(user, "t2v", "../../x") == enh.BUILT_IN)
-        enh.delete_prompt(user, "t2v", "MyStyle"); enh.delete_prompt(user, "t2v", "Other")
+        enh.delete_prompt(user, "t2v", "MyStyle")
+        enh.delete_prompt(user, "t2v", "Other")
 
         # ---- messages ----
         check("kind t2v", enh.kind_for({"mode": "t2v"}) == "t2v")
@@ -251,6 +252,55 @@ def main():
         song = enh.build_message(dict(st, song="a.mp3"))
         check("an audio track tells the enhancer to invent no speech",
               "AUDIO TRACK" in song and "no generated speech" in song and "AUDIO TRACK" not in enh.build_message(st))
+        # a reference the LLM made up is sent back once, then warned about
+        bad = "summary: [video editing] The target video is an edited version of <Video 1>. <Subject 1>: <Picture 1>"
+        good = "summary: [reference generation] <Subject 1> walks. <Subject 1>: <Picture 1>"
+        rst = {"mode": "ref", "user_prompt": "she walks", "ref_images": [{"name": "a.png", "note": "a woman"}]}
+        real_chat, real_url, sent = llm.chat, llm.server_url, []
+        llm.server_url = lambda *a, **k: "u"
+
+        def answers(*texts):
+            left = list(texts)
+            sent.clear()
+
+            def chat(url, system, message, **k):
+                sent.append(message)
+                t = left.pop(0)
+                if isinstance(t, Exception):
+                    raise t
+                return t
+            llm.chat = chat
+            return enh.enhance(rst, user)
+        out = answers(good)
+        check("a good prompt is asked for once", out["text"] == good and not out["warning"] and len(sent) == 1, out)
+        out = answers(bad, good)
+        check("a made-up video is sent back", out["text"] == good and not out["warning"] and len(sent) == 2
+              and sent[1].startswith(sent[0]) and "It used <Video 1>, but there is no such reference" in sent[1], sent[-1][-300:])
+        out = answers(bad, bad)
+        check("and warned about when it stays", out["text"] == bad and "uses <Video 1>" in out["warning"], out)
+        out = answers(bad, RuntimeError("busy"))
+        check("a failed second try keeps the first", out["text"] == bad and out["warning"], out)
+        llm.chat, llm.server_url = real_chat, real_url
+        # followed: the panel sees how it goes, and Stop ends it
+        cfg = {"own_server": True, "service": "openrouter", "model": "a/one"}
+        watch = llm.Watch("Describing a.png")
+
+        def slow(w):
+            w.hear("waiting for OpenRouter")
+            while not w.gone.is_set():
+                time.sleep(0.01)
+            raise RuntimeError("Stopped.")
+        import threading
+        threading.Timer(0.3, watch.gone.set).start()
+        t0 = time.time()
+        check("Stop ends a request at once", raises(llm.followed, watch, cfg, slow) == "Stopped." and time.time() - t0 < 1.5
+              and llm.NOW["watch"] is None and watch.news[0] == "waiting for OpenRouter")
+        check("an answer comes through", llm.followed(llm.Watch("x"), cfg, lambda w: "done") == "done")
+        check("a failure too", raises(llm.followed, llm.Watch("x"), cfg, lambda w: 1 / 0) == "division by zero")
+        check("progress in words", llm.progress("waiting for X", time.time() - 7) == "waiting for X, 5 s"
+              and llm.progress("", time.time()) == "" and llm.waited("Writing", "", time.time() - 12) == "Writing (10 s)"
+              and llm.progress("X is busy, asking again in 5 s", time.time() - 7) == "X is busy, asking again in 5 s")
+        check("the log names the model and where it is", llm.who(cfg) == "a/one on OpenRouter", llm.who(cfg))
         out = enh.enhance(st, user)
         r = json.loads(out["text"])
         check("enhance ran", out["kind"] == "t2v" and out["prompt_name"] == enh.BUILT_IN)
@@ -333,6 +383,156 @@ def main():
         check("stop", llm.stop() and llm.running() is None)
         check("stop twice is fine", llm.stop() is False)
 
+        # ---- a Basalt server of the user's own ----
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        now = {"service": "basalt", "loaded": True, "loading": False}
+        asked, answers = [], []
+
+        class Basalt(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _say(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._say(200, dict(now, status="ok"))
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                asked.append((self.path, self.headers.get("Content-Type"), self.headers.get("Origin")))
+                code, said = answers.pop(0) if answers else (200, "unloaded")
+                if said == "unloaded":
+                    now["loaded"] = False
+                self._say(code, {"status": said})
+        srv = HTTPServer(("127.0.0.1", 0), Basalt)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        where = "127.0.0.1:%d" % srv.server_address[1]
+        mine = llm.config({"own_server": True, "url": where})
+        cleared = []
+        llm.free_comfy_memory = lambda: cleared.append(1)
+        try:
+            check("a loaded Basalt needs no room", not llm.needs_room(mine) and llm.server_url(mine) and not cleared)
+            check("Basalt unloads", llm.free_own_server(mine) and asked == [("/unload", "application/json", None)], asked)
+            check("already unloaded: not asked again", not llm.free_own_server(mine) and len(asked) == 1)
+            check("room is made before it loads again", llm.server_url(mine) == "http://" + where and cleared == [1])
+            now["loaded"], answers[:] = True, [(409, "busy"), (200, "unloaded")]
+            check("busy: waits and asks again", llm.free_own_server(mine) and len(asked) == 3)
+            now["loaded"], answers[:] = True, [(409, "busy")]
+            check("busy after a Stop: not waited for", not llm.free_own_server(mine, 0) and len(asked) == 4)
+            answers[:] = [(404, "nope")]
+            check("refused: said, never raised", not llm.free_own_server(mine))
+            asked.clear()
+            check("switched off: left alone", not llm.free_own_server(llm.config(
+                {"own_server": True, "url": where, "own_unload": False})) and not asked)
+            now["service"] = "other"
+            check("any other server is left alone", not llm.free_own_server(mine) and not asked)
+            check("llama-server's setup asks nothing", not llm.free_own_server(llm.config({"url": where})) and not asked)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        check("a server that's off is no error", not llm.free_own_server(mine) and not llm.needs_room(mine))
+        # ---- the API key and the longest answer, for your own server ----
+        heard, replies, moved = [], [], []
+
+        class Keyed(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _any(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                heard.append((self.path, self.headers.get("Authorization"), json.loads(body or b"{}")))
+                if moved:
+                    self.send_response(302)
+                    self.send_header("Location", moved.pop())
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                code, end = 200, replies.pop(0) if replies else "stop"
+                if self.headers.get("Authorization") != "Bearer sk-1":
+                    code = 401
+                out = json.dumps({"choices": [{"finish_reason": end, "message": {"content": "done"}}]}).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            do_GET = do_POST = _any
+        srv = HTTPServer(("127.0.0.1", 0), Keyed)
+        other = HTTPServer(("127.0.0.1", 0), Keyed)
+        for s in (srv, other):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        here = "http://127.0.0.1:%d" % srv.server_address[1]
+        there = "http://127.0.0.1:%d" % other.server_address[1]
+        idea = {"mode": "t2v", "user_prompt": "a cat"}
+        try:
+            store.save_prefs(user, {"llm": dict(store.LLM_DEFAULTS, own_server=True, url=here + "/v1", own_unload=False)})
+            err = raises(enh.enhance, idea, user)
+            check("a server that wants a key says so", "asks for an API key" in err, err)
+            p = store.save_prefs(user, {"llm": {"api_key": "Bearer sk-1"}})
+            check("the key never comes back", p["llm"]["api_key_set"] is True and "sk-1" not in json.dumps(p)
+                  and "sk-1" not in json.dumps(store.load_prefs(user)))
+            with open(os.path.join(user, store.PREFS_FILE), encoding="utf-8") as f:
+                check("nor sits in prefs.json", "sk-1" not in f.read())
+            heard.clear()
+            check("the key is sent, /v1 typed or not", enh.enhance(idea, user)["text"] == "done"
+                  and heard[0][:2] == ("/v1/chat/completions", "Bearer sk-1"), heard)
+            check("the usual length", heard[0][2]["max_tokens"] == llm.MAX_TOKENS, heard[0][2]["max_tokens"])
+
+            store.save_prefs(user, {"llm": {"thinking": True}})
+            heard.clear()
+            replies[:] = ["length", "stop"]
+            enh.enhance(idea, user)
+            check("thinking gets room, and one more try without", [
+                (h[2]["max_tokens"], h[2]["chat_template_kwargs"]["enable_thinking"]) for h in heard]
+                == [(llm.MAX_TOKENS + llm.THINK_TOKENS, True), (llm.MAX_TOKENS, False)], heard)
+            check("and a context that holds it", enh.llm_config(user)["ctx"] >= llm.THINK_CONTEXT)
+            store.save_prefs(user, {"llm": {"max_tokens": 9000}})
+            heard.clear()
+            enh.enhance(idea, user)
+            check("your own length replaces both", heard[0][2]["max_tokens"] == 9000)
+            check("only for your own server", llm.config({"max_tokens": 9000, "api_key": "k"})["max_tokens"] is None
+                  and llm.config({"max_tokens": 9000, "api_key": "k"})["api_key"] == "")
+            store.save_prefs(user, {"llm": {"thinking": False, "max_tokens": None}})
+
+            # the model name for your own server, never a picked file's
+            store.save_prefs(user, {"llm": {"model": "a.gguf", "caption_model": "b.gguf"}})
+            heard.clear()
+            enh.enhance(idea, user)
+            store.save_prefs(user, {"llm": {"own_model": "org/model-9"}})
+            enh.enhance(idea, user)
+            enh.caption(os.path.join(inp, "red.png"), idea, user)
+            check("the model named for your own server", [h[2].get("model") for h in heard]
+                  == [None, "org/model-9", "org/model-9"], [h[2].get("model") for h in heard])
+            check("llama-server keeps its own", llm.config(dict(store.load_llm(user), own_server=False))["model"] == "a.gguf")
+
+            # the key stays with the server it was typed for
+            heard.clear()
+            moved.append(there + "/v1/chat/completions")
+            raises(enh.enhance, idea, user)
+            check("not passed on when the server sends us elsewhere",
+                  len(heard) == 1 and heard[0][1] == "Bearer sk-1", heard)
+            p = store.save_prefs(user, {"llm": {"url": there}})
+            heard.clear()
+            raises(enh.enhance, idea, user)
+            check("another address gets no key", p["llm"]["api_key_set"] is False and heard[0][1] is None, heard)
+            check("the first address has it still", store.save_prefs(user, {"llm": {"url": here}})["llm"]["api_key_set"])
+            check("a key with a space is refused", "spaces" in raises(store.save_prefs, user, {"llm": {"api_key": "a b"}}))
+            check("a wrong key is named", store.save_prefs(user, {"llm": {"api_key": "sk-2"}})
+                  and "did not accept" in raises(enh.enhance, idea, user))
+            check("removed", store.save_prefs(user, {"llm": {"api_key": ""}})["llm"]["api_key_set"] is False
+                  and store.load_llm(user)["api_key"] == "")
+        finally:
+            for s in (srv, other):
+                s.shutdown()
+                s.server_close()
+        check("prefs keep the switch", store.clean_llm({})["own_unload"] is True
+              and store.clean_llm({"own_unload": False})["own_unload"] is False)
+
         # killed ComfyUI: the server it started ends with it
         if sys.platform.startswith("linux"):
             import signal
@@ -345,7 +545,9 @@ def main():
                 "def go():\n"
                 "    p = llm._launch(llm.server_args(%r, %r, '', port, 2048, 'auto'))\n"
                 "    print(p.pid, flush=True)\n"
-                "t = threading.Thread(target=go); t.start(); t.join()\n"
+                "t = threading.Thread(target=go)\n"
+                "t.start()\n"
+                "t.join()\n"
                 "time.sleep(60)\n") % (_PKG_DIR, exe, os.path.join(llm_dir, "qwen3vl-Q4_K_M.gguf"))],
                 stdout=subprocess.PIPE)
             spid = int(child.stdout.readline())
@@ -382,8 +584,8 @@ def main():
     a = llm.server_args("x", "m", "", 1, 24576, "auto", False, ["--ctx-size=8192", "--reasoning", "on"])
     check("your context and thinking replace the panel's", "-c" not in a and a.count("--reasoning") == 1
           and "--reasoning-budget" not in a, a)
-    check("Windows paths keep their backslashes",
-          llm.split_flags(r'--lora "C:\my loras\a.gguf" -t 6') == ["--lora", r"C:\my loras\a.gguf", "-t", "6"])
+    check("quoted values keep their backslashes",
+          llm.split_flags(r'-ot "a\b c=CPU" -t 6') == ["-ot", r"a\b c=CPU", "-t", "6"])
     for bad in ("-m other.gguf", "--host 0.0.0.0", "--port=9000", "--api-key x", "--mmproj p.gguf"):
         check("refused: " + bad, "isn't allowed" in raises(llm.split_flags, bad))
     check("unclosed quote refused", "quote" in raises(llm.split_flags, '-t "6'))

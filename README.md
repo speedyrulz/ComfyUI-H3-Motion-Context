@@ -26,6 +26,95 @@ Requires ComfyUI 0.34.0 or newer, which is where H3 gained arbitrary
 keyframe anchors. Version 0.3.1 runs on that and on everything older;
 see [CHANGELOG.md](CHANGELOG.md).
 
+## 中文 · 日本語 · 한국어
+
+A short start in each language. The buttons in the panel are in English, so
+their names are kept as they are.
+
+<details>
+<summary><b>简体中文</b></summary>
+
+**这是什么？** 用 MiniMax H3 逐段生成视频，并把各段连成一条长视频。下一段会从上一段结束的地方继续：动作、速度、方向和声音都会接上，而不是重新开始。画面直接通过 latent 传到下一段，不经过反复解码和编码，因此能减少长视频中的偏色和模糊。
+
+**安装**
+
+1. 需要 ComfyUI 0.34.0 或更新版本。
+2. 把本节点包的文件夹放进 `ComfyUI/custom_nodes/`，然后重启 ComfyUI。
+3. Nexus 是为 ComfyUI 的经典节点界面设计的，请关闭 Nodes 2.0。
+
+**快速开始**
+
+1. 在空白画布上添加 **H3 Motion Context Nexus** 节点，不需要连线。
+2. 在 **Model** 中选择扩散模型、文本编码器、视频 VAE 和音频 VAE。
+3. 在 **Your prompt** 中写下动作、镜头和声音。
+4. 点击 **Run/Re-roll** 生成一段视频，结果会在 Low-res 播放器中播放。
+5. 满意就点击 **Approve**，保留这一段并生成下一段；或者点击 **Chain**，让它自动继续。
+6. 最后点击 **Upscale** 放大，再点击 **Create movie** 合成完整视频。
+
+**提示**
+
+- 放大功能需要另外安装 [Comfyui-MMH3-UltimateUpscale](https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale) 及其模型，见 [Requirements](#requirements)。
+- 文件保存在 `output/Nexus/<chain 名称>`。从 1.1.1 版开始，chain 名称可以使用中文。
+- 按 Ctrl K 可以搜索设置和帮助。
+
+</details>
+
+<details>
+<summary><b>日本語</b></summary>
+
+**これは何？** MiniMax H3 で作ったクリップをつなげて、長い動画にするノードパックです。次のクリップは、前のクリップが終わったところから続きます。動き、速さ、向き、音がそのまま引き継がれ、最初からやり直しにはなりません。映像は latent のまま次のクリップへ渡され、デコードと再エンコードを繰り返さないので、長くつなげたときの色ずれやぼやけを抑えられます。
+
+**インストール**
+
+1. ComfyUI 0.34.0 以降が必要です。
+2. このパックのフォルダを `ComfyUI/custom_nodes/` に入れて、ComfyUI を再起動します。
+3. Nexus は ComfyUI の従来のノード表示向けに作られています。Nodes 2.0 はオフにしてください。
+
+**はじめかた**
+
+1. 空のキャンバスに **H3 Motion Context Nexus** を追加します。配線は不要です。
+2. **Model** で、拡散モデル、テキストエンコーダー、映像用 VAE、音声用 VAE を選びます。
+3. **Your prompt** に、動き、カメラ、音を書きます。
+4. **Run/Re-roll** を押すとクリップが作られ、Low-res プレーヤーで再生されます。
+5. よければ **Approve** を押します。そのクリップを残して、次のクリップを作ります。**Chain** を押すと、自動で続けて作ります。
+6. 最後に **Upscale** で高解像度にし、**Create movie** で 1 本の動画にまとめます。
+
+**ヒント**
+
+- アップスケールには、別途 [Comfyui-MMH3-UltimateUpscale](https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale) とそのモデルが必要です。[Requirements](#requirements) をご覧ください。
+- ファイルは `output/Nexus/<chain 名>` に保存されます。1.1.1 以降は、chain 名に日本語を使えます。
+- Ctrl K で、設定とヘルプを検索できます。
+
+</details>
+
+<details>
+<summary><b>한국어</b></summary>
+
+**무엇인가요?** MiniMax H3로 만든 클립을 이어 붙여 긴 영상을 만드는 노드 팩입니다. 다음 클립은 이전 클립이 끝난 지점에서 이어집니다. 움직임, 속도, 방향, 소리가 그대로 이어지며 처음부터 다시 시작하지 않습니다. 화면을 latent 그대로 다음 클립에 넘기고 디코딩과 재인코딩을 반복하지 않으므로, 길게 이어도 색 변화와 흐려짐이 줄어듭니다.
+
+**설치**
+
+1. ComfyUI 0.34.0 이상이 필요합니다.
+2. 이 팩의 폴더를 `ComfyUI/custom_nodes/`에 넣고 ComfyUI를 다시 시작합니다.
+3. Nexus는 ComfyUI의 기존 노드 화면에 맞춰 만들어졌습니다. Nodes 2.0은 꺼 주세요.
+
+**시작하기**
+
+1. 빈 캔버스에 **H3 Motion Context Nexus**를 추가합니다. 선을 연결할 필요가 없습니다.
+2. **Model**에서 디퓨전 모델, 텍스트 인코더, 비디오 VAE, 오디오 VAE를 선택합니다.
+3. **Your prompt**에 동작, 카메라, 소리를 적습니다.
+4. **Run/Re-roll**을 누르면 클립이 만들어지고 Low-res 플레이어에서 재생됩니다.
+5. 마음에 들면 **Approve**를 누릅니다. 그 클립을 남기고 다음 클립을 만듭니다. **Chain**을 누르면 자동으로 계속 만듭니다.
+6. 마지막으로 **Upscale**로 해상도를 높이고, **Create movie**로 하나의 영상으로 합칩니다.
+
+**도움말**
+
+- 업스케일에는 [Comfyui-MMH3-UltimateUpscale](https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale)과 해당 모델을 따로 설치해야 합니다. [Requirements](#requirements)를 참고하세요.
+- 파일은 `output/Nexus/<chain 이름>`에 저장됩니다. 1.1.1부터 chain 이름에 한글을 쓸 수 있습니다.
+- Ctrl K로 설정과 도움말을 검색할 수 있습니다.
+
+</details>
+
 ## Why this exists
 
 ComfyUI can anchor a still or a short clip at any frame of an H3
@@ -108,6 +197,17 @@ Ctrl K searches settings and help together.
 
 - **Modes:** Text, First / Last (start picture, end picture or both) and
   Reference (pictures, video, sound and RefMods).
+- **Reference size:** Match sizes reference pictures to the clip, Max keeps
+  up to 2048 on the short side, and Size lets you pick anything from 256 to
+  2048. Bigger keeps more detail but makes every step slower, so Size is
+  there to find the balance. Pictures are never enlarged, and your files
+  aren't changed.
+- **Adding files:** references, first and last frames and audio tracks are
+  picked in a menu inside Nexus, so it stays in full screen. It shows
+  ComfyUI's input and output folders, newest first. A file picked in output
+  is copied into `input/from_output`. To have a folder of your own there,
+  put it in `ComfyUI/input`. **Browse PC** opens your computer's own file
+  window, which leaves full screen. Dropping and pasting work too.
 - **Takes:** every run of a clip is kept. Switch between them at any time;
   each keeps its own upscale.
 - **Audio track:** one song, voice or other sound under the whole chain.
@@ -116,17 +216,36 @@ Ctrl K searches settings and help together.
   original sound, not the model's copy of it. The waveform under the
   players zooms, scrubs, loops and plays each join, and Start and End
   drag into place.
+- **Making room:** drag the bar above the audio track up for a taller waveform
+  and lyrics, down for taller players, and double-click it to put it back.
+  **Hide buttons**, at the bar's right end, leaves only the waveform and the
+  lyrics. Click **Scene bar** or **Clips** under a player to fold the clips
+  away. Drag between the columns for their widths. Full screen remembers its
+  own sizes.
 - **Custom sigmas** (Clip, More settings): type the main pass's noise levels
   yourself, for models made for an exact list. It replaces Steps and
   Scheduler, and **Fill from scheduler** gives you their numbers to start
   from. The refine and the upscale keep their own steps.
+- **Samplers and schedulers** (Clip, More settings): everything your ComfyUI
+  has, including what other packs add, such as RES4LYF's `beta57`,
+  `bong_tangent` and `res_2m`. One a workflow asks for that you don't have
+  is marked missing, never swapped for another.
+- **Low-res quality (CRF)** (Video) sets how the low-res clips' own video
+  files are saved: 16 unless you change it, 10 to 14 if they go to an
+  editor. It applies to new takes, and never changes the chain or the
+  upscale, which work from the saved latent.
+- **Live preview:** the switch above the low-res player. See
+  [Live preview](#live-preview).
 - **Refine, upscale, 48 fps and sharpen** are built in, with the same code
   as the separate nodes.
 - **Story:** switch the Prompt tab from Single clip to Story and an LLM writes
   the whole chain from one idea. See [Story in Nexus](#story-in-nexus).
+- **Time lyrics:** finds when each line and word of your song is sung, so
+  every clip of a music video gets its own words. See
+  [Timing the lyrics](#timing-the-lyrics).
 - **Enhancer:** rewrites your prompt and describes your pictures with an
   LLM on your own machine (llama.cpp, or any server that speaks the OpenAI
-  chat API). **Extra flags** under the enhancer's settings adds your own
+  chat API) or at an [online service](#online-services). **Extra flags** under the enhancer's settings adds your own
   llama-server flags to its start line (see Story, Which LLM).
 - **Speed and memory:** Sage, ComfyUI's attention backends and Sparse
   Attention (Sol-Attn, Spark or SLA). The join is kept at full attention
@@ -147,6 +266,32 @@ Some options need another pack:
 | RefMods | ComfyUI-MiniMaxH3Mod |
 | Spark in Sparse Attention | ComfyUI 0.48.0 or newer |
 | Geiru protection | Roycho's Geiru Context Suite |
+
+### Live preview
+
+Switch on **Live preview** above the low-res player, and the clip being made
+shows there while it samples. After every step you see the whole new part so
+far, looping at its real speed, through the main pass and the low-res refine.
+The finished clip then takes its place. The x hides it for that run. The
+switch stays as you set it, for every workflow and preset.
+
+- **Rough** is what you get by default: small and blurry, but enough to see
+  the motion and stop a bad clip early. It is worked out on the CPU and
+  costs next to nothing.
+- **Sharp** needs `taeh3.safetensors` (about 23 MB), madebyollin's tiny H3
+  decoder, in `ComfyUI/models/vae_approx`. Get it from
+  [madebyollin/taehv](https://github.com/madebyollin/taehv/tree/main/safetensors).
+  Kijai's older 2D file has the same name and does not work here. Sharp
+  shows up to 12 frames, and fewer when making them takes more than a tenth
+  of a step. On an 8 GB card it added about half a second a step to a 192
+  frame, 0.41 MP clip (about 4%). If the graphics card runs out of memory
+  for it, the rest of that clip's preview is rough.
+- H3 Music Video's preview uses Kijai's file. To have both sharp, keep
+  Kijai's as `taeh3.safetensors` and save madebyollin's beside it under a
+  longer name that starts with `taeh3`, such as `taeh3_video.safetensors`.
+- The first steps are mostly noise. That is what the clip looks like then.
+- It never changes the clip: the same seed gives the same result with it on
+  or off, and an error in the preview never stops a run.
 
 ### Text encoder and VAEs on a second graphics card
 
@@ -311,7 +456,9 @@ before it. Turning it off for the last clip makes that clip carry on from
 the previous clip's very end, past the frames the rest of the chain
 skips, so that join no longer lines up. Chain Upscale refuses a chain
 that mixes the two, naming the clips to remake. The upscaled movie keeps
-the last clip's ending anyway. For a low-res movie made with Trim, turn
+the last clip's ending anyway, and so does Nexus's low-res chain movie:
+Nexus keeps each clip's cut ending beside it and plays the last clip's at
+the end. For a low-res movie made with Trim, turn
 on Trim's `last_clip` for the last clip only: its final 17 frames are
 then kept, picture and sound. Trim cannot tell which clip is last on its
 own. `last_clip` changes nothing but that clip's ending, so leave Geiru
@@ -598,7 +745,8 @@ For each clip it:
 **Memory between steps.** Chain Upscale clears the graphics card before the
 decode and before 48 fps. On 8 and 16 GB cards the models leave RAM too, so
 those steps get all the room. On 24 and 32 GB cards, models under ComfyUI's
-Dynamic VRAM keep their RAM copy and load again from there. Nexus also runs
+Dynamic VRAM keep their RAM copy and load again from there. Nexus treats
+the model the same way after each clip and each upscale. It also runs
 ComfyUI's usual between-nodes clean-up before it samples a clip and before
 the low-res refine, since it does both inside one node.
 
@@ -1173,9 +1321,10 @@ wire. It reads what it needs from your workflow:
   while it runs, the panel asks you to type it.
 - **References:** the pictures wired into H3's Reference to Video node,
   followed back to their Load Image nodes, with H3's own numbers. The panel
-  shows them with a note each; an empty note means the LLM describes the
-  picture once and remembers it for every story (the ↻ button has it
-  described again). A picture that doesn't come from a Load Image node keeps
+  shows them with a note each. **Describe** has the LLM look at one now and
+  write its note, which you can change. An empty note means the LLM describes
+  the picture itself when it writes a clip, and remembers it for every story;
+  its description then shows in the box. A picture that doesn't come from a Load Image node keeps
   its number, and its note is all the LLM knows about it. The list follows
   the workflow as you wire. Pictures can be added or swapped partway through
   a film: the next clip that's written uses them, and a swapped one gets a
@@ -1215,7 +1364,9 @@ H3 as `<Audio 1>`, and switch on **Music video**. Your dialogue box becomes
 - With times, `[mm:ss.xx]` in front of each line: each clip finds the words
   sung in its own part of the song, held frames and Geiru drop included, and
   a line that runs across a join is cut there. **Song starts at** says where
-  in the song clip 1 begins.
+  in the song clip 1 begins. If every word has a time as well, as in an .lrc
+  with `<mm:ss.xx>` in front of the words, it is cut at the word really sung
+  there. Nexus can make one: see [Timing the lyrics](#timing-the-lyrics).
 
 It also works outside Motion Context: name the story in the panel's
 "Outside Motion Context" section, and it reads each clip's ending from the
@@ -1263,12 +1414,60 @@ nothing to wire:
   and the next clip is written again to follow it. A take made in Single clip
   mode counts too, with its own prompt.
 - With an **audio track** loaded, the film is a music video: the dialogue box
-  takes the lyrics, and [mm:ss] times are times in the track.
-- **Clear latents** keeps the story. **Start over** wipes it and goes back
-  to clip 1. The old film's clips stay in the folder, but the new story
-  doesn't carry on from them.
+  takes the lyrics, and [mm:ss] times are times in the track. See
+  [Timing the lyrics](#timing-the-lyrics).
+- **Clear latents** deletes the chain's clips (latents, low-res videos and
+  takes) and keeps the story, the chain movie and upscales. **Start over**
+  wipes the story and goes back
+  to clip 1. The old film's clips stay in the folder until you clear
+  them, but the new story doesn't carry on from them.
+- **Clear upscales** deletes every clip's upscale in the chain's upscale
+  folder, clips that have left the chain included, after telling you how much
+  space it frees. The upscaled movie and saved copies are kept.
 
 The story is kept in `output/Nexus/<chain>/clip_story.json`.
+
+### Timing the lyrics
+
+For a music video in Nexus. Load an audio track, set the Prompt tab to
+**Story** and put the whole song's words in **Lyrics**, a line to a row.
+Headings like `[Chorus]` and empty rows may stay. The buttons are under the
+waveform.
+
+- **Time lyrics** listens to the track and puts a `[mm:ss.xx]` in front of
+  every line. Your words stay as you typed them; only the times come from what
+  it hears. The first time it asks to download its model, HeartTranscriptor,
+  about 3 GB, into `ComfyUI/models/h3_lyrics/HeartTranscriptor`. It needs the
+  graphics card for a moment, so it unloads the LLM and ComfyUI's models
+  first, and itself afterwards. It can't run during a render.
+- **Lines that have times already** are only replaced if you say so. **Keep my
+  lines, find the words** leaves every line where you put it and finds only
+  when its words are sung.
+- **With the Lyrics box empty** it writes down what it hears as a first draft.
+  Singing is often misheard: correct the words, then press Time lyrics again.
+- **The lines under the waveform** sit where they're sung. Orange ones are
+  guesses: hardly any of their words were heard, so they were placed between
+  their neighbors. Click a line to go to it, double-click to hear it, drag it
+  to move it.
+- **Tap** (or T, with the waveform clicked): play the track and tap as each
+  line starts. A line without a time goes in at the playhead. Once every line
+  has one, the line nearest the playhead moves to it, so lines never jump over
+  each other. This needs no model.
+- **Follow** (or F) zooms in to 12 seconds and scrolls the waveform and the
+  lyrics by as the track plays, with the playhead staying put, so you can see
+  whether each line starts where you hear it. **-** and **+** set how much is
+  on screen.
+- **Undo** (or Ctrl+Z, with the waveform clicked) takes back taps, drags, Time
+  lyrics, Load and Clear times. **Clear times** takes the times off every line,
+  to tap the whole song in from the start.
+- **Load .lrc** and **Save .lrc** keep the lyrics as a file. **Save word
+  times** adds a time to every word, which Story also reads. Not every music
+  player does. Both are saved in the chain's folder, named after the track, and
+  the next save goes over the last. Clear latents leaves them alone.
+
+Times are usually within a few tenths of a second. Long held notes and words
+after an instrumental part are the ones to check. A line with no time is left
+out of the clips once other lines have one.
 
 ### Which LLM
 
@@ -1285,6 +1484,74 @@ billion parameters work on each word, so most of the model can sit in
 system RAM and it still writes at a usable speed. Qwen3.6 35B A3B works the
 same way and handles the job too.
 
+Running **Basalt** instead of llama.cpp? In Nexus's Enhancer section, or the
+Story node's LLM section, pick My own server and type its address, such as `http://127.0.0.1:8080`. Start it
+with `--vision dynamic` and a context of 24576 or more. Nexus tells it to
+unload its model before every render, and it loads again when it's next
+needed. Switch that off under the address if Basalt runs on another card or
+computer. Any other server of your own works too, but keeps its memory
+during renders.
+
+**Ollama** works the same way: type its address, such as
+`http://127.0.0.1:11434`, and the model's name as `ollama list` shows it.
+Ollama sets the context size itself, so give it 24576 or more for Story.
+
+The address has to be plain: `http://` or `https://`, a name or number, a
+port and a path if your server has one. Nexus doesn't follow a server that
+sends it on to another address, so type the final one.
+
+Three boxes under the address are for any server of your own:
+
+- **API key**, if the server asks for one. It is saved on this computer,
+  only ever sent to that address, never shown again and never put in a
+  workflow. Changing the address means typing the new server's key.
+- **Model name**, for Ollama and servers with several models. Type
+  it the way the server names it. It writes, and describes pictures if it
+  can see them. Left empty, the server uses the model it has loaded.
+- **Longest answer**, in tokens, the LLM's thinking included. Left on Auto
+  it is 3072 for Enhance, 400 for Describe and 4096 for Story, with 12288
+  more when thinking is on. Raise it if answers get cut off, for example
+  with a model that always thinks, and keep it below the server's context
+  size.
+
+#### Online services
+
+No graphics card memory to spare for an LLM? In Nexus's Enhancer section,
+or the Story node's LLM section, pick **Online service**, then OpenRouter, ChatGPT, Gemini, Claude, or Other
+for any more that speak the OpenAI chat API. OpenRouter reaches models from
+many companies with one key.
+
+- **Your prompts and reference pictures are sent to that service.** With a
+  local LLM they never leave your computer or network.
+- It needs an **API key** from the service. Most charge for what you use,
+  and a ChatGPT or Claude subscription is not an API key. The key is saved
+  on this computer, only ever sent to that service, never shown again and
+  never put in a workflow. Each service keeps its own.
+- **Find models** lists the service's models. Clear the box and type part of
+  a name. Describe and Story need a model that can see pictures. For
+  OpenRouter the list says which models can and which are free, free ones
+  first; type "free" to see only those.
+- **openrouter/free isn't one model.** OpenRouter picks a free one at random
+  for every request, so one Story clip can be written by several. Pick a
+  model by its own name for steadier results.
+- **Free models are often busy.** Nexus asks a busy service again twice,
+  after 5 and 20 seconds, then says who was busy. One that goes silent is
+  given up on after 2 minutes (3 with Thinking on). Story shows what it is
+  waiting for beside each step. It keeps the steps it
+  finished, so press Write next again later, or pick another model. Story
+  sends several long requests for each clip, so it needs a dependable one.
+- Nothing loads on your computer, so renders keep all of its memory.
+- **Thinking off** asks the model to think as little as it can. Some always
+  think a bit. The answer gets 12288 tokens more for that whichever way the
+  switch is, and you only pay for what it writes. **Longest answer** replaces
+  that length.
+- Temperature and the other sampling settings aren't sent, because several
+  services refuse them.
+- A service can decline a prompt. Nexus says so; change the prompt or use
+  another model.
+
+#### Sampling settings
+
 An empty Temperature uses 0.7. Any other sampling box left empty sends
 nothing, so llama-server uses its general value, not one tuned for your
 model. Qwen's own settings for Qwen4 35B A3B, which the panel's LLM section
@@ -1300,7 +1567,10 @@ shows too:
 | Repeat penalty | 1.0 | 1.0 |
 
 Thinking off is the one to start with: it is faster, and Story already
-works in small steps.
+works in small steps. Enhance follows the same setting, and Nexus has a
+Thinking switch for it in its Enhancer section. With it on, Nexus starts
+the LLM with a context size of at least 24576 so the thinking fits, and asks
+once more without thinking if it still runs out of room.
 
 **Extra flags** (in the LLM section here and under Nexus's enhancer
 settings; shared, kept on this computer, never in a workflow) adds your
@@ -1308,8 +1578,10 @@ own llama-server flags to the end of its start line, typed as on a command
 line: for example flash attention, KV cache types, thread counts, batch
 size, or keeping some MoE expert layers in system RAM. A flag of yours that
 sets the context size, GPU layers or thinking replaces the panel's setting.
-The model, vision file, host, port and API key are set for you, so those
-flags are refused and the LLM won't start until they're removed. The
+Only flags for speed, memory and sampling are allowed, because anyone who
+can open your ComfyUI page can change this box. Any other flag is refused,
+the panel names it, and the LLM won't start until it's removed. If you need
+one of those, start llama-server yourself and pick My own server. The
 console's "Starting the LLM" line shows the full command. Story always
 starts the LLM with a context size of at least 24576, whatever the panel
 says, because prompts come out broken or cut short with less. A higher
@@ -1358,15 +1630,16 @@ the panel warns when it's too small.
   its own section in the message, the clip carries it out in full
   starting from where the last clip ended, and the dialogue serves it.
   Only the steer field and the required dialogue come before it. The lock button next to
-  each beat locks or unlocks it. Rewriting clip 1 makes a new plan built
+  each beat locks or unlocks it, and **Lock all** and **Unlock all** above
+  the beats do it for the whole plan. Rewriting clip 1 makes a new plan built
   around your locked beats, which stay locked. With every beat ahead
   locked, there's nothing to plan and that step is skipped.
 - **References**, plus **Add picture** for workflows without a reference
   node. With one, H3 only gets the pictures wired into it.
 - **Look:** the list at the top right. Nexus and Story nodes always wear the
   same look, whichever one you change it on, your own looks included.
-- **LLM:** the model, vision file, context size, thinking, sampling and
-  extra llama-server flags. This
+- **LLM:** a llama-server Nexus runs, your own server or an
+  [online service](#online-services), each with its settings. This
   is Nexus's enhancer setup, shared by both, kept on this computer and
   never in a workflow. Reading clip endings and describing references needs
   a vision file (mmproj). If Nexus has a separate caption model, that one
@@ -1840,14 +2113,21 @@ python tests/_frame_smooth_test.py   # 48 fps: frames stitched around ComfyUI's 
 python tests/_frame_rate_node_test.py # chain upscale at 48 fps end to end with fakes
 python tests/_separate_test.py       # 1x, clips made on their own, copies saved to output/video
 python tests/_csrf_test.py           # the panel's requests pass over https and proxies, other sites refused
+python tests/_safety_test.py         # what a browser or a shared workflow must not be able to do
+python tests/_work_dirs_test.py      # working folders get normal permissions and are cleaned up
+python tests/_files_test.py          # the panels' file menu: what it lists, what it can't see, and copies from output
+python tests/_thumbs_test.py         # the small copies the panels show, and the route that sends them
 python tests/_clip_record_test.py    # conditioning round trip, LoRAs read from a workflow, LoRAs swapped on a copy
 python tests/_clip_record_node_test.py # chain upscale with clips that carry their conditioning and LoRAs
 python tests/_sharpen_test.py        # sharpening, and that off changes nothing
 python tests/_nexus_models_test.py   # Nexus: loading, LoRAs, speed patches
 python tests/_nexus_pipeline_test.py # Nexus: a clip from prompt to saved take, plugins, upscale
+python tests/_live_preview_test.py   # Nexus: which frames the live preview shows and when, and that it never stops a clip
 python tests/_nexus_song_test.py     # Nexus: which part of the audio track each clip gets
+python tests/_nexus_lyrics_test.py   # Nexus: timing lyrics, .lrc files, and Story's use of word times
 python tests/_nexus_store_test.py    # Nexus: presets and settings files
 python tests/_nexus_view_test.py     # Nexus: takes, players, movies
+python tests/_nexus_online_test.py   # Nexus: online services and Ollama, against a stand-in
 python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM server
 python tests/_nexus_story_test.py    # Nexus: Story on Nexus's own settings, takes included
 python tests/_story_engine_test.py   # Story: plan, dialogue, checks and a whole chain, against a stand-in LLM
@@ -1951,6 +2231,11 @@ the chain and upscale workflow end to end.
 rewrite that lets a keyframe anchor at any frame, which is why nothing in
 ComfyUI is patched any more, and the mask path the hold uses.
 
+Time lyrics listens with
+[HeartTranscriptor](https://huggingface.co/HeartMuLa/HeartTranscriptor-oss)
+by **HeartMuLa**, a Whisper model trained on singing (Apache 2.0). It isn't
+part of this pack; Nexus downloads it when you ask.
+
 The prompting section comes out of a 16-clip, 4:34 multicam sitcom episode
 chained with this pack at 736x576 on a 5070 Ti, about two hours of
 generation. The airlock, the freeze warning, the 32 kHz trap and the
@@ -1985,6 +2270,10 @@ Spectrum for MiniMax H3 is **xmarre**'s
 (GPL-3.0), after the paper by Jiaqi Han and others. This pack calls its node and
 contains none of its code.
 
+The sharp live preview uses **madebyollin**'s
+[TAEH3](https://github.com/madebyollin/taehv) (MIT), through ComfyUI's own
+copy of its code.
+
 If you build something long with this, numbers are more useful than praise.
 Open an issue.
 
@@ -2006,6 +2295,10 @@ Open an issue.
 | `chain_upscale.py` | The refine: tiles sized from a token budget, stepped together, with the head held. |
 | `chain_noise.py` | Noise laid on the chain timeline, so clips share it across the overlap. |
 | `video_out.py` | Writes clip and movie videos (H.264, H.265, ProRes) at 24 or 48 fps, on the GPU when it can with a CPU fallback, joins clips into the movie by copying their video, and makes the player's browser copies and dragged frames. No torch. |
+| `safe_paths.py` | Keeps paths and media from a browser or workflow in bounds, and this computer's folders out of messages. |
+| `work_dirs.py` | Working folders with the output folder's normal permissions, so finished clips aren't locked to one user. |
+| `nexus_files.py`, `web/h3_file_menu.js` | The panels' own menu for picking files from the input and output folders. |
+| `thumbs.py` | Small copies of the reference pictures and videos, for the panels to show. |
 | `clip_record.py` | What each clip carries for Chain Upscale: its conditioning, stored as tensors plus JSON, and its LoRAs, read from the workflow. Also swaps the wired model's LoRAs for the clip's, on a copy. |
 | `frame_smooth.py` | 48 fps: hands frames to ComfyUI's own frame interpolation nodes a few at a time and stitches what comes back. Checks the nodes still work the way it expects. |
 | `upscale_join_blend.py` | The fade from the previous clip's upscale into this clip's head, with refine off. |
@@ -2016,7 +2309,9 @@ Open an issue.
 | `vram.py` | Clears the graphics card between steps, by how much memory the card has. No torch. |
 | `nexus_node.py`, `nexus_pipeline.py` | H3 Motion Context Nexus, and what one run does, step by step. |
 | `nexus_registry.py`, `nexus_models.py`, `nexus_refs.py` | What Nexus knows about H3, its model loading and speed patches, and its references. |
+| `nexus_preview.py` | The live preview: each step's frames, rough or with taeh3, for the panel to loop. |
 | `nexus_song.py` | The audio track: each clip's part, and the original sound put back. |
+| `nexus_online.py` | Online services as the LLM: OpenRouter, ChatGPT, Gemini, Claude and others. |
 | `nexus_enhance.py`, `nexus_llm.py`, `prompts/` | The enhancer, the llama.cpp server it runs, and its built in system prompts. |
 | `nexus_story.py` | Story inside Nexus: what Story reads from Nexus's panel instead of a workflow, and following takes. |
 | `nexus_plugins.py` | Finds and runs Nexus plugins. |

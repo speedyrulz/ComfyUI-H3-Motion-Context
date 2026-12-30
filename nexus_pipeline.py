@@ -32,7 +32,6 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
 import time
 
 from . import nexus_models as models
@@ -41,6 +40,7 @@ from . import nexus_registry as reg
 from . import nexus_song as tracks
 from . import nexus_view as view
 from . import vram
+from . import work_dirs
 from .nexus_bridge import call_node, first
 
 log = logging.getLogger("h3_motion_context")
@@ -99,7 +99,7 @@ def settings(st):
     song = tracks.clean(st)
     steps = _int(st.get("steps"), reg.SAMPLING["steps"], 1, 200)
     # custom sigmas replace the steps and the scheduler. A bad list is
-    # raised by check_sigmas when a clip is made: an upscale also reads
+    # raised by check_sampling when a clip is made: an upscale also reads
     # these settings and doesn't use the list
     sigmas, sigma_problem = None, ""
     if st.get("custom_sigmas") is True:
@@ -150,6 +150,8 @@ def settings(st):
         "lr_refine_steps": _int(st.get("lr_refine_steps"),
                                 reg.LR_DEFAULTS["lr_refine_steps"],
                                 *reg.LR_LIMITS["lr_refine_steps"]),
+        "lr_crf": _int(st.get("lr_crf"), reg.LR_DEFAULTS["lr_crf"],
+                       *reg.LR_LIMITS["lr_crf"]),
     }
 
 
@@ -157,6 +159,15 @@ def check_sigmas(s):
     """Stop before any work when the custom sigmas list can't be used."""
     if s["sigma_problem"]:
         raise ValueError("[Nexus] " + s["sigma_problem"])
+
+
+def check_sampling(s):
+    """Stop before any work when this ComfyUI lacks the sampler or the
+    scheduler, or the custom sigmas list can't be used."""
+    check_sigmas(s)
+    problem = reg.sampling_problem(s["sampler"], None if s["sigmas"] else s["scheduler"])
+    if problem:
+        raise ValueError("[Nexus] " + problem)
 
 
 def _num(v, default, lo, hi):
@@ -325,7 +336,8 @@ def cond_key(s, cfg, chaining, weights=None):
         for k in ("ref_images", "ref_videos", "ref_audios"):
             files.append([[i["name"], i.get("use_audio"), refs.stamp(i["name"])]
                           for i in r[k]])
-        files.append(r["ref_image_size"])
+        files.append(r["ref_image_px"] if r["ref_image_size"] == "size"
+                     else r["ref_image_size"])
     if weights is None:
         weights = models.file_keys(cfg)
     clip_loras = [(identity, row["strength_clip"])
@@ -460,7 +472,8 @@ def _sigma_tensor(levels):
     return torch.tensor(levels, dtype=torch.float32)
 
 
-def sample(model, positive, latent, s, on_refine=None, main=None):
+def sample(model, positive, latent, s, on_refine=None, main=None,
+           watch=None):
     """The main pass, then the low-res refine when it is on: the example
     workflows' Refine Pass. The finished clip is noised back to start
     noise and finished again in lr_refine_steps steps (Start Noise splits
@@ -470,7 +483,8 @@ def sample(model, positive, latent, s, on_refine=None, main=None):
     sound, as the workflow does.
 
     main: a main pass kept from an earlier run with the same fingerprint;
-    then only the refine runs. Returns (main pass, finished clip)."""
+    then only the refine runs. watch: the live preview (nexus_preview), or
+    None. Returns (main pass, finished clip)."""
     noise = first("RandomNoise", noise_seed=s["seed"])
     guider = first("BasicGuider", model=model, conditioning=positive)
     sampler = first("KSamplerSelect", sampler_name=s["sampler"])
@@ -485,7 +499,8 @@ def sample(model, positive, latent, s, on_refine=None, main=None):
             sigmas = first("BasicScheduler", model=model,
                            scheduler=s["scheduler"], steps=s["steps"],
                            denoise=1.0)
-        out = call_node("SamplerCustomAdvanced", noise=noise, guider=guider,
+        out = call_node("SamplerCustomAdvanced", noise=noise,
+                        guider=watch.guider(guider) if watch else guider,
                         sampler=sampler, sigmas=sigmas, latent_image=latent)[0]
     if not s.get("lr_refine"):
         return out, out
@@ -499,7 +514,8 @@ def sample(model, positive, latent, s, on_refine=None, main=None):
     whole = models.full_steps(model)
     if whole is not model:
         guider = first("BasicGuider", model=whole, conditioning=positive)
-    refined = call_node("SamplerCustomAdvanced", noise=noise, guider=guider,
+    refined = call_node("SamplerCustomAdvanced", noise=noise,
+                        guider=watch.guider(guider, True) if watch else guider,
                         sampler=sampler, sigmas=tail, latent_image=out)[0]
     picture = call_node("LTXVSeparateAVLatent", av_latent=refined)[0]
     sound = call_node("LTXVSeparateAVLatent", av_latent=out)[1]
@@ -518,7 +534,7 @@ def _size(path):
         return None
 
 
-def write_clip_video(images, audio, path, kbps=192):
+def write_clip_video(images, audio, path, kbps=192, crf=16):
     from . import video_out
 
     def frames():
@@ -536,7 +552,7 @@ def write_clip_video(images, audio, path, kbps=192):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     info = {}
     video_out.write_video(frames, wave, rate, path, gpu=True, info=info,
-                          audio_bitrate=kbps)
+                          audio_bitrate=kbps, crf=crf)
     return info.get("encoder")
 
 
@@ -643,7 +659,7 @@ def make_clip(st, graph=None, send=lambda **kw: None, watch=None):
     t_start = time.perf_counter()
     no_plugin_node(graph)
     s = settings(st)
-    check_sigmas(s)
+    check_sampling(s)
     cfg = models.adapt(st)
     if not s["prompt"]:
         raise ValueError("[Nexus] The prompt is empty.")
@@ -690,7 +706,7 @@ def make_clip(st, graph=None, send=lambda **kw: None, watch=None):
     # outside Nexus/ so no chain can see them before publish_take commits.
     root = view.output_dir()
     os.makedirs(root, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".nexus-", dir=root) as staging:
+    with work_dirs.folder(root, ".nexus-") as staging:
         stage("save", "live", "Saving clip %d" % s["clip"])
         saved = mc.MiniMaxH3MotionContextSaveLatent().save(
             out, "%s/clip" % os.path.basename(staging), clip_index=s["clip"],
@@ -706,7 +722,7 @@ def make_clip(st, graph=None, send=lambda **kw: None, watch=None):
         video_path = os.path.join(staging, "clip_%05d.mp4" % s["clip"])
         shape, has_audio, encoder = _decode_video(out, vae, audio_vae, trim,
                                                   drop, video_path, track,
-                                                  s["frames"])
+                                                  s["frames"], s["lr_crf"])
         timings["decode"] = time.perf_counter() - t0
         stage("decode", "done", "%.0fs" % timings["decode"])
         kept, height, width = map(int, shape[:3])
@@ -744,7 +760,7 @@ def make_clip(st, graph=None, send=lambda **kw: None, watch=None):
 
 
 def _decode_video(out, vae, audio_vae, trim, drop, video_path, track=None,
-                  frames=0):
+                  frames=0, crf=16):
     """9, 10. Decode and trim the picture and sound, including the join.
     With an audio track the sound is the track's own, cut for the whole
     sampled clip (frames) and trimmed like any other, never the VAE's copy.
@@ -762,14 +778,42 @@ def _decode_video(out, vae, audio_vae, trim, drop, video_path, track=None,
         # Keep the join sound before Trim cuts it away.
         join = view.join_sound(audio["waveform"][0].float().cpu().numpy(),
                                int(audio["sample_rate"]), trim, reg.FPS)
+    last = bool(track and track["last"])
+    whole, sound = images, audio
     images, audio = mc.MiniMaxH3MotionContextTrim().trim(
         images, trim, audio, fps=reg.FPS, match_tail=True, geiru_drop=drop,
-        last_clip=bool(track and track["last"]))
-    encoder = write_clip_video(images, audio, video_path,
-                               **({"kbps": tracks.KBPS} if track else {}))
+        last_clip=last)
+    how = dict({"kbps": tracks.KBPS} if track else {}, crf=crf)
+    encoder = write_clip_video(images, audio, video_path, **how)
+    if drop and not last:
+        _save_ending(whole, sound, int(drop), video_path, how)
     if join is not None:
         view.save_join(view.join_path(video_path), join)
     return images.shape, audio is not None, encoder
+
+
+def _save_ending(images, audio, drop, video_path, how):
+    """Keep the frames and sound Geiru drop cut, beside the clip. Nothing
+    but the chain movie needs them, so a failure costs only that."""
+    try:
+        at = int(images.shape[0]) - drop
+        tail = None
+        if audio is not None and audio.get("waveform") is not None:
+            import torch
+            rate = int(audio["sample_rate"])
+            start = int(round((at - view.END_LEAD) / float(reg.FPS) * rate))
+            want = int(round((at + drop) / float(reg.FPS) * rate)) - start
+            wave = audio["waveform"][..., start:start + want]
+            if int(wave.shape[-1]) < want:
+                wave = torch.nn.functional.pad(
+                    wave, (0, want - int(wave.shape[-1])))
+            tail = {"waveform": wave, "sample_rate": rate}
+        part = os.path.splitext(video_path)[0] + ".part.mp4"
+        write_clip_video(images[at:], tail, part, **how)
+        os.replace(part, view.end_path(video_path))
+    except Exception as e:
+        log.warning("[Nexus] This clip's ending was not kept for the chain "
+                    "movie: %s", e)
 
 
 def _sampler_model(ready, cfg, s, trim):
@@ -791,13 +835,18 @@ def _sampler_model(ready, cfg, s, trim):
 
 
 def _sample_stages(st, s, cfg, ready, positive, latent, record, main_key,
-                   final_key, stage, timings, watch=None):
+                   final_key, stage, timings, on_model=None):
     """6, 7: the model and the sampling, skipping the main pass when an
     earlier run with the same fingerprint kept it. Returns (finished clip,
     names of the plugins that ran) and keeps both stages for later runs."""
     main = recall_stage(main_key) if s["lr_refine"] else None
-    _, trim, _ = record
+    _, trim, drop = record
     marks = {}
+    watch = None
+    if st.get("live_preview") is True:
+        from . import nexus_preview
+        watch = nexus_preview.Watch(
+            lambda **loop: stage("preview", "live", **loop), trim, drop)
 
     def refining():
         marks["refine"] = time.perf_counter()
@@ -808,11 +857,15 @@ def _sample_stages(st, s, cfg, ready, positive, latent, record, main_key,
 
     # what encoding the prompt and references left behind
     vram.between_steps("sampling")
+    # the memory class once it went well: an error clears RAM too
+    memory = None
     try:
         model = _sampler_model(ready, cfg, s, trim)
         model, latent, protected = protect(st, model, latent)
-        if watch is not None:
-            model = watch(model)
+        if on_model is not None:
+            model = on_model(model)
+        if watch:
+            watch.ready(model)
         t0 = time.perf_counter()
         if main is not None:
             stage("sample", "done", "reused")
@@ -823,12 +876,16 @@ def _sample_stages(st, s, cfg, ready, positive, latent, record, main_key,
             stage("sample", "live", "0 of %d" % s["steps"], total=s["steps"])
         first_pass, out = sample(model, positive, latent, s,
                                  on_refine=refining,
-                                 main=main[0] if main is not None else None)
+                                 main=main[0] if main is not None else None,
+                                 watch=watch)
+        memory = upscale_settings(st)["memory"]
     finally:
+        if watch:
+            watch.close()
         # the speed-patched copy goes as soon as sampling ends, error or not;
         # this run's own name for it has to go too, or nothing is freed
         model = None
-        models.CACHE.drop_sample()
+        models.CACHE.drop_sample(memory)
     out = keep_note(latent, out)
     record = _move(record, "cpu")
     if main is None:
@@ -1015,7 +1072,7 @@ def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
         vae, audio_vae = models.CACHE.vaes(cfg)
         ready = {"vae": vae, "audio_vae": audio_vae}
     send(stage="load", state="done", note="")
-    model = None
+    model = memory = None
     try:
         if refining:
             model = _sampler_model(ready, cfg, s, s["hold"])
@@ -1051,11 +1108,12 @@ def run_upscale(st, graph=None, unique_id=None, clip=None, movie=False,
             soundtrack=soundtrack, clip_sound=clip_sound, latent_path=None, sharpen=u["sharpen"], unique_id=unique_id,
             graph=upscale_graph(st, graph), reuse_latent=reuse_latent,
             upscale_mode="reference" if u["reference"] else "refine")
+        memory = u["memory"]
     finally:
         model = None
         # Chain Upscale on its own reads the card again
         vram.set_memory_class(None)
-        models.CACHE.drop_sample()
+        models.CACHE.drop_sample(memory)
     path = ((out or {}).get("result") or ("",))[0] or ""
     total = round(time.perf_counter() - t_start, 1)
     log.info("[Nexus] Upscaled %s of %s in %.0fs.", what, s["chain"], total)

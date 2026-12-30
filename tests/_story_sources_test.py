@@ -238,7 +238,7 @@ def main():
             pass
     RealLLM = node.StoryLLM
     node.StoryLLM = LLM
-    node._stop_llm = lambda: None
+    node.stop_llm = lambda: None
     os.remove(lat)
     for n in ("natalie.png", "diner.png"):
         Image.new("RGB", (900, 1600), (200, 100, 50)).save(os.path.join(INP, n))
@@ -534,7 +534,8 @@ def main():
                          base_thinking=False,
                          check=lambda: None,
                          llm=types.SimpleNamespace(server_url=lambda cfg, for_caption=False, on_wait=None: "u",
-                                                   chat=lambda *a, **k: "ok", CutOff=CutOff, stop=lambda: stops.append(1)))
+                                                   chat=lambda *a, **k: "ok",
+                                                   answer_room=lambda cfg, base, thinking: base * (4 if thinking else 1), CutOff=CutOff, stop=lambda: stops.append(1)))
     for name in ("story-plan", "dialogue", "continuation"):
         real.ask(real.prompt(name), "x")
     check("LLM steps named", seen == ["Loading the LLM", "Planning the story",
@@ -590,6 +591,43 @@ def main():
     node.log.setLevel(level)
     check("every step is logged by name", heard == ["[Story] Reading how the last clip ended: 0.0 s (wrote 9 tokens at 3.0/s)"]
           or (len(heard) == 1 and heard[0].startswith("[Story] Reading how the last clip ended: ") and "wrote 9 tokens" in heard[0]), heard)
+    # an online service: what it is doing is shown beside the step, and Stop reaches it
+    seen.clear()
+    ended = []
+
+    def online_chat(*a, tell=None, cancelled=None, **k):
+        tell("waiting for Gemini")
+        real._news = ("waiting for Gemini", time.time() - 47)
+        time.sleep(0.6)
+        tell("Gemini is busy, asking again in 5 s")
+        time.sleep(0.6)
+        if stop_now:
+            for _ in range(100):
+                if cancelled():
+                    ended.append(1)
+                    break
+                time.sleep(0.02)
+        return "ok"
+    stop_now, was_check = [], real.check
+    real.llm.chat = online_chat
+    real.ask(real.prompt("dialogue"), "x")
+    check("what the service is doing is shown", seen == ["Writing the dialogue", "Writing the dialogue (waiting for Gemini, 45 s)",
+                                                        "Writing the dialogue (Gemini is busy, asking again in 5 s)"], seen)
+    stop_now.append(1)
+    since = time.time()
+
+    def stop_soon():
+        if time.time() - since > 1.4:
+            raise RuntimeError("stopped")
+    real.check, real.done = stop_soon, lambda wait=None: None
+    try:
+        real.ask(real.prompt("dialogue"), "x")
+    except RuntimeError:
+        pass
+    time.sleep(0.2)
+    del real.done
+    real.check, real.llm.chat = was_check, was_chat
+    check("Stop reaches the request that is out", ended == [1])
     # out of room while thinking: asked again without
     asked = []
 
@@ -616,7 +654,7 @@ def main():
         check("a stop ends the wait and the LLM", time.time() - t1 < 1.5 and stops)
     # the LLM left loaded after a write from the panel
     stopped = []
-    node._stop_llm = lambda: stopped.append(1)
+    node.stop_llm = lambda: stopped.append(1)
     check("left loaded after Write next, stopped for any run", node._WARM["timer"] is not None
           and node.before_a_run({"a": 1}) == {"a": 1} and stopped == [1] and node._WARM["timer"] is None)
     node.before_a_run({})
@@ -646,6 +684,56 @@ def main():
     check("failure sent to the panel and kept in the state", done and "fell over" in done[0]["error"]
           and "fell over" in node.view(where, eng.load(ppath))["error"] and not node.LOCK.locked(), done)
     FakeLLM.ask = orig_ask
+
+    # ---- Describe: now, in the background, and what the panel shows of it ----
+    os.makedirs(INP, exist_ok=True)
+    Image.new("RGB", (64, 64), "red").save(os.path.join(INP, "door.png"))
+    ui3 = json.dumps({"story": {"idea": "x", "chain": "described", "extra_refs": ["door.png"], "mode": "ref"}})
+    seen_by = types.SimpleNamespace(fail=False)
+
+    class Looker(FakeLLM):
+        identity = "one"
+
+        def __init__(self, **k):
+            super().__init__()
+            self.captions, self.llm, self.cfg = node.Captions(), types.SimpleNamespace(who=lambda c, p: "m"), {}
+            self.can_see = True
+
+        def ask(self, system, text, pictures=(), *a, **k):
+            if seen_by.fail:
+                raise RuntimeError("the service is busy")
+            return " A red door. %d " % len(pictures)
+
+        def done(self):
+            pass
+    was_llm, node.StoryLLM = node.StoryLLM, Looker
+    where3 = node.Where({}, node.parse_ui(ui3), "2")
+    check("no description yet", node.view(where3, eng.load(where3.path))["described"] == {})
+
+    def describe_now(key):
+        events.clear()
+        node.LOCK.acquire()
+        node.write_in_background(where3, 0, "2", key)
+        for _ in range(200):
+            if any(p.get("done") for _, p in events):
+                break
+            time.sleep(0.05)
+        return [p for _, p in events if p.get("done")][0]
+    got = describe_now("door.png")
+    check("Describe answers with the description", got["view"] and got["view"]["about"] == "door.png"
+          and got["view"]["told"]["text"] == "A red door. 1" and not got["error"], got)
+    check("and the panel shows it for an empty note", got["view"]["described"] == {"door.png": "A red door. 1"}, got["view"]["described"])
+    noted = node.Where({}, node.parse_ui(json.dumps({"story": dict(json.loads(ui3)["story"], ref_notes={"door.png": "mine"})})), "2")
+    check("a note of your own comes first", node.descriptions(noted) == {})
+    seen_by.fail = True
+    got = describe_now("door.png")
+    check("a failed Describe says why and keeps the old description", "busy" in got["error"] and not got["view"]["told"]
+          and got["view"]["described"] == {"door.png": "A red door. 1"}, got)
+    got = describe_now("gone.png")
+    check("a missing picture is said", "input folder" in got["error"], got["error"])
+    node._new_job(where3.path, 2, "Starting")
+    check("the next job starts clean", node.JOB["told"] is None and node.JOB["about"] == "")
+    node.StoryLLM = was_llm
 
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     return 1 if FAILS else 0

@@ -52,7 +52,6 @@ import json
 import logging
 import os
 import shutil
-import tempfile
 import threading
 import time
 import urllib.error
@@ -63,6 +62,7 @@ import uuid
 from . import mv_preview
 from . import mv_worker
 from . import nexus_view as view
+from . import work_dirs
 
 log = logging.getLogger("h3_motion_context")
 
@@ -1195,7 +1195,7 @@ class Farm:
                 root = view.output_dir()
                 os.makedirs(root, exist_ok=True)
                 # outside Nexus/, where no chain can see it
-                staging = tempfile.mkdtemp(prefix=".nexus-", dir=root)
+                staging = work_dirs.make(root, ".nexus-")
                 parcel = self.job.pack(this.shot.row, self.lock, staging)
                 parcel.use(gpu)
                 files = parcel.seal()

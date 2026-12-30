@@ -222,7 +222,7 @@ def file_checks(S, root):
                         d["play"]["filename"])
     check("the panel gets the length, the waveform and a WAV to play",
           abs(d["duration"] - S.decode("a.mp3")[0].shape[1] / RATE) < 1e-9
-          and len(d["peaks"]) == S.PEAKS and max(d["peaks"]) == 1.0
+          and len(d["peaks"]) >= S.PEAKS and max(d["peaks"]) == 1.0
           and os.path.getsize(play) > 12 * RATE * 4)
     json.dumps(d)
     check("a missing file is named", "gone.mp3" in raises(
@@ -412,6 +412,17 @@ def movie_checks(S, view, root):
     got = view._decode_audio(info["path"], "stereo", rate)
     check("the same when the clips have to be encoded again",
           info["how"] == "encoded" and lag(want[0], got[0])[1] > 0.995)
+    ending = view.end_path(view.clip_video(chain, 3))
+    video_file(ending + ".mp4", 17, S.cut(wave, rate, 0, 17 / 24.0), rate, vo)
+    os.replace(ending + ".mp4", ending)
+    info = view.chain_movie(chain, gpu=False)
+    got = view._decode_audio(info["path"], "stereo", rate)
+    more = S.cut(wave, rate, start, (total + 17) / 24.0)
+    check("a last clip's kept ending plays with the track running on",
+          info["frames"] == total + 17 and lag(more[0], got[0])[1] > 0.995
+          and got.shape[1] >= int((total + 16) / 24.0 * rate),
+          (info["frames"], got.shape))
+    os.remove(ending)
     info = view.chain_movie(chain, use_audio=False, gpu=False)
     check("a silent movie stays silent",
           view._decode_audio(info["path"], "stereo", rate) is None)

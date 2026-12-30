@@ -11,7 +11,7 @@ graphics card memory and keep its RAM copy, so the next load comes from RAM.
 These helpers do that for Dynamic VRAM models, and unload every other model
 fully, as before.
 
-Every ComfyUI function used here is looked up first. On a ComfyUI without
+Every ComfyUI function used here is looked up first, or its absence caught. On a ComfyUI without
 them (no Dynamic VRAM) both helpers do exactly what the code did before.
 Torch-free.
 """
@@ -272,23 +272,19 @@ def keeping():
     return _KEEP[0]
 
 
-def let_go(model):
-    """A copy of a model is about to be dropped. Unloads it (unload_now), or,
-    with the clean-up switched off, leaves it on the card and holds on to the
-    loaded copies: ComfyUI hands the weights over to the next copy it loads,
-    which it can only do while the last one is still alive. Copies that are
-    no longer loaded are let go."""
-    loaded = None
-    if model is not None and _KEEP[0]:
-        try:
-            import comfy.model_management as mm
-            loaded = getattr(mm, "current_loaded_models", None)
-        except ImportError:
-            pass
+def _hold(model):
+    """With the clean-up switched off: leaves a copy of a model that is about
+    to be dropped on the card, and holds on to the loaded copies. ComfyUI
+    hands the weights over to the next copy it loads, which it can only do
+    while the last one is still alive. Copies that are no longer loaded are
+    let go. False when this ComfyUI cannot say what is loaded."""
+    try:
+        import comfy.model_management as mm
+        loaded = getattr(mm, "current_loaded_models", None)
+    except ImportError:
+        loaded = None
     if loaded is None:
-        unload_now(model)
-        forget_unloaded()
-        return
+        return False
     base = getattr(model, "clone_base_uuid", None)
 
     def same(m):
@@ -302,6 +298,7 @@ def let_go(model):
             return False
     models = [getattr(e, "model", None) for e in list(loaded)]
     _HELD[:] = [m for m in models if m is not None and same(m)]
+    return True
 
 
 def forget_unloaded():
@@ -324,6 +321,80 @@ def make_room(size):
     _release_compiler_graph(mm)
     mm.soft_empty_cache()
     mm.free_memory(size, mm.get_torch_device())
+
+
+# The copy of the diffusion model Nexus keeps between runs (a weak
+# reference): what let_go hands a finished copy's RAM to.
+_HOME = [None]
+
+
+def set_home(model):
+    import weakref
+    try:
+        _HOME[0] = weakref.ref(model) if model is not None else None
+    except TypeError:
+        _HOME[0] = None
+
+
+def let_go(copy, value=None):
+    """A copy of a model has done its work and is about to be thrown away.
+    With the clean-up switched off it stays loaded (_hold), otherwise what
+    stays depends on the memory class (_hand_over). value: the class picked
+    in the panel, or None for the one in use. Whether the model, or its RAM
+    copy, was kept."""
+    if copy is None:
+        return False
+    if _KEEP[0] and _hold(copy):
+        return True
+    kept = _hand_over(copy, value)
+    forget_unloaded()
+    return kept
+
+
+def _hand_over(copy, value=None):
+    """8 and 16: off the graphics card and out of RAM (unload_now). 24 and 32:
+    off the graphics card only, so the next clip starts from RAM. value: the
+    memory class picked in the panel, or None for the one in use.
+
+    All copies of a model share one set of weights, but ComfyUI's list of
+    loaded models names the copy that ran, and an entry whose copy is gone
+    can neither be used again nor pushed out of RAM. So the copy Nexus keeps
+    takes its place, through ComfyUI's own loader, which swaps copies
+    without giving up the RAM one. Anything unexpected ends in the full
+    unload. Whether the RAM copy was kept."""
+    home = _HOME[0]() if _HOME[0] is not None else None
+    base = getattr(copy, "model", None)
+    if home is None or base is None or getattr(home, "model", None) is not base \
+            or not _dynamic(home) or not keeps_ram(value):
+        unload_now(copy)
+        return False
+    try:
+        import comfy.model_management as mm
+        held = [m for m in (getattr(lm, "model", None)
+                            for lm in list(mm.current_loaded_models))
+                if m is not None and getattr(m, "model", None) is base]
+        if not held:
+            unload_now(copy)
+            return False
+        if any(m is not home for m in held):
+            for m in held:                  # room first, then the swap
+                m.partially_unload(m.offload_device, UNLOAD_ALL)
+            mm.load_models_gpu([home])
+        home.partially_unload(home.offload_device, UNLOAD_ALL)
+        # not in use: ComfyUI may push it out when RAM runs short
+        state = getattr(base, "dynamic_pins", {}).get(home.load_device)
+        if state is not None:
+            state["active"] = False
+        mm.soft_empty_cache()
+        _LOG.info("[H3 MC] model off the graphics card, RAM copy kept. %s",
+                  memory_text())
+        return True
+    except Exception as e:
+        _LOG.warning("[H3 MC] Could not keep the model's RAM copy (%r); "
+                     "unloading it fully.", e)
+        unload_now(copy)
+        unload_now(home)
+        return False
 
 
 def _orphans():
@@ -681,6 +752,14 @@ def set_memory_class(value):
 
 def memory_class():
     return _CLASS[0] or detected_class()
+
+
+def keeps_ram(value=None):
+    """Whether this memory class (None: the one in use) keeps model copies
+    in RAM between steps."""
+    if value is None:
+        return memory_class() in KEEP_RAM_CLASSES
+    return (value if value in CLASSES else detected_class()) in KEEP_RAM_CLASSES
 
 
 def clear_for(why):

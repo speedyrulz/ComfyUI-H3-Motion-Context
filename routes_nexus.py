@@ -21,9 +21,21 @@
                        where each sits on its audio track
   GET  song            an audio track's length, waveform and a copy the
                        browser can jump around in exactly
+  GET  thumb           a small copy of a picture in the input or output
+                       folder, or of a video's first frame, for the panels
+  GET  files           pictures, videos or sounds in the input or output
+                       folder, for the panel's file menu
+  POST files/bring     copy a file from output into input/from_output
   GET  llm             LLM model files, where llama-server is, what is
                        running, and the system prompt library
   POST llm/stop        stop the LLM Nexus runs
+  GET  llm/now         what Enhance or Describe is doing
+  POST llm/cancel      stop that Enhance or Describe
+  GET  lyrics/model    whether the model that times lyrics is there
+  POST lyrics/download get it from Hugging Face in the background
+  POST lyrics/convert  an .lrc into what the box holds
+  POST lyrics/save     the lyrics as an .lrc in the chain's folder
+  POST lyrics/time     when each line and word of the track is sung
   POST enhance         write the enhanced prompt
   POST caption         describe one picture, or a video's first frame
   GET  prompts/text    one system prompt's text
@@ -45,9 +57,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 
 from . import nexus_presets as store
 from . import nexus_registry as reg
+from .safe_paths import tidy
 
 log = logging.getLogger("h3_motion_context")
 
@@ -386,7 +400,7 @@ def register_nexus_routes():
         return data if isinstance(data, dict) else None
 
     def _bad(msg, status=400):
-        return web.json_response({"error": msg}, status=status)
+        return web.json_response({"error": tidy(msg)}, status=status)
 
     @routes.get(PREFIX + "/models")
     async def _models(request):
@@ -399,6 +413,7 @@ def register_nexus_routes():
         import asyncio
         gpu = await asyncio.get_running_loop().run_in_executor(
             None, gpu_codecs)
+        from .nexus_preview import decoder_file
         spec = reg.client_spec()
         offered(spec["model_patches"])
         return web.json_response({
@@ -409,6 +424,7 @@ def register_nexus_routes():
             "installed": {p["node"]: has_node(p["node"])
                           for p in reg.MODEL_PATCHES},
             "plugins": plugins(),
+            "taeh3": decoder_file() is not None,
             "gguf_ready": has_node("UnetLoaderGGUF"),
             "refmods": refs.refmod_names(),
             "refmods_ready": refs.refmods_installed(),
@@ -423,7 +439,7 @@ def register_nexus_routes():
             st = json.loads(q.get("st") or "{}")
             got = refine_plan(q.get("w"), q.get("h"), q.get("frames"), st)
         except Exception as e:
-            got = {"error": str(e)}
+            got = {"error": tidy(e)}
         return web.json_response(got)
 
     @routes.get(PREFIX + "/vram_room")
@@ -442,8 +458,9 @@ def register_nexus_routes():
     async def _sigmas(request):
         q = request.rel_url.query
         name = q.get("scheduler") or ""
-        if name not in reg.SCHEDULERS:
-            return _bad("Unknown scheduler: %s" % name)
+        problem = reg.sampling_problem(None, name)
+        if problem:
+            return _bad(problem)
         try:
             from .nexus_models import schedule
             steps = min(reg.SIGMA_STEPS_MAX, max(1, int(q.get("steps") or 0)))
@@ -515,6 +532,8 @@ def register_nexus_routes():
             return _bad("Bad request body.")
         try:
             prefs = store.save_prefs(user_dir(), data)
+        except ValueError as e:         # an API key that can't be one
+            return _bad(str(e))
         except OSError as e:
             return _bad("Could not save: %s" % e, 500)
         return web.json_response(prefs)
@@ -618,7 +637,22 @@ def register_nexus_routes():
             return _bad("Confirm the chain folder before clearing it.")
         if _rendering():
             return _bad("Wait for the render to finish before clearing a chain.", 409)
-        return await _guard(view.clear_chain, d["chain"])
+        from . import nexus_story
+        return await _guard(nexus_story.clear_chain, d["chain"])
+
+    @routes.post(PREFIX + "/upscales/clear")
+    @require_same_origin
+    async def _upscales_clear(request):
+        """Clear upscales. Without "sure" it only says how much there is."""
+        d = await _body(request)
+        if not d or not isinstance(d.get("chain"), str):
+            return _bad("Confirm the chain folder before clearing it.")
+        out = d.get("out") if isinstance(d.get("out"), str) else ""
+        if d.get("sure") is not True:
+            return await _guard(view.upscales_size, d["chain"], out)
+        if _rendering():
+            return _bad("Wait for the run to finish before clearing upscales.", 409)
+        return await _guard(view.clear_upscales, d["chain"], out)
 
     @routes.post(PREFIX + "/takes/clear")
     @require_same_origin
@@ -715,9 +749,44 @@ def register_nexus_routes():
         return web.Response(body=body, content_type="image/png",
                             headers={"Cache-Control": "no-store"})
 
+    @routes.get(PREFIX + "/thumb")
+    async def _thumb(request):
+        # read only, input and output folders only
+        import folder_paths
+        from . import nexus_files, thumbs
+        q = request.rel_url.query
+        try:
+            path = nexus_files.find(q.get("from") or "input", q.get("name"))
+            if not path:
+                return _bad("That file is not there.", 404)
+            tag = '"%s"' % thumbs.key(path)
+            # no-cache: the browser keeps it, and asks if it is still right
+            headers = {"Cache-Control": "no-cache", "ETag": tag}
+            if request.headers.get("If-None-Match") == tag:
+                return web.Response(status=304, headers=headers)
+            data = await _off(thumbs.get, path, folder_paths.get_temp_directory())
+        except (OSError, ValueError) as e:
+            return _bad(str(e))
+        return web.Response(body=data, content_type=thumbs.kind(data),
+                            headers=headers)
+
+    @routes.get(PREFIX + "/files")
+    async def _files(request):
+        from . import nexus_files
+        q = request.rel_url.query
+        return await _guard(nexus_files.listing, q.get("from"), q.get("kind"))
+
+    @routes.post(PREFIX + "/files/bring")
+    @require_same_origin
+    async def _files_bring(request):
+        from . import nexus_files
+        d = await _body(request)
+        return await _guard(lambda: {"name": nexus_files.bring((d or {}).get("name"))})
+
     # ---- the enhancer, captions and system prompts (nexus_enhance.py) ----
     from . import nexus_enhance as enh
     from . import nexus_llm as llm
+    from . import nexus_lyrics as lyrics
     from . import nexus_story
     llm.shutdown_at_exit()
 
@@ -736,10 +805,23 @@ def register_nexus_routes():
         files = await _off(llm.list_gguf)
         server = await _off(llm.server_status, cfg["exe"])
         return web.json_response({
-            **files, "exe": server["exe"], "exe_problem": server["problem"],
-            "running": llm.running(),
+            **files, "exe": tidy(server["exe"]) if server["exe"] else None,
+            "exe_problem": server["problem"], "flags_ok": llm.flags_allowed(),
+            "running": llm.running_shown(),
             "prompts": enh.library(user_dir()),
             "kind_labels": enh.KIND_LABELS, "built_in": enh.BUILT_IN})
+
+    @routes.post(PREFIX + "/llm/models")
+    @require_same_origin
+    async def _llm_models(request):
+        # which service, and its key, come from this computer's prefs, never
+        # from the request
+        cfg = llm.config(store.load_llm(user_dir()))
+        try:
+            return web.json_response({"service": cfg["service"], "url": cfg["url"],
+                                      "models": await _off(llm.service_models, cfg)})
+        except RuntimeError as e:
+            return _bad(str(e))
 
     @routes.post(PREFIX + "/llm/stop")
     @require_same_origin
@@ -747,7 +829,22 @@ def register_nexus_routes():
         await _off(llm.stop)
         return web.json_response({"ok": True, "running": None})
 
-    async def _llm_job(work, *args):
+    @routes.get(PREFIX + "/llm/now")
+    async def _llm_now(request):
+        watch = llm.NOW["watch"]
+        return web.json_response({"now": llm.progress(*watch.news) if watch else ""})
+
+    @routes.post(PREFIX + "/llm/cancel")
+    @require_same_origin
+    async def _llm_cancel(request):
+        watch = llm.NOW["watch"]
+        if watch:
+            log.info("[Nexus] Stop was pressed.")
+            watch.gone.set()
+        return web.json_response({"ok": True})
+
+    async def _llm_job(what, work, pictures=False):
+        """Run work(watch) for the panel, one at a time."""
         if _rendering():
             return _bad("Wait for the render to finish. The LLM would take "
                         "memory the video model is using.", 409)
@@ -756,13 +853,91 @@ def register_nexus_routes():
         if not llm.REQUEST.acquire(blocking=False):
             return _bad("The LLM is still busy with the last request.", 409)
         try:
-            return web.json_response(await _off(work, *args))
+            cfg = enh.llm_config(user_dir())
+            return web.json_response(await _off(
+                llm.followed, llm.Watch(what), cfg, work, pictures))
         except (RuntimeError, ValueError, OSError) as e:
             return _bad(str(e))
         except ImportError as e:
             return _bad("A package is missing: %s" % e, 500)
         finally:
             llm.REQUEST.release()
+
+    async def _lyrics_job(what, model, work):
+        """As _llm_job, for the model that times lyrics."""
+        if _rendering():
+            return _bad("Wait for the render to finish. It needs the graphics card.", 409)
+        if nexus_story.writing():
+            return _bad("Story is writing a clip. Wait for it to finish.", 409)
+        if not llm.REQUEST.acquire(blocking=False):
+            return _bad("The LLM is still busy with the last request.", 409)
+        try:
+            return web.json_response(await _off(
+                llm.followed, llm.Watch(what), {"model": model, "own_server": False}, work))
+        except (RuntimeError, ValueError, OSError) as e:
+            return _bad(str(e))
+        except ImportError as e:
+            return _bad("A package is missing: %s" % e, 500)
+        finally:
+            llm.REQUEST.release()
+
+    @routes.get(PREFIX + "/lyrics/model")
+    async def _lyrics_model(request):
+        return web.json_response(await _off(lyrics.state))
+
+    @routes.post(PREFIX + "/lyrics/download")
+    @require_same_origin
+    async def _lyrics_download(request):
+        lyrics.start_download()
+        return web.json_response(await _off(lyrics.state))
+
+    @routes.post(PREFIX + "/lyrics/convert")
+    @require_same_origin
+    async def _lyrics_convert(request):
+        data = await _body(request)
+        if data is None:
+            return _bad("Bad request body.")
+        text = str(data.get("text") or "")[:200000]
+        text, words = lyrics.opened(text)
+        return web.json_response({"text": text, "words": words})
+
+    @routes.post(PREFIX + "/lyrics/save")
+    @require_same_origin
+    async def _lyrics_save(request):
+        data = await _body(request)
+        if data is None:
+            return _bad("Bad request body.")
+        words = data.get("words")
+        try:
+            return web.json_response({"file": await _off(
+                lyrics.save, str(data.get("chain") or ""), str(data.get("song") or ""),
+                str(data.get("text") or "")[:200000], words if isinstance(words, dict) else None)})
+        except (OSError, ValueError) as e:
+            return _bad(tidy("Couldn't save the lyrics: %s" % e))
+
+    @routes.post(PREFIX + "/lyrics/time")
+    @require_same_origin
+    async def _lyrics_time(request):
+        data = await _body(request)
+        if data is None:
+            return _bad("Bad request body.")
+        path = refs.input_path(str(data.get("song") or ""))
+        if not path:
+            return _bad("The audio track is not in the input folder any more.")
+        language = str(data.get("language") or "")
+        if language and not re.fullmatch("[a-z]{2,3}", language):
+            return _bad("Unknown language.")
+        text = str(data.get("text") or "")[:200000]
+        if not await _off(lyrics.ready):
+            return _bad("The model that times lyrics isn't downloaded yet.")
+
+        def work(watch):
+            watch.hear("making room")
+            llm.stop()
+            llm.free_own_server(enh.llm_config(user_dir()))
+            llm.free_comfy_memory()
+            return lyrics.time_song(path, text, language, watch, bool(data.get("keep")))
+        return await _lyrics_job("Timing the lyrics", lyrics.NAME, work)
 
     @routes.post(PREFIX + "/enhance")
     @require_same_origin
@@ -772,8 +947,8 @@ def register_nexus_routes():
             return _bad("Bad request body.")
         st = data.get("state") if isinstance(data.get("state"), dict) else {}
         mods = data.get("refmods") if isinstance(data.get("refmods"), list) else []
-        return await _llm_job(
-            lambda: dict(enh.enhance(st, user_dir(), mods), running=llm.running()))
+        return await _llm_job("Writing the prompt", lambda watch: dict(
+            enh.enhance(st, user_dir(), mods, watch=watch), running=llm.running_shown()))
 
     @routes.post(PREFIX + "/caption")
     @require_same_origin
@@ -788,8 +963,9 @@ def register_nexus_routes():
         role = data.get("role")
         role = role if role in enh.CAPTION_ROLES else None
         return await _llm_job(
-            lambda: {"text": enh.caption(path, st, user_dir(), role=role),
-                     "running": llm.running()})
+            "Describing %s" % os.path.basename(path),
+            lambda watch: {"text": enh.caption(path, st, user_dir(), role=role, watch=watch),
+                           "running": llm.running_shown()}, pictures=True)
 
     @routes.get(PREFIX + "/prompts/text")
     async def _prompt_text(request):

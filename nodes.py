@@ -46,6 +46,7 @@ except ImportError:  # ComfyUI always ships safetensors; belt and braces
 from . import clip_record
 from .layout_contract import ensure as _ensure_layout_contract
 from .layout_contract import is_checked as _layout_checked
+from .safe_paths import outside, tidy
 
 _LOG = logging.getLogger("h3_motion_context")
 
@@ -77,18 +78,6 @@ HOLD = "masked"
 # Geiru Context's drop_last: the previous clip is treated as ending this
 # many frames early. A whole 1, 4, 4, 4, 4 cycle (17 frames, 5 steps).
 GEIRU_FRAMES = 17
-
-
-def _output_linked(graph, unique_id, slot):
-    """True when any node in the run takes output `slot` of node
-    `unique_id` as an input."""
-    for spec in (graph or {}).values():
-        for value in ((spec or {}).get("inputs") or {}).values():
-            if (isinstance(value, (list, tuple)) and len(value) == 2
-                    and str(value[0]) == str(unique_id)
-                    and isinstance(value[1], int) and value[1] == int(slot)):
-                return True
-    return False
 
 
 def _drop_frames(geiru_drop):
@@ -324,7 +313,7 @@ class MiniMaxH3MotionContext:
             },
             # the run's own list of nodes, read only to check that the
             # latent output is wired to something
-            "hidden": {"graph": "PROMPT", "unique_id": "UNIQUE_ID"},
+            "hidden": {"graph": "DYNPROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("CONDITIONING", "INT", "LATENT", "INT")
@@ -353,8 +342,9 @@ class MiniMaxH3MotionContext:
             return (conditioning, 0,
                     _with_note(latent, hold=HOLD, held=None, context=False,
                                geiru_drop=drop), drop)
-        if graph and unique_id is not None \
-                and not _output_linked(graph, unique_id, 2):
+        graph = clip_record.live_graph(graph)
+        if str(unique_id) in graph \
+                and not clip_record.output_linked(graph, unique_id, 2):
             # the held frames travel in the latent output. With it unwired
             # the sampler gets the empty latent, and the chain loses its
             # join with no error anywhere.
@@ -505,11 +495,23 @@ class MiniMaxH3MotionContext:
         first = int(round(FRAME_RESCALE * _pixel_frames(start)))
         a_steps = int(round(FRAME_RESCALE * held_frames))
         a_steps = min(a_steps, int(pa.shape[-1]) - first)
-        if a_steps < 1 or first + a_steps > int(pa.shape[-1]) or \
-                a_steps * 2 >= int(a.shape[-1]):
+        if a_steps < 1:
             raise ValueError("h3_motion_context: the previous clip's sound is "
-                             "too short to hold %d audio steps from step %d"
-                             % (a_steps, first))
+                             "too short: it ends at audio step %d, before the "
+                             "held part starts at step %d"
+                             % (int(pa.shape[-1]), first))
+        if a_steps * 2 >= int(a.shape[-1]):
+            need = _pixel_frames(total)
+            while int(round(FRAME_RESCALE * need)) <= a_steps * 2:
+                need += 17
+            raise ValueError("h3_motion_context: this clip is too short. At "
+                             "%d frames it cannot hold %d frames of the "
+                             "previous clip's sound%s. Make it %d frames or "
+                             "longer."
+                             % (_pixel_frames(total), held_frames,
+                                " (%d held and %d of Geiru drop)"
+                                % (frames, held_frames - frames)
+                                if held_frames > frames else "", need))
         if tuple(pa.shape[1:-1]) != tuple(a.shape[1:-1]):
             raise ValueError("h3_motion_context: the previous clip's sound is "
                              "%s, this one %s"
@@ -762,9 +764,9 @@ def _under_root(root, path, default=""):
     Relative paths join onto root. Compared case-insensitively where the
     filesystem is (normcase), so D:\\Temp and D:\\TEMP are the same root.
     """
-    root = os.path.realpath(root)
+    given, root = root, os.path.realpath(root)
     p = (path or "").strip().strip('"').strip("'") or default
-    if not p:
+    if not p or outside(p, root, given):
         return None
     resolved = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p))
     r, c = os.path.normcase(root), os.path.normcase(resolved)
@@ -955,7 +957,7 @@ def register_chain_routes():
             exists = _clip_slot_exists(data.get("latent_path"),
                                        int(data.get("clip_index", 1)))
         except (ValueError, TypeError, OSError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            return web.json_response({"error": tidy(exc)}, status=400)
         return web.json_response({"exists": exists})
 
     @server.routes.post("/h3_motion_context/clear_target")
@@ -982,7 +984,7 @@ def register_chain_routes():
                         {"error": "Wait until the render queue is idle."}, status=409)
                 n = _clear_clip_slots(folder, missing_ok=False)
         except (ValueError, TypeError, OSError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            return web.json_response({"error": tidy(exc)}, status=400)
         return web.json_response({"removed": n})
 
     register_chain_routes._done = True
@@ -1064,7 +1066,7 @@ class MiniMaxH3MotionContextSaveLatent:
                                "refines it with exactly this prompt and these "
                                "references, without a text encoder."}),
             },
-            "hidden": {"graph": "PROMPT", "unique_id": "UNIQUE_ID"},
+            "hidden": {"graph": "DYNPROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("STRING",)
@@ -1171,6 +1173,7 @@ class MiniMaxH3MotionContextSaveLatent:
         being run. One that cannot be read is recorded as a problem and
         warned about, never stops the save: Chain Upscale refuses that
         clip only if asked to use the clip's LoRAs."""
+        graph = clip_record.live_graph(graph)
         if not graph or unique_id is None:
             return ""
         loras, problem = clip_record.lora_chain(graph, unique_id)
