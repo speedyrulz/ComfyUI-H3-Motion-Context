@@ -466,6 +466,29 @@ def fill_fields(cfg, system, msg, prompt, gone, fields, seed, pictures, labels):
     return prompt
 
 
+_REFERENCE = re.compile(r"<(Picture|Video|Audio) ?(\d+)>", re.I)
+_MENTIONED = re.compile(r"\b(Picture|Video|Audio) ?(\d+)\b", re.I)
+
+
+def made_up_refs(prompt, told):
+    """The references a prompt uses that the LLM was never told of, like
+    "<Video 1>" when there is no video. told: the message it was sent, which
+    lists every one there is."""
+    known = {(kind.lower(), int(n)) for kind, n in _MENTIONED.findall(told)}
+    out = []
+    for kind, n in _REFERENCE.findall(prompt):
+        label = "<%s %d>" % (kind.capitalize(), int(n))
+        if (kind.lower(), int(n)) not in known and label not in out:
+            out.append(label)
+    return out
+
+
+def refs_rejected(odd):
+    """What to tell the LLM about them."""
+    return ("It used %s, but there is no such reference. Use only the references listed above, "
+            "and choose the task type and the wording that fit them." % ", ".join(odd))
+
+
 def _log_draft(text):
     """The answer that didn't pass, as the LLM wrote it, so the log shows why."""
     log.info("[Story] What the LLM wrote:\n    %s", "\n    ".join(text.strip().splitlines()))
@@ -475,7 +498,8 @@ def write_checked(cfg, system, msg, lines, earlier, seed, header="", pictures=()
                   fields=()):
     """Ask for a prompt. If it leaves out a field or two of its format, ask
     for just those. If it copies an earlier clip, or is still missing fields,
-    ask once more for all of it, saying so. If it leaves out a given line or
+    ask once more for all of it, saying so; the same when it uses a reference there isn't.
+    If it leaves out a given line or
     makes up speech, repair it with a focused edit rather than a rewrite.
     Returns (prompt, removed, warnings)."""
     prev = [c["prompt"] for c in earlier]
@@ -489,7 +513,8 @@ def write_checked(cfg, system, msg, lines, earlier, seed, header="", pictures=()
     if gone and not rep and len(gone) * 2 <= len(fields):
         prompt = fill_fields(cfg, system, msg, prompt, gone, fields, seed, pictures, labels)
         rep, gone = repeats(prompt, earlier, header), missing_fields(prompt, fields)
-    if rep or gone:
+    odd = made_up_refs(prompt, msg)
+    if rep or gone or odd:
         _log_draft(text)
         why = []
         if rep:
@@ -500,16 +525,24 @@ def write_checked(cfg, system, msg, lines, earlier, seed, header="", pictures=()
             why.append("These fields were missing or empty: %s. Write the whole prompt again "
                        "with every field filled, in this order: %s."
                        % (", ".join(gone), ", ".join(fields)))
+        if odd:
+            why.append(refs_rejected(odd))
         why = " ".join(why)
         log.info("[Story] Asking the LLM again: %s", why)
-        text = cfg.ask(system, msg + "\n\nYOUR LAST DRAFT WAS REJECTED. " + why
-                       + remind,
-                       list(pictures), list(labels), seed=seed + 1)
+        try:
+            text = cfg.ask(system, msg + "\n\nYOUR LAST DRAFT WAS REJECTED. " + why
+                           + remind,
+                           list(pictures), list(labels), seed=seed + 1)
+        except RuntimeError as e:
+            if rep or gone:
+                raise
+            # only a wrong reference: the first draft is better than none
+            log.warning("[Story] Asking again failed (%s); the first draft is kept.", e)
         again, more = clean_answer(text, prev)
         again = tidy_fields(again, fields)
-        lost = missing_fields(again, fields)
-        if rep or len(lost) < len(gone):      # else the first draft was no worse
-            prompt, gone = again, lost
+        lost, still = missing_fields(again, fields), made_up_refs(again, msg)
+        if rep or len(lost) + len(still) < len(gone) + len(odd):   # else the first draft was no worse
+            prompt, gone, odd = again, lost, still
             removed += more
             rep = repeats(prompt, earlier, header)
         if rep:
@@ -517,7 +550,9 @@ def write_checked(cfg, system, msg, lines, earlier, seed, header="", pictures=()
                             % (rep[0], rep[1] * 100))
         if gone:
             warnings.append("has nothing in these fields: " + ", ".join(gone))
-        if rep or gone:
+        if odd:
+            warnings.append("uses %s, and there is no such reference" % ", ".join(odd))
+        if rep or gone or odd:
             _log_draft(text)
     miss, extra = check_speech(prompt, lines)
     if miss or extra:
@@ -759,6 +794,11 @@ def user_beat(data, k):
     return locked_beats(data).get(int(k), "")
 
 
+def lock_beats(data, lock):
+    """The panel's Lock all and Unlock all."""
+    data["locked"] = sorted(int(n) for n in data.get("beats") or {}) if lock else []
+
+
 def set_beat(data, n, text=None, lock=None):
     """The panel's beat edits. New text locks the beat; lock=False hands it
     back to the LLM."""
@@ -865,17 +905,23 @@ def plan_update(cfg, data, k, motion, inventory, frames, fps, held, trim, seed,
 # references
 # ---------------------------------------------------------------------------
 
+def caption_key(cfg, jpgs, what, prompt="caption"):
+    """What a description is kept under: the pictures' fingerprint (jpgs, or
+    the fingerprint itself), then what they were described as, by which model
+    and with which system prompt."""
+    return "%s:%s" % (jpgs if isinstance(jpgs, str) else fingerprint(*jpgs),
+                      fingerprint(what, cfg.prompt(prompt), getattr(cfg, "identity", "")))
+
+
 def _caption(cfg, data, jpgs, what, labels, seed, blind, prompt="caption"):
     """Pictures in words, asked for once. Kept in cfg.captions when the
-    caller shares them between stories, else in this story. The key starts
-    with the pictures' fingerprint, then what they were described as, by
-    which model and with which system prompt."""
+    caller shares them between stories, else in this story (caption_key)."""
     shared = getattr(cfg, "captions", None)
     cache = data.setdefault("captions", {}) if shared is None else shared
     if not cfg.can_see:
         raise RuntimeError(blind)
     system = cfg.prompt(prompt)
-    key = "%s:%s" % (fingerprint(*jpgs), fingerprint(what, system, getattr(cfg, "identity", "")))
+    key = caption_key(cfg, jpgs, what, prompt)
     if key not in cache:
         ask = ("These pictures are frames from %s, in order. Describe the video." if len(jpgs) > 1
                else "This picture is %s. Describe this picture.") % what
@@ -1023,6 +1069,10 @@ def words(text):
     return int(math.ceil(sum(c for _, c in pieces(text))))
 
 
+_COLON = re.compile("[:\uff1a]")            # the wide one too
+_QUOTES = '"\u201c\u201d\u300c\u300d\u300e\u300f'
+
+
 def parse_script(text):
     """The dialogue writer's answer -> [{"speaker", "text"}]. SILENCE -> []."""
     if text.strip().strip(".").upper() == "SILENCE":
@@ -1032,9 +1082,9 @@ def parse_script(text):
         ln = ln.strip().lstrip("-*\u2022 ").strip()
         if not ln or ln.upper().startswith("SILENCE"):
             continue
-        speaker, colon, said = ln.partition(":")
+        speaker, colon, said = _COLON.sub(":", ln, count=1).partition(":")
         speaker = speaker.strip().strip("*_ ")
-        said = said.strip().strip("*_").strip().strip('"\u201c\u201d').strip()
+        said = said.strip().strip("*_").strip().strip(_QUOTES).strip()
         if colon and said and 0 < len(speaker) <= 40:
             out.append({"speaker": speaker, "text": said})
     return out
@@ -1207,19 +1257,87 @@ _STAMP = re.compile(r"\[(\d+):(\d{1,2}(?:[.:]\d+)?)\]")
 _TAG_LINE = re.compile(r"^\s*(?:\[[^\]]*\]|-+)\s*$")       # [Chorus], [ar:...], or a lone dash
 
 
+_WORD_STAMP = re.compile(r"<(\d+):(\d{1,2}(?:[.:]\d+)?)>")
+
+
+def _seconds(m, s):
+    return int(m) * 60 + float(s.replace(":", "."))
+
+
+def with_word_times(text, times):
+    """The lyrics with a <mm:ss.xx> in front of every word whose time is
+    known, as an .lrc with word times has them. times: {a line's text: for
+    each time it's sung, {"o": [seconds from the line's start to each of its
+    pieces]}}. A line whose words were changed since has none."""
+    if not isinstance(times, dict) or not times:
+        return text
+    used, out = {}, []
+    for ln in (text or "").splitlines():
+        m = _STAMP.match(ln.strip()) if len(_STAMP.findall(ln)) == 1 else None
+        said = _STAMP.sub("", ln).strip()
+        n = used[said] = used.get(said, -1) + 1
+        known = times.get(said)
+        known = known[n] if m and isinstance(known, list) and n < len(known) else None
+        starts = known.get("o") if isinstance(known, dict) else None
+        line = (parse_user_dialogue(said) or [None])[0]
+        ps = [p for p, _ in pieces(line["text"])] if line else []
+        real = [p for p in ps if _norm(p)]
+        if not isinstance(starts, list) or not real or len(starts) != len(real) \
+                or not all(isinstance(x, (int, float)) for x in starts):
+            out.append(ln)
+            continue
+        t, left = _seconds(*m.groups()), list(starts)
+        marked = "".join(("<%02d:%05.2f>" % divmod(max(0.0, t + left.pop(0)), 60) if _norm(p) else "") + p
+                         for p in ps)
+        out.append(m.group(0) + (line["speaker"] + ": " if line["speaker"] else "") + marked)
+    return "\n".join(out)
+
+
+def _word_marks(ln):
+    """A line with <mm:ss.xx> times -> (its text, when each piece is sung).
+    A time may stand before a word, or before a syllable of one."""
+    marks = list(_WORD_STAMP.finditer(ln))
+    if not marks:
+        return ln, None
+    spots = [(_seconds(*m.groups()), ln[m.end():n.start() if n else len(ln)])
+             for m, n in zip(marks, marks[1:] + [None])]
+    # with no space anywhere, every time starts a word of its own
+    joint = "" if _CJK.search(ln) or any(re.search(r"\s", x) for _, x in spots[:-1]) else " "
+    said, times = "", []              # the words, and a time for each letter
+    for k, (t, words) in enumerate(spots):
+        words = (joint if said else "") + (words if said else words.lstrip())
+        later = spots[k + 1][0] if k + 1 < len(spots) else t + 0.4 * len(pieces(words))
+        each = min(0.1, max(0.0, later - t) / max(1, len(words.strip())))
+        lead = len(words) - len(words.lstrip())
+        times += [t + max(0, c - lead) * each for c in range(len(words))]
+        said += words
+    out, at = [], 0
+    for p, _ in pieces(said):
+        at = said.index(p, at)
+        out.append(times[at])
+        at += len(p)
+    return ln[:marks[0].start()] + said, out
+
+
 def parse_song(text):
     """The lyrics as typed -> (timed, parts). With a [mm:ss.xx] time on the
-    lines, parts are the lines in order, each with its time "t" and how long
-    it's sung, "for". Without, parts are blocks between empty lines, one per
+    lines, parts are the lines in order, each with its time "t", how long
+    it's sung, "for", and when each piece of it is, "when", if the words have
+    times too. Without, parts are blocks between empty lines, one per
     clip; a block holding only a dash or a [note] has no singing."""
     timed, blocks, block, used = [], [], [], False
     for ln in (text or "").splitlines():
         stamps = _STAMP.findall(ln)
         if stamps:
-            said = re.sub(r"<[\d:.]+>", " ", _STAMP.sub("", ln)).strip()
-            line = (parse_user_dialogue(said) or [None])[0]
+            bare = _STAMP.sub("", ln)
+            said, starts = _word_marks(bare)
+            line = (parse_user_dialogue(re.sub(r"\s+", " ", said).strip()) or [None])[0]
+            if not line or len(starts or ()) != len(pieces(line["text"])):
+                starts = None
+            first = _seconds(*stamps[0])
             for m, s in stamps:
-                timed.append((int(m) * 60 + float(s.replace(":", ".")), line))
+                t = _seconds(m, s)
+                timed.append((t, dict(line, when=[x + t - first for x in starts]) if starts else line))
         elif not ln.strip():
             if used:
                 blocks.append(block)
@@ -1254,10 +1372,13 @@ def song_lines(text, k, begins, frames, fps, held):
     out = []
     for l in parts:
         ps = pieces(l["text"])
-        when = [l["t"] + l["for"] * (i + 0.5) / len(ps) for i in range(len(ps))]
+        known = l.get("when")
+        when = [x + 0.15 for x in known] if known else \
+            [l["t"] + l["for"] * (i + 0.5) / len(ps) for i in range(len(ps))]
         inside = [i for i, t in enumerate(when) if begins <= t < ends]
         if inside:
-            at = max(l["t"], l["t"] + l["for"] * inside[0] / len(ps), begins) - begins
+            at = max(known[inside[0]] if known else l["t"] + l["for"] * inside[0] / len(ps),
+                     l["t"], begins) - begins
             out.append({"speaker": l["speaker"], "sung": True, "at": round(at + held / float(fps), 2),
                         "text": "".join(ps[i][0] for i in inside).strip()})
     return out
@@ -1370,18 +1491,19 @@ def write_dialogue(cfg, data, k, waiting, entries, motion, seconds, seed, think,
 
 def parse_user_dialogue(text):
     """your_dialogue -> lines, one per line of the box: "Name: words", or
-    just words (spoken with no named speaker)."""
+    just words (spoken with no named speaker). The wide colon and the corner
+    quotes of Japanese and Chinese count as well."""
     out = []
     for ln in (text or "").splitlines():
         ln = ln.strip()
         if not ln:
             continue
-        m = re.match(r"^([^:\"\u201c]{1,40}?)\s*:\s*(.+)$", ln)
-        if m and not re.search(r"[.!?]", m.group(1)):
+        m = re.match("^([^:\uff1a\"\u201c\u300c\u300e]{1,40}?)\\s*[:\uff1a]\\s*(.+)$", ln)
+        if m and not re.search("[.!?\u3002\uff01\uff1f]", m.group(1)):
             out.append({"speaker": m.group(1).strip().strip("*_ "),
-                        "text": m.group(2).strip().strip('"\u201c\u201d').strip()})
+                        "text": m.group(2).strip().strip(_QUOTES).strip()})
         else:
-            out.append({"speaker": "", "text": ln.strip('"\u201c\u201d').strip()})
+            out.append({"speaker": "", "text": ln.strip(_QUOTES).strip()})
     return out
 
 

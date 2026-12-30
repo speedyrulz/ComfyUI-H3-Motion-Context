@@ -738,6 +738,9 @@ def clean_checks(w):
     os.makedirs(up)
     with open(os.path.join(up, "1.png"), "w") as f:
         f.write("x")
+    # what Geiru drop cut from the clip, which Nexus keeps beside its video
+    with open(view.end_path(view.clip_video(chain, 3)), "w") as f:
+        f.write("x")
 
     # s1 s2 s3 become s1 s3: s3 is clip 2 now, clip 3 belongs to no shot
     w.change(lambda p: w.shots.edit(p, {"op": "merge", "id": "s2"}))

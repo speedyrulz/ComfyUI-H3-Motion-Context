@@ -73,11 +73,14 @@ VIDEO_SUB = "video"
 
 
 def clean_folder(name, default=""):
-    """A folder path: letters, numbers, _ - and / only, no way up and out."""
-    import re
-    name = str(name or "").strip().replace("\\", "/")
+    """A folder path: letters and numbers of any language, _ - and / only, no
+    way up and out. cleanFolder in h3_nexus.js is the same rule."""
+    import unicodedata
+    name = unicodedata.normalize("NFC", str(name or "")).strip().replace("\\", "/")
     parts = [p for p in name.split("/") if p and p not in (".", "..")]
-    parts = [re.sub(r"[^A-Za-z0-9_\-]", "_", p) for p in parts]
+    # L letters, M the marks some scripts write vowels with, N numbers
+    parts = ["".join(c if c in "_-" or unicodedata.category(c)[0] in "LMN"
+                     else "_" for c in p) for p in parts]
     return "/".join(parts) or default
 
 
@@ -100,16 +103,42 @@ def upscale_rel(chain, out=""):
         return "%s/%s" % (ROOT, out)
     return "%s/%s" % (chain_rel(chain), UPSCALE_SUB)
 
+# Listed first. The rest of ComfyUI's own lists follow, with whatever other
+# packs added to them (see sampling_lists).
 SAMPLERS = ("res_multistep", "euler", "euler_ancestral", "dpmpp_2m",
             "dpmpp_2m_sde", "ddim", "uni_pc", "lcm")
 SCHEDULERS = ("simple", "normal", "karras", "exponential", "sgm_uniform",
               "beta", "linear_quadratic")
 SEED_MAX = 2 ** 50
 
+
+def sampling_lists():
+    """(samplers, schedulers) this ComfyUI has, ours first. Read on every
+    use: packs such as RES4LYF add theirs to ComfyUI's lists."""
+    try:
+        import comfy.samplers as cs
+        live = (list(cs.SAMPLER_NAMES), list(cs.SCHEDULER_NAMES))
+    except (ImportError, AttributeError):      # outside ComfyUI, for the tests
+        return list(SAMPLERS), list(SCHEDULERS)
+    return tuple([n for n in ours if n in have] + [n for n in have if n not in ours]
+                 for ours, have in zip((SAMPLERS, SCHEDULERS), live))
+
+
+def sampling_problem(sampler, scheduler=None):
+    """Why this sampler or scheduler can't be used here, or ""."""
+    for what, name, have in zip(("sampler", "scheduler"), (sampler, scheduler), sampling_lists()):
+        if name is not None and name not in have:
+            return ("The %s %s isn't in this ComfyUI. Install the node pack it comes from, "
+                    "or pick another under Clip, More settings." % (what, name))
+    return ""
+
 # Reference mode limits, the same as ComfyUI's Reference to Video node,
 # plus RefMods (Luisacaotica's ComfyUI-MiniMaxH3Mod, optional).
 REF_LIMITS = {"images": 9, "videos": 3, "audios": 3}
-REF_SIZES = ("match", "max")
+# "size": Nexus shrinks the pictures to a short side of the user's choice,
+# in the steps of 32 H3 works in (smallest, largest, to start with)
+REF_SIZES = ("match", "size", "max")
+REF_PX = (256, 2048, 1024)
 REFMOD_SLOTS = 8
 REFMOD_COPIES_MAX = 10
 REFMOD_LOADER = "MiniMaxH3RefModsLoader"
@@ -383,8 +412,11 @@ def snap_hold(frames):
 # Low-res refine: the example workflows' Refine Pass. After the main pass,
 # the clip is noised back to start_noise and finished again in a few steps
 # (Start Noise's even split of the last step). Picture refined, sound kept.
-LR_DEFAULTS = {"lr_refine": True, "lr_start_noise": 63.0, "lr_refine_steps": 4}
-LR_LIMITS = {"lr_start_noise": (5.0, 100.0), "lr_refine_steps": (1, 20)}
+# lr_crf is the quality of the low-res clip's own video file.
+LR_DEFAULTS = {"lr_refine": True, "lr_start_noise": 63.0, "lr_refine_steps": 4,
+               "lr_crf": 16}
+LR_LIMITS = {"lr_start_noise": (5.0, 100.0), "lr_refine_steps": (1, 20),
+             "lr_crf": (0, 51)}
 
 # Upscale, Refine and Video: the Chain Upscale node's settings that have a
 # real choice in Nexus. Everything else Nexus sets itself (see
@@ -465,6 +497,7 @@ def _cards():
 
 def client_spec():
     """Everything the panel needs to shape itself, as plain JSON types."""
+    samplers, schedulers = sampling_lists()
     return {
         "modes": list(MODES),
         "mode_labels": dict(MODE_LABELS),
@@ -498,10 +531,10 @@ def client_spec():
                    "smooth_bytes": dict(SMOOTH_BYTES_PER_PIXEL),
                    "detected": _detected_memory()},
         "cards": _cards(),
-        "samplers": list(SAMPLERS),
-        "schedulers": list(SCHEDULERS),
+        "samplers": samplers,
+        "schedulers": schedulers,
         "seed_max": SEED_MAX,
-        "refs": {"limits": dict(REF_LIMITS), "sizes": list(REF_SIZES),
+        "refs": {"limits": dict(REF_LIMITS), "sizes": list(REF_SIZES), "px": list(REF_PX),
                  "refmod_slots": REFMOD_SLOTS,
                  "refmod_copies_max": REFMOD_COPIES_MAX},
         "model_patches": [{

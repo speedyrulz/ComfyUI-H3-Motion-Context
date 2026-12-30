@@ -61,7 +61,8 @@ ROOT = "MusicVideo"         # under output/Nexus
 NOTE = "music_video"        # the note's name in a takes.json entry
 MISSING, HARD, LOOK, DONE = "missing", "hard", "look", "done"
 USABLE = (LOOK, DONE)       # good enough to carry on from and to show
-_PART = re.compile(r"^.*_(\d{5})(?:\.safetensors|\.mp4|\.join\.npy)?$")
+_PART = re.compile(
+    r"^.*_(\d{5})(?:\.safetensors|\.mp4|\.join\.npy|\.ending)?$")
 
 # The project's settings a clip or an upscale is made with. Nothing else in
 # the project reaches make_clip.
@@ -522,7 +523,7 @@ def _remove_number(plan_id, chain, clip):
                  if n.endswith("_%05d.safetensors" % clip)]
     except OSError:
         slots = []
-    for path in slots + [video, view.join_path(video)]:
+    for path in slots + [video, view.join_path(video), view.end_path(video)]:
         if os.path.isfile(path) and _inside(path, base):
             view._remove(path)
     for path in (view.takes_dir(chain, clip), view.upscale_dir(chain, clip)):

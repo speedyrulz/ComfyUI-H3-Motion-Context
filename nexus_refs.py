@@ -25,6 +25,7 @@ import os
 
 from . import nexus_registry as reg
 from .nexus_bridge import call_node, has_node, node_class
+from .safe_paths import open_media
 
 log = logging.getLogger("h3_motion_context")
 
@@ -127,7 +128,7 @@ def decode_video(name, cap_frames, want_audio=True):
     if not path:
         raise FileNotFoundError("[Nexus] Reference video not found in the "
                                 "input folder: %s" % name)
-    with av.open(path) as container:
+    with open_media(path) as container:
         vs = next((s for s in container.streams if s.type == "video"), None)
         if vs is None:
             raise ValueError("[Nexus] %s has no video in it."
@@ -173,7 +174,7 @@ def decode_audio(name, seconds=None):
     if not path:
         raise FileNotFoundError("[Nexus] Sound file not found in the input "
                                 "folder: %s" % name)
-    with av.open(path) as container:
+    with open_media(path) as container:
         a = next((s for s in container.streams if s.type == "audio"), None)
         if a is None:
             return None
@@ -229,7 +230,33 @@ def clean_refs(st):
         out[key] = items[:lim[kind]]
     size = st.get("ref_image_size") or "match"
     out["ref_image_size"] = size if size in reg.REF_SIZES else "match"
+    lo, hi, px = reg.REF_PX
+    try:
+        px = int(st.get("ref_image_px") or px)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    out["ref_image_px"] = min(hi, max(lo, int(px / 32 + 0.5) * 32))
     return out
+
+
+def shrunk_size(w, h, px):
+    """(width, height) of a picture brought down to a short side of px, in
+    steps of 32 and with its shape kept. None when it is no bigger."""
+    if min(w, h) <= px:
+        return None
+    scale = px / min(w, h)
+    return tuple(max(32, round(v * scale / 32) * 32) for v in (w, h))
+
+
+def shrink(image, px):
+    """One picture [1, H, W, C] at most px on its short side, scaled the
+    way ComfyUI's H3 node scales references. Never enlarged."""
+    size = shrunk_size(image.shape[2], image.shape[1], px)
+    if size is None:
+        return image
+    import comfy.utils
+    return comfy.utils.common_upscale(image[..., :3].movedim(-1, 1), size[0], size[1],
+                                      "lanczos", "disabled").movedim(1, -1)
 
 
 def load_reference_set(refs, cap_frames):
@@ -237,6 +264,12 @@ def load_reference_set(refs, cap_frames):
     Each video adds one entry to both the video list and its soundtrack
     list (None when silent or muted), so the two always line up."""
     images = [load_image(i["name"]) for i in refs.get("ref_images") or []]
+    size = refs.get("ref_image_size", "match")
+    if size == "size":
+        # the node only knows match and max: it gets pictures that are
+        # already small enough, and max leaves them as they are
+        images = [shrink(im, refs["ref_image_px"]) for im in images]
+        size = "max"
     videos, tracks = [], []
     for item in refs.get("ref_videos") or []:
         frames, audio = decode_video(item["name"], cap_frames,
@@ -251,7 +284,7 @@ def load_reference_set(refs, cap_frames):
         audios.append(a)
     return {"ref_images": images, "ref_videos": videos,
             "ref_video_audios": tracks, "ref_audios": audios,
-            "ref_image_size": refs.get("ref_image_size", "match")}
+            "ref_image_size": size}
 
 
 # ---------------------------------------------------------------------------

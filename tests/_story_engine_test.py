@@ -116,6 +116,12 @@ def main():
     ud = eng.parse_user_dialogue('Natalie: So I got a new job.\n\nJay: "No way."\nWhat a day.')
     check("your lines parsed", [(l["speaker"], l["text"]) for l in ud] ==
           [("Natalie", "So I got a new job."), ("Jay", "No way."), ("", "What a day.")], ud)
+    ja = eng.parse_user_dialogue("太郎：「もう会えないと思ってた。」\n花子: 私も。\n「風が気持ちいい。」\nそうだ。例：これ")
+    check("a wide colon and corner quotes work", [(l["speaker"], l["text"]) for l in ja] ==
+          [("太郎", "もう会えないと思ってた。"), ("花子", "私も。"), ("", "風が気持ちいい。"), ("", "そうだ。例：これ")], ja)
+    ja = eng.parse_script("太郎：「もう会えない: と思ってた。」\nHana: I know。")
+    check("and in what the LLM writes", [(l["speaker"], l["text"]) for l in ja] ==
+          [("太郎", "もう会えない: と思ってた。"), ("Hana", "I know。")], ja)
     rem = eng.remaining_user_lines(ud, [{"lines": [{"speaker": "Natalie", "text": "So I got a new job."}]}])
     check("your lines not yet spoken", [l["text"] for l in rem] == ["No way.", "What a day."], rem)
 
@@ -346,6 +352,12 @@ def main():
     llm = FakeLLM()
     d = eng.new_story()
     eng.write_clip(llm, d, 1, dict(job, clips=0))
+    was = list(d.get("locked") or [])
+    eng.lock_beats(d, True)
+    check("Lock all locks every beat", sorted(eng.locked_beats(d)) == sorted(int(n) for n in d["beats"]), d["locked"])
+    eng.lock_beats(d, False)
+    check("Unlock all hands them all back", eng.locked_beats(d) == {} and d["locked"] == [])
+    d["locked"] = was
     eng.set_beat(d, 1, "Ana spills the coffee")
     eng.set_beat(d, 3, "Ben finally laughs")
     eng.plan_new(llm, d, "a new idea", "", 0, "", 124, 24, 0, 0, 1)
@@ -554,6 +566,27 @@ def main():
           and not tn.answer and "missing or empty: summary, overall_soundscape" in tn.msg, (p, tn.msg))
     check("the shorter question starts like the first one", tn.msg.startswith("m\n\nYOUR DRAFT\n"), tn.msg)
     one = whole.replace("summary:\nsummary text.\n\n", "")
+    told = "REFERENCE INVENTORY\n<Picture 1> image: a woman\nPicture 2 (the last frame): a street"
+    check("references there are, and ones there aren't", eng.made_up_refs(
+        "<Subject 1> from <Picture 1> and <picture 2>, an edit of <Video 1>, again <Video 1>, <Audio 2>, Video 9", told)
+        == ["<Video 1>", "<Audio 2>"])
+    wrong, right = whole + " It edits <Video 1>.", whole + " She is from <Picture 1>."
+    tn = Turns([wrong, right])
+    p, _, warn = eng.write_checked(tn, "s", told, [], [], 1, fields=names)
+    check("a reference that doesn't exist is sent back once", p == right and not warn, (p, warn))
+    p, _, warn = eng.write_checked(Turns([wrong, wrong]), "s", told, [], [], 1, fields=names)
+    check("and then warned about", p == wrong and warn == ["uses <Video 1>, and there is no such reference"], (p, warn))
+
+    class Busy(Turns):
+        def ask(self, *a, **k):
+            if self.said:
+                raise RuntimeError("busy")
+            self.said = True
+            return super().ask(*a, **k)
+    tn = Busy([wrong])
+    tn.said = False
+    p, _, warn = eng.write_checked(tn, "s", told, [], [], 1, fields=names)
+    check("the draft is kept when asking again fails", p == wrong and warn, (p, warn))
     p, _, warn = eng.write_checked(Turns([one, "summary text."]), "s", "m", [], [], 1, fields=names)
     check("one field answered without its name", p == whole and not warn, p)
     short = whole[:whole.index("non_diegetic_music")].strip()

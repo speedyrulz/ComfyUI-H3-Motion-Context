@@ -24,7 +24,7 @@ Routes (all under /h3_motion_context/story/, POSTs through csrf_guard):
   POST edit        save your own edit of a clip's prompt or a beat
   POST start_over  wipe the story
   POST cancel      stop the write going on now
-  POST describe    forget the LLM's description of a picture
+  POST describe    have the LLM describe a reference now, in the background
 """
 
 import contextlib
@@ -37,6 +37,7 @@ import time
 
 from . import story_engine as eng
 from . import story_sources as src
+from .safe_paths import tidy
 
 log = logging.getLogger("h3_motion_context")
 
@@ -48,15 +49,21 @@ NEXUS_PROMPTS = {"first-t2v": "t2v", "first-i2v": "i2v", "first-l2v": "l2v",
                  "first-fl2v": "fl2v", "caption": "caption"}
 MAX_TOKENS = 4096
 STORY_CONTEXT = 24576            # with less, prompts come out broken or cut short
-THINK_TOKENS = 12288             # more room when thinking counts toward the answer
 CHAT_SECONDS = 1800.0            # a long answer on a slow card; Stop ends it sooner
 WARM_SECONDS = 300.0             # how long the LLM stays loaded after Write next
 CAPTIONS_KEPT = 500
 LOCK = threading.Lock()          # one story write at a time
 CANCEL = threading.Event()       # the panel's Stop
-# the write going on, or the last one: which story and clip, the step it's
-# on, how it ended
-JOB = {"path": None, "clip": 0, "step": "", "error": "", "note": ""}
+# the job going on, or the last one: which story and clip, the step it's on,
+# how it ended. about: the reference being described, "" when a clip is
+# written. told: its description, once there is one, for the panel that
+# asked: {"id", "key", "text"}
+JOB = {"path": None, "clip": 0, "step": "", "error": "", "note": "", "about": "", "told": None}
+
+
+def _new_job(path=None, clip=0, step="", about=""):
+    JOB.update(path=path, clip=clip, step=step, error="", note="", about=about, told=None)
+
 
 STEPS = {
     "story-plan": "Planning the story",
@@ -70,7 +77,8 @@ STEPS = {
 DEFAULT_UI = {"idea": "", "dialogue": "", "clips": 0, "ahead": 6, "steer": "", "steer_clip": 0, "mode": "auto",
               "chain": "my story", "next_run": "auto", "think": False, "seed": 1,
               "frames": 124, "fps": 24.0, "held": 0, "trim": 0,
-              "ref_notes": {}, "extra_refs": [], "song": False, "song_start": 0.0}
+              "ref_notes": {}, "extra_refs": [], "song": False, "song_start": 0.0,
+              "word_times": {}}
 
 
 def user_root():
@@ -108,6 +116,8 @@ def parse_ui(text):
         out["song_start"] = min(36000.0, max(0.0, float(out["song_start"])))
     except (TypeError, ValueError):
         out["song_start"] = 0.0
+    if out["song"]:
+        out["dialogue"] = eng.with_word_times(str(out["dialogue"] or ""), out["word_times"])
     return out
 
 
@@ -120,6 +130,11 @@ def clean_chain(name):
 # the LLM, through Nexus's setup
 # ---------------------------------------------------------------------------
 
+def cfg_online(cfg):
+    """Whether the LLM is an online service, with nothing to load here."""
+    return cfg.get("service") not in (None, "", "own")
+
+
 def _make_room(cfg):
     """Give the LLM the machine. A model big enough for Story mostly sits in
     RAM, and next to ComfyUI's own copies of the video model and the text
@@ -127,7 +142,8 @@ def _make_room(cfg):
     render loads them again; bigger cards only free the graphics card, as
     before the upscale's decode. The log says what memory was free before
     and after."""
-    if cfg["own_server"] or not cfg["free_comfy"]:
+    from . import nexus_llm as llm
+    if not (llm.needs_room(cfg) if cfg["own_server"] else cfg["free_comfy"]):
         return
     try:
         from .vram import clear_for
@@ -192,6 +208,7 @@ class StoryLLM:
     With a separate caption model picked in Nexus, that one looks at pictures
     (its vision file is the one set up) and the main model writes."""
 
+    _wait_free = 10.0
     make_room = False      # clear ComfyUI's models before the LLM loads
 
     def __init__(self, think_any=False, on_step=None, check=None, make_room=False):
@@ -205,7 +222,7 @@ class StoryLLM:
         from .routes_nexus import user_dir
         self.llm = llm
         self.nexus_user = user_dir()
-        cfg = llm.config(store.load_prefs(self.nexus_user).get("llm"))
+        cfg = llm.config(store.load_llm(self.nexus_user))
         self.base_thinking = cfg["thinking"]
         # the server allows thinking only when something this run may need it
         cfg = dict(cfg, thinking=bool(cfg["thinking"] or think_any),
@@ -234,7 +251,7 @@ class StoryLLM:
     def ask(self, system, text, pictures=(), labels=(), seed=1, think=None):
         self.check()
         if not self._loaded:
-            self.on_step("Loading the LLM")
+            self.on_step("Loading the LLM" if not cfg_online(self.cfg) else "Asking the LLM")
             if self.make_room:
                 _make_room(self.cfg)
         cfg = self.cfg
@@ -245,6 +262,7 @@ class StoryLLM:
             log.info("[Story] Loading the LLM: %.1f s", time.time() - t0)
         self._loaded = True
         name = self._next or "Writing"
+        self._name = name
         self.on_step(name)
         model = ((cfg["caption_model"] if pictures else "") or cfg["model"]) \
             if cfg["own_server"] else ""
@@ -260,7 +278,9 @@ class StoryLLM:
         def send(thinking, told):
             return self.llm.chat(
                 url, system, text, images=list(pictures), labels=list(labels) or None,
-                max_tokens=MAX_TOKENS + (THINK_TOKENS if thinking else 0),
+                max_tokens=self.llm.answer_room(cfg, MAX_TOKENS, thinking),
+                api_key=cfg.get("api_key", ""), service=cfg.get("service", ""),
+                cancelled=self._gone.is_set, tell=self._hear,
                 temperature=cfg["temperature"], model=model, sampling=cfg["sampling"],
                 thinking=thinking, seed=seed, timeout=CHAT_SECONDS, timings=told)
         try:
@@ -271,10 +291,26 @@ class StoryLLM:
             log.info("[Story] The LLM ran out of room while thinking; asking again without.")
             return chat(False)
 
+    def _hear(self, text):
+        """What an online service is doing now; _wait shows it."""
+        self._news = (text, time.time())
+
+    def _show_news(self, shown):
+        """Put it beside the step, with how long it has been, every few
+        seconds: a service can take minutes. Returns what was shown."""
+        from .nexus_llm import waited
+        now = waited(self._name, *self._news)
+        if now != shown:
+            self.on_step(now)
+        return now
+
     def _wait(self, work):
         """Run one request, checking for a stop while it's out. Stopping the
-        LLM is what ends it; a server of the user's own is left to finish."""
+        LLM is what ends it, and an online request ends by itself; a server
+        of the user's own is left to finish."""
         got = {}
+        self._gone = gone = threading.Event()   # tells an online request to end
+        self._news, shown = ("", time.time()), self._name
 
         def go():
             try:
@@ -285,19 +321,26 @@ class StoryLLM:
         t.start()
         while t.is_alive():
             t.join(0.25)
+            shown = self._show_news(shown)
             try:
                 self.check()
             except BaseException:
-                self.done()
+                gone.set()
+                self.done(wait=0)
                 raise
         if "error" in got:
             raise got["error"]
         return got["answer"]
 
-    def done(self):
-        """Stop the LLM so the video model gets the memory."""
+    def done(self, wait=None):
+        """Stop the LLM so the video model gets the memory. wait: seconds to
+        give a request that's still out; none once the user stopped it."""
         if not self.cfg["own_server"]:
             self.llm.stop()
+            return
+        if wait is not None:
+            self._wait_free = wait
+        self.llm.free_own_server(self.cfg, self._wait_free)
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +354,7 @@ def _keep_warm():
     """Leave the LLM loaded for a while after a write from the panel, unless
     something is about to render. before_a_run() stops it for a run."""
     if _queue_busy():
-        _stop_llm()
+        stop_llm()
         return
     t = threading.Timer(WARM_SECONDS, _cool)
     t.daemon = True
@@ -336,7 +379,7 @@ def _cool():
     if LOCK.acquire(blocking=False):      # a write going on stops or keeps it itself
         try:
             if _not_warm():
-                _stop_llm()
+                stop_llm()
         finally:
             LOCK.release()
 
@@ -345,7 +388,7 @@ def before_a_run(data):
     """ComfyUI calls this for every workflow it's sent, before it's queued:
     whatever is about to render, the LLM left loaded gets out of the way."""
     if _not_warm():
-        _stop_llm()
+        stop_llm()
     return data
 
 
@@ -366,6 +409,7 @@ class Where:
     has its own (nexus_story.py): what differs is in the methods under
     "what the workflow says"."""
 
+    shows_refs = True          # the panel lists the references with their notes
     llm_place = "LLM"          # where the panel's LLM setup is, for messages
 
     def __init__(self, graph, ui, own_id=None, vae=None):
@@ -599,7 +643,7 @@ class Where:
             if kept:
                 return kept
             _not_warm()
-            _stop_llm()            # the decode needs the graphics card
+            stop_llm()            # the decode needs the graphics card
             drop = _saved_drop(lat, self.timing()["trim"])
             with _like_a_run():
                 vae = self.load_vae()
@@ -918,7 +962,9 @@ def view(where, data, note=""):
             "steer_used": {"text": used.get("text", ""), "clip": used.get("clip", 0)},
             "steer_next": _safe(lambda: where.steer_next(data)) or 1,
             "busy": busy, "writing_clip": JOB["clip"] if busy else 0,
-            "step": JOB["step"] if mine else "", "error": JOB["error"] if mine else ""}
+            "step": JOB["step"] if mine else "", "error": JOB["error"] if mine else "",
+            "described": None if busy or not where.shows_refs else _safe(lambda: descriptions(where)),
+            "about": JOB["about"] if mine else "", "told": JOB["told"] if mine else None}
 
 
 def _joining(where, data):
@@ -985,7 +1031,7 @@ def clip_for_run(where, node, on_step=None):
         k = where.run_clip(data)
         note = ""
         if where.must_write(data, k):
-            JOB.update(path=where.path, clip=k, step="Starting", error="", note="")
+            _new_job(where.path, k, "Starting")
 
             def step(st):
                 JOB["step"] = st
@@ -996,13 +1042,13 @@ def clip_for_run(where, node, on_step=None):
             try:
                 entry, note = write(where, data, k, on_step=step, check=_check_run)
             except BaseException as e:
-                JOB["error"] = str(e) or "Stopped."
+                JOB["error"] = tidy(e) or "Stopped."
                 raise
             finally:
                 JOB["step"] = ""
         else:
             entry = data["clips"][k - 1]
-            JOB.update(path=None, clip=0, step="", error="", note="")
+            _new_job()
             if not entry["prompt"].strip():
                 raise RuntimeError("Clip %d was made without Story and its prompt wasn't "
                                    "recorded. Type it into the clip's Prompt box, or press "
@@ -1031,7 +1077,7 @@ def clip_for_run(where, node, on_step=None):
         LOCK.release()
     _tell(node, where, data, note)
     _not_warm()
-    _stop_llm()
+    stop_llm()
     return entry
 
 
@@ -1112,12 +1158,15 @@ def fingerprint(story_ui, graph, unique_id):
         return float("nan")
 
 
-def _stop_llm():
+def stop_llm():
+    """Whichever LLM is set up gives its memory back."""
     try:
-        from . import nexus_llm as llm
+        from . import nexus_llm as llm, nexus_presets as store
+        from .routes_nexus import user_dir
         llm.stop()
-    except Exception:
-        pass
+        llm.free_own_server(llm.config(store.load_llm(user_dir())))
+    except Exception as e:
+        log.warning("[Story] Could not stop the LLM (%r).", e)
 
 
 def _send(unique_id, payload):
@@ -1133,14 +1182,97 @@ def _tell(unique_id, where, data, note):
     _send(unique_id, {"view": view(where, data, note)})
 
 
-def write_in_background(where, clip, node):
-    """The panel's Write next and Rewrite: the LLM work runs on its own
+def _look_at(where, key):
+    """What the LLM is shown of a reference and how it's asked about it, as
+    when a clip is written: (jpgs, labels, what it is, system prompt)."""
+    video = next((m for m in where.media_files()
+                  if m["kind"] == "Video" and _media_key(m) == key), None)
+    if video:
+        jpgs, labels = src.video_frames(video["name"], video["load"])
+        return jpgs, labels, "a reference video", "video-read"
+    frames = where.keyframe_files() if where.mode() == "fl" else {}
+    which = next((w for w in ("first", "last") if frames.get(w) == key), "")
+    return ([j for j in [src.input_jpeg(key)] if j], ["<Picture 1>"],
+            "the %s frame of a video" % which if which else "a reference image", "caption")
+
+
+_LOOKED = {}        # a reference's file as it was -> its key in Captions, so it's read once
+
+
+def descriptions(where):
+    """{reference: the LLM's description the next clip would use}, for the
+    ones that have one and no note of the user's own."""
+    llm = StoryLLM()
+    if not llm.captions:
+        return {}
+    if where.mode() == "fl":
+        files = [(f, f) for f in where.keyframe_files().values() if f]
+    else:
+        files = [(r["key"], r["name"]) for r in where.wired_refs() if r["name"]] + \
+                [(_media_key(m), m["name"]) for m in where.media_files()
+                 if m["kind"] == "Video" and m["name"]]
+    out = {}
+    for key, name in files:
+        if str(where.ui["ref_notes"].get(key) or "").strip():
+            continue
+        # a video wired to start later or skip frames is another video
+        load = next((m["load"] for m in where.media_files() if _media_key(m) == key), None)
+        seen = json.dumps([where.mode(), where.keyframe_files().get("first") == key, name, src.file_stamp(name),
+                           load, llm.identity], default=str)
+        if seen not in _LOOKED:
+            jpgs, _, what, prompt = _look_at(where, key)
+            if len(_LOOKED) > 200:
+                _LOOKED.clear()
+            _LOOKED[seen] = (jpgs and eng.fingerprint(*jpgs), what, prompt)
+        mark, what, prompt = _LOOKED[seen]
+        text = mark and llm.captions.get(eng.caption_key(llm, mark, what, prompt))
+        if text:
+            out[key] = text.strip()
+    return out
+
+
+def describe(where, key, on_step=None, check=None):
+    """Have the LLM describe one reference now: its text. It replaces the
+    description kept for every story, unless it fails."""
+    jpgs, labels, what, prompt = _look_at(where, key)
+    if not jpgs:
+        raise ValueError("That reference isn't in the input folder.")
+    name = "Describing the %s" % ("video" if prompt == "video-read" else "picture")
+
+    def step(text):
+        for was in (STEPS["caption"], STEPS["video-read"]):
+            text = text.replace(was, name)
+        if on_step:
+            on_step(text)
+    loaded, began, done = _not_warm(), time.time(), False
+    llm = StoryLLM(on_step=step, check=check, make_room=not loaded)
+    log.info("[Story] Describing %s with %s.", key, llm.llm.who(llm.cfg, True))
+    kept = dict(llm.captions)
+    try:
+        llm.captions.forget(*jpgs)
+        text = eng._caption(llm, {}, jpgs, what, labels, where.ui["seed"], eng._BLIND, prompt).strip()
+        done = True
+    finally:
+        if done:
+            _keep_warm()
+        else:
+            for k, v in kept.items():
+                dict.setdefault(llm.captions, k, v)
+            llm.captions.save()
+            llm.done()
+    log.info("[Story] %s described in %.1f s", key, time.time() - began)
+    return text
+
+
+def write_in_background(where, clip, node, about=""):
+    """The panel's Write next, Rewrite and Describe (about: the reference to
+    describe): the LLM work runs on its own
     thread, so no request waits on it. Progress and the finished clip go to
     the panel as events; the panel also asks for the state until the job
     is done, so a missed event can't leave it blank. Call holding LOCK;
     the thread releases it."""
     CANCEL.clear()
-    JOB.update(path=where.path, clip=clip, step="Starting", error="", note="")
+    _new_job(where.path, clip, "Starting", about)
 
     def step(st):
         JOB["step"] = st
@@ -1149,6 +1281,11 @@ def write_in_background(where, clip, node):
     def work():
         data = None
         try:
+            if about:
+                text = describe(where, about, on_step=step, check=_check_panel)
+                JOB.update(step="", told={"id": time.time_ns() // 1000, "key": about, "text": text},
+                           note="Described. Read the note and change what you like.")
+                return
             data = eng.load(where.path)
             k = int(clip or where.next_to_write(data))
             where.asked = int(clip or 0)
@@ -1156,15 +1293,19 @@ def write_in_background(where, clip, node):
             _, note = write(where, data, k, on_step=step, check=_check_panel, warm=True)
             JOB.update(step="", note=note or "Clip %d written." % k)
         except eng.Stopped:
-            JOB.update(step="", note="Stopped. The steps already done are kept for the next try.")
+            log.info("[Story] Stopped.")
+            JOB.update(step="", note="Stopped." if about else
+                       "Stopped. The steps already done are kept for the next try.")
         except Exception as e:      # anything: the panel must hear how it ended
-            log.exception("[Story] writing failed")
-            JOB.update(step="", error=str(e) or e.__class__.__name__)
+            log.exception("[Story] %s failed", "describing %s" % about if about else "writing")
+            JOB.update(step="", error=tidy(e) or e.__class__.__name__)
         finally:
             LOCK.release()
+            tell()
+
+    def tell():
         try:
-            data = eng.load(where.path)
-            out = view(where, data, JOB["note"])
+            out = view(where, eng.load(where.path), JOB["note"])
         except Exception:
             out = None
         _send(node, {"view": out, "error": JOB["error"], "done": True})
@@ -1200,7 +1341,7 @@ def register_story_routes():
         return await asyncio.get_running_loop().run_in_executor(None, work, *args)
 
     def _bad(msg, status=400):
-        return web.json_response({"error": msg}, status=status)
+        return web.json_response({"error": tidy(msg)}, status=status)
 
     async def _where(request):
         try:
@@ -1235,21 +1376,18 @@ def register_story_routes():
     async def _state(where, body):
         return web.json_response(await _off(lambda: view(where, eng.load(where.path))))
 
-    @_route("/write")
-    async def _write(where, body):
+    async def _start(where, body, clip=0, about=""):
+        """Start a job in the background; the panel gets its first state."""
         if _queue_busy():
             return _bad("Wait for the render to finish: the LLM would take memory the "
                         "video model is using.", 409)
-        clip = int(body.get("clip") or 0)
-        if clip < 0:
-            raise ValueError("There is no clip %d." % clip)
         from .nexus_llm import REQUEST
         if REQUEST.locked():
             return _bad("The LLM is still busy with the enhancer's last request.", 409)
         if not LOCK.acquire(blocking=False):
             return _bad("A story is still being written. Wait for it to finish.", 409)
         try:
-            write_in_background(where, clip, body.get("node"))
+            write_in_background(where, clip, body.get("node"), about)
         except Exception as e:
             LOCK.release()
             return _bad(str(e))
@@ -1257,14 +1395,23 @@ def register_story_routes():
             out = await _off(lambda: view(where, eng.load(where.path)))
         except (RuntimeError, ValueError, OSError):
             out = {}
-        out.update(started=True, busy=True, step=JOB["step"], error="")
+        out.update(started=True, busy=True, step=JOB["step"], about=about, told=None, error="")
         return web.json_response(out)
+
+    @_route("/write")
+    async def _write(where, body):
+        clip = int(body.get("clip") or 0)
+        if clip < 0:
+            raise ValueError("There is no clip %d." % clip)
+        return await _start(where, body, clip)
 
     @_route("/edit")
     async def _edit(where, body):
         def work():
             data = eng.load(where.path)
-            if "beat" in body:
+            if "lock_all" in body:
+                eng.lock_beats(data, bool(body["lock_all"]))
+            elif "beat" in body:
                 eng.set_beat(data, body["beat"], body.get("text"),
                              None if body.get("lock") is None else bool(body["lock"]))
             else:
@@ -1292,7 +1439,7 @@ def register_story_routes():
             return _bad("A story is still being written. Wait for it to finish.", 409)
         try:
             data = await _off(where.wipe)
-            JOB.update(path=None, clip=0, step="", error="", note="")
+            _new_job()
         finally:
             LOCK.release()
         return web.json_response(await _off(lambda: view(where, data, "Started over.")))
@@ -1300,28 +1447,13 @@ def register_story_routes():
     @_route("/cancel")
     async def _cancel(where, body):
         if LOCK.locked() and JOB["path"] == where.path:
+            log.info("[Story] Stop was pressed.")
             CANCEL.set()
         return web.json_response({"ok": True})
 
     @_route("/describe")
     async def _describe(where, body):
-        def work():
-            name = str(body.get("name") or "")
-            video = next((m for m in where.media_files()
-                          if m["kind"] == "Video" and _media_key(m) == name), None)
-            if video:
-                jpgs = src.video_frames(video["name"], video["load"])[0]
-            else:
-                jpgs = [j for j in [src.input_jpeg(name)] if j]
-            if not jpgs:
-                raise ValueError("That reference isn't in the input folder.")
-            Captions().forget(*jpgs)
-            return view(where, eng.load(where.path),
-                        "The LLM will describe it again with the next clip it writes.")
-        if not LOCK.acquire(blocking=False):
-            return _bad("Wait for the clip being written to finish.", 409)
-        try:
-            out = await _off(work)
-        finally:
-            LOCK.release()
-        return web.json_response(out)
+        key = str(body.get("name") or "")
+        if not key:
+            raise ValueError("Which reference should be described?")
+        return await _start(where, body, about=key)

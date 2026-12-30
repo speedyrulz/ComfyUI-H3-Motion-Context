@@ -11,11 +11,17 @@ const browser = process.argv[2] || (process.platform === "win32"
   ? String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` : "chromium");
 const web = (name) => readFileSync(new URL(`../web/h3_nexus${name}.js`, import.meta.url), "utf8");
 const moduleURL = (code) => "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+const fileMenu = moduleURL(readFileSync(new URL("../web/h3_file_menu.js", import.meta.url), "utf8")
+  .replace('import { api } from "../../scripts/api.js";', "const api = window.nexusApi;"));
+const storyPanel = moduleURL(readFileSync(new URL("../web/h3_story_panel.js", import.meta.url), "utf8")
+  .replace("./h3_file_menu.js", fileMenu)
+  .replace('import { api } from "../../scripts/api.js";', "const api = window.nexusApi;"));
 const panel = web("").replace('import { app } from "../../scripts/app.js";', "")
   .replace('import { api } from "../../scripts/api.js";', "")
-  .replace("./h3_story_panel.js", moduleURL(readFileSync(new URL("../web/h3_story_panel.js", import.meta.url), "utf8")
-    .replace('import { api } from "../../scripts/api.js";', "const api = window.nexusApi;")))
+  .replace("./h3_file_menu.js", fileMenu)
+  .replace("./h3_story_panel.js", storyPanel)
   .replace("./h3_nexus_help.js", moduleURL(web("_help")))
+  .replace("./h3_nexus_lyrics.js", moduleURL(web("_lyrics")))
   .replace("./h3_nexus_viewer.js", moduleURL(web("_viewer").replace(
     'import { api } from "../../scripts/api.js";', "const api = window.nexusApi;").replace("./h3_run_watch.js",
     moduleURL(readFileSync(new URL("../web/h3_run_watch.js", import.meta.url), "utf8")
@@ -29,6 +35,7 @@ async function test(app, api) {
   const emit = (name, detail) => api.dispatchEvent(new CustomEvent(name, { detail }));
   const spec = {
     modes: ["t2v", "ref", "i2v"], memory: { detected: "24" },
+    samplers: ["res_multistep", "euler", "res_2m"], schedulers: ["simple", "beta", "beta57"],
     model_patches: [{ id: "shift", customizable: true, label: "Shift", params: { video: 12, audio: 3 } },
       { id: "sparse", label: "Sparse Attention", node: "BlockSparseAttention", default_enabled: false,
         params: { method: "sol-attn", tau: 1.3, spark_keep: 20, extra_tokens: 256 },
@@ -61,7 +68,7 @@ async function test(app, api) {
   };
   const saved = [];
   const history = {};
-  let storyView = null, finishCaption, videos, picked = 1, finishStatus, sigmaAsk = "";
+  let progressNow = "", storyView = null, finishCaption, videos, picked = 1, finishStatus, sigmaAsk = "";
   api.apiURL = (path) => path;
   api.fetchApi = async (path, options = {}) => {
     const url = new URL(path, "https://example.invalid");
@@ -74,7 +81,9 @@ async function test(app, api) {
         if (i >= 0) queue.splice(i, 1);
       }
       data = { queue_pending: queue };
-    } else if (path.endsWith("/models")) data = { spec, plugins, refmods_ready: true, status: { loaded: true } };
+    } else if (path.endsWith("/llm/models")) data = { models: [{ id: "a/one", note: "free, sees pictures", free: true, sees: true }, { id: "b/two", note: "text only", free: false, sees: false }] };
+    else if (path.endsWith("/models")) data = { spec, plugins, refmods_ready: true, status: { loaded: true },
+      loras: ["turbo.safetensors", "Style/Fine_Detail.safetensors", "Style/anime.safetensors"] };
     else if (url.pathname.endsWith("/patch_schema")) data = schemas[url.searchParams.get("node")] || { installed: false, params: [] };
     else if (path.endsWith("/presets/save")) saved.push(body.config);
     else if (url.pathname.startsWith("/history/")) data = history[url.pathname.slice(9)] ? { [url.pathname.slice(9)]: history[url.pathname.slice(9)] } : {};
@@ -87,6 +96,7 @@ async function test(app, api) {
       picked = body.take;
       data = { picked };
     }
+    else if (path.endsWith("/upscales/clear")) data = body.sure ? { removed: 3, locked: 0 } : { upscales: 3, bytes: 2.44e9 };
     else if (path.endsWith("/chain/clear")) data = { slots: 1, removed: 1, locked: 0 };
     else if (path.endsWith("/upscale_status")) data = picked === 2 && !finishStatus
       ? await new Promise((resolve) => { finishStatus = resolve; }) : videos || { clips: 0 };
@@ -101,6 +111,7 @@ async function test(app, api) {
     else if (path.endsWith("/llm")) data = { models: ["tiny.gguf"], mmproj: ["vision.gguf"] };
     else if (path.includes("/story/")) data = storyView;
     else if (path.endsWith("/caption")) data = await new Promise((resolve) => { finishCaption = resolve; });
+    else if (path.endsWith("/llm/now")) data = { now: progressNow };
     else if (path.endsWith("/enhance")) data = { text: "New text", kind: "ref" };
     return { ok: true, json: async () => data };
   };
@@ -197,6 +208,11 @@ async function test(app, api) {
   const name = a.field("[data-pname]");
   name.value = "With Geiru";
   name.dispatchEvent(new Event("input"));
+  // Enter while picking a Japanese word is not Save
+  const savedBefore = saved.length;
+  name.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }));
+  await tick();
+  check(saved.length === savedBefore, "Enter inside a word being typed saves nothing");
   a.field("[data-psave]").click();
   await tick();
   const p = saved.at(-1)?.plugins?.[G];
@@ -237,12 +253,30 @@ async function test(app, api) {
   check(y() === before && rail.scrollTop === scroll && finish() === control
     && a.field("[data-upmain]").textContent.trim() === "Upscale clip 1", "Finish updates in place after pick");
   a.field("[data-cb=clear]").click();
+  for (const [typed, folder] of [["\u30c6\u30b9\u30c8", "\u30c6\u30b9\u30c8"], ["\u6771\u4eac/\u591c 2", "\u6771\u4eac/\u591c_2"], ["e\u0301te\u0301", "\u00e9t\u00e9"], ["\u0939\u093f\u0928\u094d\u0926\u0940", "\u0939\u093f\u0928\u094d\u0926\u0940"], ["a<b>|?*c", "a_b____c"], ["../x", "x"]]) {
+    a.change("[data-c=chain_folder]", typed);
+    check(a.state().chain_folder === folder, `chain name ${typed}: ${a.state().chain_folder}`);
+  }
+  a.change("[data-c=chain_folder]", "Scene A");
+  a.field("[data-cb=clear]").click();
   a.change("[data-c=chain_folder]", "Scene B");
   a.field("[data-cb=clear]").click();
   check(!calls.some(([path]) => path.endsWith("/chain/clear")), "old confirmation invalidated");
   a.field("[data-cb=clear]").click();
   await tick();
   check(calls.filter(([path]) => path.endsWith("/chain/clear")).map(([, data]) => data.chain).join() === "Scene_B", "confirmed folder");
+  const upButton = () => a.field("[data-cb=clearup]"), upCalls = () => calls.filter(([path]) => path.endsWith("/upscales/clear")).map(([, data]) => data);
+  const stopAt = a.field("[data-stopnow]").getBoundingClientRect(), latAt = a.field("[data-cb=clear]").getBoundingClientRect(), upAt = upButton().getBoundingClientRect();
+  check(upAt.top === latAt.top && upAt.left > latAt.left && stopAt.top > latAt.top && stopAt.left === latAt.left && Math.abs(stopAt.right - upAt.right) < 1, "Clear upscales right of Clear latents, Stop full width below");
+  upButton().click();
+  await tick();
+  check(/Sure/.test(upButton().textContent) && upCalls().length === 1 && !upCalls()[0].sure, "Clear upscales asks first");
+  a.change("[data-c=chain_folder]", "Scene A");
+  check(!/Sure/.test(upButton().textContent), "another chain asks again");
+  a.change("[data-c=chain_folder]", "Scene B");
+  upButton().click(); await tick();
+  upButton().click(); await tick();
+  check(upCalls().at(-1).sure === true && upCalls().at(-1).chain === "Scene_B" && !/Sure/.test(upButton().textContent), "Clear upscales on the second click");
   a.field("[data-pload]").click();
   await tick();
   const qualities = calls.filter(([p]) => p.endsWith("/upscale_status")).map(([, data]) => data.mp4.crf);
@@ -355,8 +389,82 @@ async function test(app, api) {
   b.change("[data-lf=mmproj]", "vision.gguf");
   b.field("[data-describe]").click();
   await tick();
+  // how it is going shows by the button pressed and under Enhance, with a Stop
+  const nowOf = () => [...b.root.querySelectorAll("[data-llmnow]")].map((el) => el.textContent);
+  check(nowOf().length === 2 && nowOf().every((t) => /^Describing the first frame/.test(t))
+    && b.field(".nx-noterow + .nx-now"), "a Describe says it is working, beside its button too");
+  progressNow = "waiting for OpenRouter, 5 s";
+  await new Promise((r) => setTimeout(r, 1100));
+  check(nowOf().every((t) => t === "Describing the first frame (waiting for OpenRouter, 5 s)"), "and how it is going");
+  b.field("[data-llmcancel]").click();
+  await tick();
+  check(calls.some(([p]) => p.endsWith("/llm/cancel")) && nowOf().every((t) => t === "Stopping...")
+    && b.field("[data-llmcancel]").disabled, "Stop is passed on");
   check(finishCaption && calls.filter(([p]) => p.endsWith("/prefs")).at(-1)[1].llm.mmproj === "vision.gguf",
     "save vision settings before Describe");
+  // your own server: its key goes straight to the server, never into the page's settings
+  b.field("[data-llmown='1']").click();
+  b.change("[data-lf=url]", "http://box:8080");
+  b.change("[data-ln=max_tokens]", "8000");
+  b.change("[data-lkey]", "sk-secret");
+  await tick(); await tick();
+  const saves = calls.filter(([p]) => p.endsWith("/prefs")).map(([, d]) => d);
+  const keyAt = saves.findIndex((d) => d.llm?.api_key);
+  check(saves[keyAt]?.llm.api_key === "sk-secret" && saves.slice(0, keyAt).at(-1)?.llm.url === "http://box:8080"
+    && saves.slice(0, keyAt).at(-1)?.llm.max_tokens === 8000, "address and length are saved before the key");
+  check(!saves.some((d, i) => i !== keyAt && JSON.stringify(d).includes("sk-secret"))
+    && b.field("[data-lkey]").value === "" && !JSON.stringify(b.state()).includes("sk-secret"), "the key is not kept in the page");
+  b.change("[data-ln=max_tokens]", "");
+  // an online service: its own model, and your server's setup is left alone
+  const llmNow = async () => { await new Promise((r) => setTimeout(r, 400)); return calls.filter(([p]) => p.endsWith("/prefs")).at(-1)[1].llm; };
+  b.field("[data-llmown='online']").click();
+  let L = await llmNow();
+  check(L.online === true && L.own_server === true && L.url === "http://box:8080", "Online service keeps your own server's address");
+  check(b.field("[data-llmown='online']").classList.contains("on") && !b.field("[data-llmown='1']").classList.contains("on")
+    && !b.field("[data-lf=url]") && !b.field("[data-lf=service_url]"), "a named service has no address box");
+  check(b.field("[data-lf=service]").options.length === 5 && /sent to this service/.test(b.field("[data-lf=service]").closest(".nx-field").parentElement.textContent),
+    "five services, and it says what is sent");
+  b.field("[data-svcmodels]").click();
+  await tick(); await new Promise((r) => setTimeout(r, 400));
+  check(calls.some(([p]) => p.endsWith("/llm/models")) && b.root.querySelectorAll("#nx-svc-models option").length === 2, "Find models fills the list");
+  b.change("[data-lf=model_openrouter]", "a/one");
+  check(/2 models found, 1 of them free/.test(b.field("[data-svcmsg]").textContent) && b.root.querySelector("#nx-svc-models option").label === "free, sees pictures"
+    && /free\. It can see pictures/.test(b.field("[data-svcpick]").textContent), "the list says what is free and what can see");
+  check(!b.field("[data-svcmix]"), "one model has no warning about mixing");
+  b.change("[data-lf=model_openrouter]", "openrouter/free");
+  check(/free one at random/.test(b.field("[data-svcmix]")?.textContent || ""), "the random free pick says so");
+  b.change("[data-lf=model_openrouter]", "openrouter/auto");
+  check(/picks one for every request/.test(b.field("[data-svcmix]")?.textContent || ""), "and the automatic one");
+  b.change("[data-lf=model_openrouter]", "a/one");
+  b.change("[data-ln=online_max_tokens]", "9000");
+  // changed on a Story node: shown here, and never saved over with the old one
+  const storyMod = await import(window.storyPanelUrl);
+  let told = null;
+  const dropLlm = storyMod.onLlm((p) => { told = p; });
+  storyMod.shareLlm({ model_openrouter: "c/three", api_key: "sk-never" });
+  await tick();
+  check(b.field("[data-lf=model_openrouter]").value === "c/three" && !("api_key" in told), "a Story node's change shows in Nexus, without the key");
+  b.change("[data-ln=online_max_tokens]", "9000");
+  check((await llmNow()).model_openrouter === "c/three" && told.online_max_tokens === 9000, "both changes are kept, and the Story node hears Nexus's");
+  dropLlm();
+  b.change("[data-lf=service]", "claude");
+  check(b.field("[data-lf=model_claude]").value === "" && !b.field("[data-lf=model_openrouter]")
+    && !b.root.querySelectorAll("#nx-svc-models option").length, "each service has its own model and list");
+  b.change("[data-lf=service]", "other");
+  check(!!b.field("[data-lf=service_url]"), "Other asks for an address");
+  b.field("[data-llmown='1']").click();
+  L = await llmNow();
+  check(L.online === false && L.own_server === true && L.model_openrouter === "c/three" && L.online_max_tokens === 9000 && !L.max_tokens
+    && b.field("[data-lf=url]").value === "http://box:8080", "and back to your own server as it was");
+  // Thinking: off to start with, on both kinds of server
+  const think = () => b.field('[data-lpt="thinking"]').getAttribute("aria-pressed");
+  check(think() === "false", "Thinking starts off");
+  b.field('[data-lpt="thinking"]').click();
+  b.field("[data-llmown='0']").click();
+  check(think() === "true", "Thinking stays on with Nexus's own LLM");
+  await new Promise((r) => setTimeout(r, 400));
+  check(calls.filter(([p]) => p.endsWith("/prefs")).at(-1)[1].llm.thinking === true, "Thinking is saved");
+  b.field('[data-lpt="thinking"]').click();
   frame("replacement.png");
   finishCaption({ text: "Description of the original frame" });
   await tick();
@@ -525,10 +633,21 @@ async function test(app, api) {
   sn.id = 9; sn.onNodeCreated();
   const n1 = calls.length;
   sn.widget.setValue(JSON.stringify({ io_id: "story-io", execState: { chain_folder: "demo", mode: "ref", clip_index: 1, segments: 0,
-    ref_images: [{ name: "a.png", role: "scene" }], enhanced_versions: ["kept"], story: { clips: 2, idea: 7 } } }));
+    ref_images: [{ name: "a.png", role: "scene" }, { name: "sub/it's \"b\".png" }], ref_videos: [{ name: "v.mp4" }], enhanced_versions: ["kept"], story: { clips: 2, idea: 7 } } }));
   sn.onAdded();
   await new Promise((r) => setTimeout(r, 700));
   check(sn.state().prompt_mode === "single" && !sn.field("[data-single]").hidden && sn.field("[data-story]").hidden, "Single clip to start with");
+  // tiles show small copies, never the full-size file
+  const tiles = [...sn.root.querySelectorAll(".nx-ref .nx-thumb")];
+  const shows = tiles.map((t) => new URL(t.style.backgroundImage.slice(5, -2), "https://example.invalid"));
+  check(shows.length === 3 && shows.every((u) => u.pathname.endsWith("/nexus/thumb")), "reference tiles ask for small copies");
+  check(shows[1].searchParams.get("name") === "sub/it's \"b\".png" && shows[2].searchParams.get("name") === "v.mp4", "and name their file");
+  check(!sn.root.querySelector(".nx-ref video"), "no video player in a tile");
+  tiles[0].click();
+  const peek = document.querySelector('img[src*="/view?"]');
+  check(!!peek, "a closer look is the original");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  peek.closest(".h3nx")?.remove();
   check(sn.state().story.clips === 2 && sn.state().story.idea === "", "story settings are checked on the way in");
   check(!calls.slice(n1).some(([p]) => p.includes("/story/")), "Single clip never asks for a story");
   check(!sn.field(".nx-strip").textContent.includes("Story"), "no Story step in Single clip");
@@ -564,9 +683,14 @@ async function test(app, api) {
   check(queue.length === had && sn.state().clip_index === 2 && sn.field("[data-ctl]").textContent.includes("the story's last one"),
     "Chain stops at the story's last clip");
   // Start over goes back to clip 1, where the new film starts
-  window.confirm = () => true;
+  window.confirm = () => { throw Error("a popup leaves full screen"); };
   const n2 = calls.length;
-  sn.field('.h3st [data-act="over"]').click();
+  const overBtn = sn.field('.h3st [data-act="over"]');
+  overBtn.click(); await tick();
+  check(overBtn.textContent.includes("Click again") && overBtn.classList.contains("sure")
+    && !calls.some(([path]) => path.endsWith("/start_over")), "Start over asks in the button");
+  overBtn.click();
+  check(overBtn.textContent === "Start over" && !overBtn.classList.contains("sure"), "and is itself again after");
   await new Promise((r) => setTimeout(r, 200));
   const overs = calls.slice(n2).filter(([p]) => p.endsWith("/story/start_over"));
   check(sn.state().clip_index === 1 && overs.at(-1)?.[1].nexus.clip_index === 1, "Start over goes back to clip 1");
@@ -605,55 +729,245 @@ async function test(app, api) {
   f("[data-sigtog]").click();
   await wait(60);
   check(f("[data-sigmas]").value === "1, 0.4, 0", "on again: the list is as it was left");
-  // ---- a second graphics card ----
-  const g = new Node();
-  nodes.push(g);
-  g.id = 20;
-  g.onNodeCreated();
-  g.widget.setValue(JSON.stringify({ execState: { chain_folder: "Cards" }, uiState: { open: { model: true } } }));
-  g.onAdded();
+  f("[data-sigtog]").click();
+  // ---- low-res video quality ----
+  if (!f("[data-un=lr_crf]")) f('[data-sec="video"]').click();
+  check(f("[data-un=lr_crf]")?.value === "16" && sn.state().lr_crf === 16, "low-res quality starts at 16");
+  for (const [text, want] of [["11", 11], ["99", 51]]) {
+    const el = f("[data-un=lr_crf]");
+    el.value = text; el.dispatchEvent(new Event("change"));
+    check(sn.state().lr_crf === want && sn.state().crf !== want, `low-res quality ${text} saved as ${want}, the upscale's left alone`);
+  }
+  // ---- LoRAs: type to search ----
+  if (!f("[data-ladd]")) f('[data-sec="loras"]').click();
+  f("[data-ladd]").click();
+  const hitNames = () => [...sn.root.querySelectorAll("[data-lhit]")].map((b) => b.dataset.lhit);
+  const search = (q) => { const el = f("[data-lfind]"); el.value = q; el.dispatchEvent(new Event("input")); };
+  const press = (key) => f("[data-lfind]").dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  check(f("[data-lfind]") && hitNames().length === 3, `Add LoRA opens the list: ${hitNames()}`);
+  search("DETAIL style");
+  check(hitNames().join() === "Style/Fine_Detail.safetensors", `every word, any order, any case, folders too: ${hitNames()}`);
+  sn.widget.setValue(sn.widget.getValue ? sn.widget.getValue() : JSON.stringify({ execState: JSON.parse(JSON.stringify(sn.state())) }));
+  await wait(50);
+  if (f("[data-lfind]")) check(f("[data-lfind]").value === "DETAIL style" && hitNames().length === 1, "a redraw keeps the search");
+  else { f("[data-lname='0']").click(); }
+  search("safetensors"); press("ArrowDown"); press("Enter");
+  check(sn.state().loras[0].name === "Style/Fine_Detail.safetensors" && !f("[data-lfind]")
+    && f("[data-lname='0']").textContent.includes("Fine_Detail"), `arrow and Enter pick: ${sn.state().loras[0].name}`);
+  check(!f("[data-lcivit='0']").disabled, "CivitAI follows the pick");
+  f("[data-lname='0']").click(); search("zzz");
+  check(!hitNames().length && f("[data-lhits]").textContent.includes("No LoRA matches"), "no match is said");
+  f("[data-lname='0']").click();
+  check(!f("[data-lfind]") && sn.state().loras[0].name === "Style/Fine_Detail.safetensors", "clicking the name again keeps the pick");
+  f("[data-lname='0']").click(); f("[data-lhit='turbo.safetensors']").click();
+  check(sn.state().loras[0].name === "turbo.safetensors", "a click picks");
+  // a workflow saved with LoRAs comes back whole, a file that's gone included
+  const rows = [{ name: "turbo.safetensors", strength_model: 0.65, strength_clip: 0.65, enabled: true, trigger_words: "neon city" },
+    { name: "gone.safetensors", strength_model: 1.2, strength_clip: 1.2, enabled: false, trigger_words: "" }];
+  sn.widget.setValue(JSON.stringify({ execState: { ...JSON.parse(JSON.stringify(sn.state())), loras: rows } }));
+  await wait(50);
+  check(JSON.stringify(sn.state().loras.map((l) => [l.name, l.strength_model, l.enabled, l.trigger_words]))
+    === JSON.stringify(rows.map((l) => [l.name, l.strength_model, l.enabled, l.trigger_words])), `LoRAs come back: ${JSON.stringify(sn.state().loras)}`);
+  check(f("[data-lname='0']").textContent === "turbo.safetensors" && f("[data-lstr='0']").value === "0.65"
+    && f("[data-ltrig='0']").value === "neon city" && f("[data-lname='1']").textContent.includes("gone.safetensors (not found)"), "and show");
+  // ---- samplers and schedulers from other packs ----
+  const sched = () => f('[data-c="scheduler"]');
+  check([...sched().options].some((o) => o.value === "beta57"), "a pack's scheduler is listed");
+  const warns = () => [...sn.root.querySelectorAll('.nx-warn')].map((w) => w.textContent).join(" ");
+  check(!warns().includes("isn't in this ComfyUI"), "nothing missing to start with");
+  const kept = JSON.parse(JSON.stringify(sn.state()));
+  sn.widget.setValue(JSON.stringify({ execState: { ...kept, scheduler: "bong_tangent" } }));
   await wait(100);
-  const main = { id: "u0", name: "RTX 5060 Ti", gb: 15.9, main: true };
-  const second = { id: 'u1"<x', name: "<img src=x>", gb: 15.9, main: false };
-  const cards = async (list) => {
-    spec.cards = list;
-    if (!g.field("[data-refresh]")) g.field('[data-sec="model"]').click();
-    g.field("[data-refresh]").click();
-    await wait(150);
+  check(sn.state().scheduler === "bong_tangent" && sched().value === "bong_tangent"
+    && sched().selectedOptions[0].textContent.includes("(missing)") && warns().includes("scheduler bong_tangent isn't in this ComfyUI"), "a missing one stays picked and is said");
+  // ---- the file menu ----
+  {
+  const fm = new Node();
+  fm.id = 20; fm.onNodeCreated(); nodes.push(fm);
+  fm.widget.setValue(JSON.stringify({ io_id: "files-io", execState: { chain_folder: "demo", mode: "ref", ref_images: [{ name: "a.png" }] } }));
+  // reference size: Match, a size of your own, Max
+  const sizeBtn = (v) => fm.field(`[data-refsize="${v}"]`), pxBox = () => fm.field("[data-refpx]");
+  check(sizeBtn("match").classList.contains("on") && !pxBox(), "Match to start with, and no size box");
+  sizeBtn("size").click();
+  check(pxBox().value === "1024" && fm.state().ref_image_size === "size", "Size starts at 1024");
+  fm.change("[data-refpx]", "1000");
+  check(fm.state().ref_image_px === 992 && pxBox().value === "992", "in steps of 32");
+  fm.change("[data-refpx]", "9000");
+  check(fm.state().ref_image_px === 2048, "inside the limits");
+  fm.change("[data-refpx]", "768");
+  sizeBtn("max").click();
+  check(!pxBox() && fm.state().ref_image_size === "max", "Max has no size box");
+  sizeBtn("size").click();
+  check(pxBox().value === "768", "the size picked is remembered");
+  fm.onAdded(); await wait(300);
+  const fetchPlain = api.fetchApi, urlPlain = api.apiURL, asked = [], small = [];
+  api.apiURL = (path) => { if (path.includes("/thumb?")) { small.push(path); return "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="; } return urlPlain(path); };
+  const answer = (d, ok = true) => ({ ok, status: ok ? 200 : 400, json: async () => d });
+  api.fetchApi = async (path, o = {}) => {
+    if (path.includes("/nexus/files/bring")) { asked.push(["bring", JSON.parse(o.body).name]); return answer({ name: "from_output/x_" + JSON.parse(o.body).name.split("/").pop() }); }
+    if (path.includes("/nexus/files?")) {
+      const q = new URL(path, "https://example.invalid").searchParams;
+      asked.push([q.get("from"), q.get("kind")]);
+      return answer({ more: 0, files: q.get("from") === "output" ? [{ name: "Nexus/demo/made.png", size: 5e6, time: 2 }]
+        : [{ name: "one.png", size: 2000, time: 9 }, { name: "faces/<b>two.png", size: 2000, time: 8 }, { name: "faces/old/three.png", size: 2000, time: 7 }] });
+    }
+    return fetchPlain(path, o);
   };
-  const enc = () => g.field('[data-f="text_encoder_gpu"]'), vae = () => g.field('[data-f="vae_gpu"]');
-  const body = () => g.root.textContent.replace(/\s+/g, " ");
-  await cards([main]);
-  check(!enc() && !vae() && body().includes("sees both graphics cards") && !body().includes("not found; the main card"),
-    "one card: one line and no selects");
-  await cards([main, second]);
-  check(enc() && vae() && enc().options.length === 2 && enc().value === "" && !enc().querySelector("img")
-    && enc().options[0].textContent === "Main card (RTX 5060 Ti, 16 GB)" && enc().options[1].textContent === "<img src=x>, 16 GB"
-    && enc().options[1].value === second.id, "two cards: two selects, names escaped");
-  g.change('[data-f="text_encoder_gpu"]', second.id);
-  await wait(50);
-  check(g.state().text_encoder_gpu === second.id && g.state().vae_gpu === "" && enc().value === second.id, "the card is saved");
-  const clear = () => g.field('[data-keepcard]');
-  check(clear() && clear().getAttribute("aria-pressed") === "true" && g.state().clear_card === true, "the clean-up is on unless switched off");
-  clear().click();
-  await wait(50);
-  check(g.state().clear_card === false && clear().getAttribute("aria-pressed") === "false" && body().includes("stays on the main card"), "switching it off is saved and said");
-  await cards([main, { id: "other-abcd", name: "RTX 5060 Ti", gb: 15.9, main: false }]);
-  check(enc().value === second.id && enc().selectedOptions[0].textContent === "Saved card (not found)"
-    && body().includes("Text encoder on: not found; the main card is used.") && !body().includes("VAEs on: not found"),
-  "a card that is gone stays chosen and says so");
-  check(vae().options[0].textContent.includes("(…") && vae().options[1].textContent.endsWith("(…abcd)"), "two cards of one name are told apart");
-  check(g.state().text_encoder_gpu === second.id, "and is kept");
-  await cards([main]);
-  check(!enc() && body().includes("Text encoder on: not found"), "also with one card");
+  const menu = () => document.querySelector(".h3fm"), mq = (q) => menu().querySelector(q), tiles2 = () => [...menu().querySelectorAll(".tile")];
+  fm.field("[data-refadd=ref_images]").click(); await wait(40);
+  check(menu() && asked.join() === "input,image" && tiles2().length === 3, "Add opens a menu on the page, on the input folder");
+  check(!menu().querySelector(".list b") && tiles2()[1].textContent.includes("<b>two"), "a file name is never read as HTML");
+  check(small.some((p) => p.includes("/nexus/thumb?name=one.png&from=input")), "tiles are small copies");
+  mq("input").value = "three"; mq("input").dispatchEvent(new Event("input"));
+  check(tiles2().length === 1, "search");
+  mq("input").value = ""; mq("select").value = "faces"; mq("select").dispatchEvent(new Event("change"));
+  check(tiles2().length === 2, "a folder, with the ones in it");
+  tiles2()[1].click(); tiles2()[0].click();
+  mq("[data-in=output]").click(); await wait(40);
+  tiles2()[0].click();
+  check(mq("[data-go]").textContent === "Add 3" && tiles2()[0].querySelector(".no").textContent === "3", "several, in the order picked, from both folders");
+  mq("[data-go]").click(); await wait(60);
+  check(!menu() && fm.state().ref_images.map((r) => r.name).join() === "a.png,faces/old/three.png,faces/<b>two.png,from_output/x_made.png", `all added in order: ${JSON.stringify(fm.state().ref_images)}`);
+  check(asked.filter((a) => a[0] === "bring").length === 1, "only the one from output is copied");
+  // no more than H3 takes
+  fm.widget.setValue(JSON.stringify({ io_id: "files-io", execState: { ...fm.state(), ref_images: Array.from({ length: 8 }, (_, i) => ({ name: `${i}.png` })) } })); await wait(40);
+  fm.field("[data-refadd=ref_images]").click(); await wait(40);
+  mq("[data-in=input]").click(); await wait(40);
+  tiles2()[0].click(); await wait(60);
+  check(!menu() && fm.state().ref_images.length === 9, "room for one: a click picks it");
+  // the frame slots, and Esc
+  fm.widget.setValue(JSON.stringify({ io_id: "files-io", execState: { ...fm.state(), mode: "i2v" } })); await wait(40);
+  fm.field("[data-slot=start_image]").click(); await wait(40);
+  check(menu() && !mq("[data-go]"), "a frame slot takes one");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  check(!menu() && !fm.state().start_image, "Esc closes it and changes nothing");
+  fm.field("[data-slot=start_image]").click(); await wait(40);
+  tiles2()[0].click(); await wait(60);
+  check(!menu() && fm.state().start_image === "one.png", "a click fills the slot");
+  api.fetchApi = fetchPlain; api.apiURL = urlPlain;
+  }
+
+  // ---- live preview ----
+  // a page nobody sees draws no frames: a timer stands in. The panel is
+  // one of its own, with nothing queued.
+  window.requestAnimationFrame = (fn) => setTimeout(() => fn(performance.now()), 16);
+  window.cancelAnimationFrame = clearTimeout;
+  const pn = new Node();
+  for (const n of nodes) n.onRemoved();
+  nodes.length = 0; nodes.push(pn); queue.length = 0;
+  pn.id = 21; pn.onNodeCreated();
+  pn.widget.setValue(JSON.stringify({ io_id: "live-io", execState: { chain_folder: "demo", mode: "t2v", user_prompt: "a", clip_index: 1, seed_control: "fixed" } }));
+  pn.onAdded(); await wait(300);
+  const pf = (q) => pn.field(q);
+  const lsw = pf("[data-livetog]");
+  check(!pn.state().live_preview && !lsw.classList.contains("on"), "live preview starts off");
+  check(lsw.title.includes("taeh3.safetensors"), "and says how to make it sharp");
+  const sheetOf = (cells) => {
+    const c = document.createElement("canvas"); c.width = 32 * 2; c.height = 16 * Math.ceil(cells.length / 2);
+    const g = c.getContext("2d");
+    cells.forEach((col, i) => { g.fillStyle = col; g.fillRect((i % 2) * 32, Math.floor(i / 2) * 16, 32, 16); });
+    return c.toDataURL("image/jpeg", 0.95).split(",")[1];
+  };
+  const loop = (step, cells, extra = {}) => ({ stage: "preview", state: "live", sheet: sheetOf(cells), cols: 2, width: 32, height: 16,
+    times: cells.map((_, i) => i * 0.05), seconds: cells.length * 0.05, step, total: 8, refine: false, sharp: false, ...extra });
+  const begin = async () => {
+    pf("[data-cb=reroll]").click(); await wait(150);
+    const ui = JSON.parse(queue.at(-1)[2][21].inputs.nexus_ui);
+    const r = { io_id: ui.io_id, request_id: ui.job.request_id, prompt_id: queue.at(-1)[1] };
+    emit("execution_start", { prompt_id: r.prompt_id });
+    emit("h3mc-nexus/status", { stage: "started", ...r });
+    return r;
+  };
+  const showing = () => pf("[data-lowcard] .nv-live");
+  let lr = await begin();
+  emit("h3mc-nexus/status", { ...loop(1, ["#f00", "#f00"]), ...lr }); await wait(60);
+  check(!showing(), "off: a loop is not shown");
+  api.dispatchEvent(new CustomEvent("execution_error", { detail: { prompt_id: lr.prompt_id, node_id: String(pn.id), exception_message: "x" } })); await wait(20);
+  lsw.click();
+  check(pn.state().live_preview === true && lsw.classList.contains("on"), "switched on");
+  await wait(400);
+  check(calls.filter(([p]) => p.endsWith("/prefs")).at(-1)[1].live_preview === true, "and saved for every workflow");
+  pn.widget.setValue(JSON.stringify({ io_id: "live-io", execState: { ...pn.state(), live_preview: false } })); await wait(20);
+  check(pn.state().live_preview === true && lsw.classList.contains("on"), "a workflow saved with it off doesn't turn it off");
+  lr = await begin();
+  emit("h3mc-nexus/status", { ...loop(3, ["#f00", "#00f", "#0f0"]), ...lr }); await wait(100);
+  check(showing() && showing().textContent.includes("step 3 of 8"), "the loop covers the low-res player");
+  const px = () => { const c = showing().querySelector("canvas"), p = c.getContext("2d").getImageData(16, 8, 1, 1).data; return [0, 1, 2].find((i) => p[i] > 180); };
+  const hues = new Set();
+  for (let i = 0; i < 60 && hues.size < 3; i++) { await wait(17); hues.add(px()); }
+  check(hues.size === 3, `it plays every frame: ${[...hues]}`);
+  emit("h3mc-nexus/status", { ...loop(1, ["#f00", "#f00"], { refine: true, total: 4 }), ...lr }); await wait(60);
+  check(showing().textContent.includes("refine step 1 of 4"), "the refine is named");
+  emit("h3mc-nexus/status", { stage: "decode", state: "live", ...lr });
+  check(showing().textContent.includes("Decoding"), "it stays up while decoding");
+  showing().querySelector(".nv-live-x").click();
+  emit("h3mc-nexus/status", { ...loop(2, ["#f00", "#f00"]), ...lr }); await wait(60);
+  check(!showing(), "x hides it for this run");
+  api.dispatchEvent(new CustomEvent("execution_error", { detail: { prompt_id: lr.prompt_id, node_id: String(pn.id), exception_message: "x" } })); await wait(20);
+  lr = await begin();
+  emit("h3mc-nexus/status", { ...loop(1, ["#f00", "#f00"]), ...lr }); await wait(60);
+  check(showing(), "and it is back on the next");
+  api.dispatchEvent(new CustomEvent("execution_error", { detail: { prompt_id: lr.prompt_id, node_id: String(pn.id), exception_message: "x" } })); await wait(20);
+  check(!showing(), "an error takes it away");
+
+  {
+    // ---- a second graphics card ----
+    const g = new Node();
+    nodes.push(g);
+    g.id = 20;
+    g.onNodeCreated();
+    g.widget.setValue(JSON.stringify({ execState: { chain_folder: "Cards" }, uiState: { open: { model: true } } }));
+    g.onAdded();
+    await wait(100);
+    const main = { id: "u0", name: "RTX 5060 Ti", gb: 15.9, main: true };
+    const second = { id: 'u1"<x', name: "<img src=x>", gb: 15.9, main: false };
+    const cards = async (list) => {
+      spec.cards = list;
+      if (!g.field("[data-refresh]")) g.field('[data-sec="model"]').click();
+      g.field("[data-refresh]").click();
+      await wait(150);
+    };
+    const enc = () => g.field('[data-f="text_encoder_gpu"]'), vae = () => g.field('[data-f="vae_gpu"]');
+    const body = () => g.root.textContent.replace(/\s+/g, " ");
+    await cards([main]);
+    check(!enc() && !vae() && body().includes("sees both graphics cards") && !body().includes("not found; the main card"),
+      "one card: one line and no selects");
+    await cards([main, second]);
+    check(enc() && vae() && enc().options.length === 2 && enc().value === "" && !enc().querySelector("img")
+      && enc().options[0].textContent === "Main card (RTX 5060 Ti, 16 GB)" && enc().options[1].textContent === "<img src=x>, 16 GB"
+      && enc().options[1].value === second.id, "two cards: two selects, names escaped");
+    g.change('[data-f="text_encoder_gpu"]', second.id);
+    await wait(50);
+    check(g.state().text_encoder_gpu === second.id && g.state().vae_gpu === "" && enc().value === second.id, "the card is saved");
+    const clear = () => g.field('[data-keepcard]');
+    check(clear() && clear().getAttribute("aria-pressed") === "true" && g.state().clear_card === true, "the clean-up is on unless switched off");
+    clear().click();
+    await wait(50);
+    check(g.state().clear_card === false && clear().getAttribute("aria-pressed") === "false" && body().includes("stays on the main card"), "switching it off is saved and said");
+    await cards([main, { id: "other-abcd", name: "RTX 5060 Ti", gb: 15.9, main: false }]);
+    check(enc().value === second.id && enc().selectedOptions[0].textContent === "Saved card (not found)"
+      && body().includes("Text encoder on: not found; the main card is used.") && !body().includes("VAEs on: not found"),
+    "a card that is gone stays chosen and says so");
+    check(vae().options[0].textContent.includes("(…") && vae().options[1].textContent.endsWith("(…abcd)"), "two cards of one name are told apart");
+    check(g.state().text_encoder_gpu === second.id, "and is kept");
+    await cards([main]);
+    check(!enc() && body().includes("Text encoder on: not found"), "also with one card");
+  }
   for (const n of nodes) n.onRemoved();
 }
 
+// ComfyUI's page drops any request after 60 seconds unless told not to
+for (const name of ["h3_chain_upscale", "h3_motion_context", "h3_nexus", "h3_nexus_viewer", "h3_story_panel"]) {
+  const code = readFileSync(new URL(`../web/${name}.js`, import.meta.url), "utf8");
+  for (const [i, line] of code.split("\n").entries())
+    if (/api\.fetchApi\(/.test(line) && !/"\/queue"|\/history\//.test(line)
+      && !code.split("\n").slice(i, i + 3).join(" ").includes("timeoutMs: null")) throw Error(`${name}.js:${i + 1}: this request stops after 60 seconds`);
+}
 const dir = mkdtempSync(join(tmpdir(), "nexus-dom-"));
 try {
   const file = join(dir, "test.html");
   writeFileSync(file, `<!doctype html><body><pre id="result">Not finished</pre>
-    <script>window.nexusApi = new EventTarget();
+    <script>window.nexusApi = new EventTarget(); window.storyPanelUrl = "${storyPanel}";
     window.onerror = msg => window.failure = msg;
     window.onunhandledrejection = e => window.failure = e.reason.message;</script>
     <script type="module">
@@ -665,7 +979,7 @@ try {
     </script>`);
   const html = execFileSync(browser, ["--headless", "--disable-gpu", "--no-first-run",
     "--disable-background-networking", `--user-data-dir=${join(dir, "profile")}`,
-    "--virtual-time-budget=12000", "--dump-dom", pathToFileURL(file).href],
+    "--virtual-time-budget=20000", "--dump-dom", pathToFileURL(file).href],
     { encoding: "utf8", timeout: 90000, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
   const result = /<pre id="result">([\s\S]*?)<\/pre>/.exec(html)?.[1];
   if (result !== "PASS") throw Error(result?.slice(0, 700) || "No browser result");

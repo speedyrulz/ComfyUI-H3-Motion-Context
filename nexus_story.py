@@ -37,6 +37,7 @@ def on(st):
 class NexusWhere(story.Where):
     """Nexus's chain, clip, settings and references, for Story."""
 
+    shows_refs = False         # Nexus has its own list of them
     llm_place = "Enhancer"
 
     def __init__(self, st, own_id=None):
@@ -53,6 +54,11 @@ class NexusWhere(story.Where):
         self._chain(os.path.join(view.output_dir(), *rel.split("/")), "clip", self.s["chain"])
         self.ends = os.path.join(self.folder, self.name + "_story_ends")
         self.progress = os.path.join(self.ends, "progress.json")
+
+    def wipe(self):
+        data = super().wipe()
+        _drop_blank(self.s["chain"])
+        return data
 
     # ---- what the panel says ----
 
@@ -232,7 +238,7 @@ def write_for_run(st, node, report):
     needs to be. Returns the panel's state with that prompt in it."""
     where = NexusWhere(st, node)
     # what would stop the render is found before minutes of writing, not after
-    pipeline.check_sigmas(where.s)
+    pipeline.check_sampling(where.s)
     cfg = models.adapt(st)
     models.preflight(cfg, need_audio_vae=True)
     models.check_loras(cfg)
@@ -246,3 +252,31 @@ def write_for_run(st, node, report):
     report(stage="story", state="done",
            note="%.0fs" % (time.perf_counter() - t0) if wrote else "already written")
     return dict(st, user_prompt=entry["prompt"], use_enhanced=False)
+
+
+def _drop_blank(chain):
+    """Delete the story file once it has been started over and the chain has
+    no clips left. It then only says when that was, which matters while the
+    old film's clips are still there."""
+    folder = os.path.join(view.output_dir(), *reg.chain_rel(chain).split("/"))
+    path = os.path.join(folder, "clip_story.json")
+    try:
+        if any(n.endswith(".safetensors") for n in os.listdir(folder)):
+            return
+        data = eng.load(path)
+        if data["clips"] or set(data) - {"version", "clips", "started"}:
+            return
+        os.remove(path)
+    except (OSError, RuntimeError):
+        pass            # none there, or not readable: leave it
+
+
+def clear_chain(chain):
+    """Clear latents, and the story file with them if it is blank."""
+    done = view.clear_chain(chain)
+    if story.LOCK.acquire(blocking=False):
+        try:
+            _drop_blank(chain)
+        finally:
+            story.LOCK.release()
+    return done

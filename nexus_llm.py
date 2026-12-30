@@ -12,7 +12,13 @@ A fine-tune without its own mmproj can usually borrow its base model's.
 
 You can also point Nexus at a server you run yourself (llama-server,
 LM Studio, koboldcpp, anything that speaks the OpenAI chat API). Nexus
-cannot stop that one, so it keeps its memory during renders.
+cannot stop that one, so it keeps its memory during renders. The exception
+is Basalt, which has a command for it: Nexus tells it to unload its model
+before a render, and Basalt loads it again with the next request.
+
+Or at an online service: OpenRouter, ChatGPT, Gemini, Claude or another
+(nexus_online.py). To the rest of Nexus that is one more server it doesn't
+run, whose requests are written by that file.
 
 The LLM setup (which program, which server, which models) is kept in this
 computer's Nexus prefs, never in a workflow: opening someone else's
@@ -25,18 +31,25 @@ Standard library only: no torch, no extra packages.
 
 import base64
 import collections
+import http.client
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from . import nexus_online as online
+from .safe_paths import is_network, tidy
 
 log = logging.getLogger("h3_motion_context")
 
@@ -45,6 +58,10 @@ START_TIMEOUT = 300.0      # seconds a big model may take to load
 CHAT_TIMEOUT = 600.0
 MAX_TOKENS = 3072
 TEMPERATURE = 0.7
+THINK_TOKENS = 12288       # more room when thinking counts toward the answer
+THINK_CONTEXT = 24576      # and the context size that room needs
+THINK_TIMEOUT = 1800.0
+ANSWER_MIN, ANSWER_MAX = 256, 131072
 SEARCH_DEPTH = 3           # folders below models/LLM searched for the program
 CTX_DEFAULT, CTX_MIN, CTX_MAX = 8192, 2048, 131072
 
@@ -113,10 +130,9 @@ def resolve(rel, dirs=None):
 
 
 def _network(path):
-    """A Windows network path (\\\\server\\share). Checked before anything
-    touches the disk: even looking at one makes Windows contact that
-    server."""
-    return path.startswith(("\\\\", "//"))
+    """A Windows network path. Checked before anything touches the disk:
+    even looking at one makes Windows contact that server."""
+    return is_network(path)
 
 
 def _upload_dirs():
@@ -166,7 +182,7 @@ def find_server(custom="", dirs=None):
     then the LLM folders (a few levels down, so an unzipped llama.cpp
     release dropped in models/LLM is found). None when it is nowhere, or
     when the file found may not be run (see server_problem)."""
-    custom = (custom or "").strip().strip('"')
+    custom = os.path.expanduser((custom or "").strip().strip('"'))
     if custom:
         if _network(custom):
             return None
@@ -199,7 +215,7 @@ def server_status(custom=""):
     """{"exe": path or None, "problem": why the path set under Enhancer
     cannot be used, or ""}, for the panel."""
     exe = find_server(custom)
-    custom = (custom or "").strip().strip('"')
+    custom = os.path.expanduser((custom or "").strip().strip('"'))
     problem = ""
     if custom and not exe:
         if _network(custom):
@@ -251,9 +267,135 @@ def _reader(run):
         pass
 
 
-def _get(url, timeout=3.0):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.status, r.read()
+def _sign(req, api_key):
+    """Put the API key on a request. Marked so that it is never passed on
+    when the server sends the request to another address."""
+    if api_key:
+        req.add_unredirected_header("Authorization", "Bearer " + api_key)
+    return req
+
+
+# ---------------------------------------------------------------------------
+# Requests: to the server that was typed in, and nowhere else
+# ---------------------------------------------------------------------------
+
+ANSWER_BYTES = 32 * 1024 * 1024
+# cloud providers' internal services that aren't link-local addresses
+_CLOUD = frozenset(ipaddress.ip_address(a) for a in (
+    "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254"))
+
+
+def server_address(text):
+    """The base address of a server as typed, tidied, or ValueError. Just
+    http or https, a name or number, a port and a plain path: anything that
+    could turn a chat request into some other request is refused."""
+    text = str(text or "").strip()
+    bad = ValueError("That server address can't be used. Type it like "
+                     "http://127.0.0.1:8080, without a user name, ? or #.")
+    if re.search(r"[\s\\?#@]", text):
+        raise bad
+    try:
+        u = urllib.parse.urlsplit(text if "://" in text else "http://" + text)
+        port = u.port
+    except ValueError:
+        raise bad from None
+    if u.hostname and _internal(u.hostname):
+        raise ValueError("That address belongs to a cloud provider's internal services, not to an LLM server.")
+    path = u.path.rstrip("/")
+    if u.scheme.lower() not in ("http", "https") or not u.hostname \
+            or not re.fullmatch(r"(/[\w.~-]+)*", path, re.A) \
+            or any(p in (".", "..") for p in path.split("/")):
+        raise bad
+    # chat() adds the /v1 many servers are listed with
+    path = re.sub(r"/v1$", "", path)
+    host = "[%s]" % u.hostname if ":" in u.hostname else u.hostname
+    return "%s://%s%s%s" % (u.scheme.lower(), host, ":%d" % port if port else "", path)
+
+
+def _internal(address):
+    """Whether an IP address is one no LLM server has: a cloud provider's
+    own services, or a broadcast to many. This computer and the local
+    network are fine, that is where most servers are."""
+    try:
+        ip = ipaddress.ip_address(str(address).split("%")[0])
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_link_local or ip.is_multicast or ip in _CLOUD
+
+
+class NotAnLLM(OSError):
+    pass
+
+
+def _reach(address, *args, **kwargs):
+    """socket.create_connection, for an address an LLM server may have. The
+    address really reached is what's checked, so a name can't lead somewhere
+    else than it did a moment ago. Nothing has been sent yet, over https not
+    even a greeting."""
+    sock = socket.create_connection(address, *args, **kwargs)
+    if _internal(address[0]) or _internal(sock.getpeername()[0]):
+        sock.close()
+        raise NotAnLLM("that address belongs to a cloud provider's internal services")
+    return sock
+
+
+class _Checked:
+    """An http.client connection that is made by _reach."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not hasattr(self, "_create_connection"):
+            raise NotAnLLM("this Python can't check which address it reaches")
+        self._create_connection = _reach
+
+
+class _Http(_Checked, http.client.HTTPConnection):
+    pass
+
+
+class _Https(_Checked, http.client.HTTPSConnection):
+    pass
+
+
+class _HttpHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_Http, req)
+
+
+class _HttpsHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_Https, req, context=ssl.create_default_context())
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    """A server that sends the request on to another address gets an error."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _open(req, timeout):
+    return urllib.request.build_opener(_HttpHandler, _HttpsHandler, _Stay).open(
+        req, timeout=timeout)
+
+
+def _said(e):
+    """The error message in an OpenAI-style error answer, or "". Nothing
+    else of what came back is shown: it may not be an LLM server at all."""
+    try:
+        told = json.loads(e.read(65536).decode("utf-8", "replace"))
+        told = told.get("error", told)
+        told = told.get("message") if isinstance(told, dict) else told
+        return " ".join(told.split())[:400] if isinstance(told, str) else ""
+    except Exception:
+        return ""
+
+
+def _get(url, timeout=3.0, api_key=""):
+    req = _sign(urllib.request.Request(url), api_key)
+    with _open(req, timeout) as r:
+        return r.status, r.read(ANSWER_BYTES)
 
 
 def gpu_layers_arg(v):
@@ -445,8 +587,63 @@ def reasoning_off_args(exe):
 # ---------------------------------------------------------------------------
 
 FLAGS_MAX = 2000
-# the node needs these to pick the model and reach the server on this
-# computer; --host could also open the LLM to the network
+# Only these may be typed: how fast the LLM runs, the memory it uses and how
+# it picks words. llama-server also has flags that run programs, read and
+# write files, download and open ports, and gets new ones all the time, so
+# what isn't listed is refused. The LLM setup can be changed by anyone who
+# can open ComfyUI's page. A server you start yourself takes any flag.
+FLAGS_VALUE = frozenset("""
+-t --threads -tb --threads-batch -C --cpu-mask -Cr --cpu-range --cpu-strict
+--prio --poll -Cb --cpu-mask-batch -Crb --cpu-range-batch --cpu-strict-batch
+--prio-batch --poll-batch --threads-http --numa
+-c --ctx-size -b --batch-size -ub --ubatch-size -n --predict --n-predict
+--keep -np --parallel -sps --slot-prompt-similarity -to --timeout
+-ctk --cache-type-k -ctv --cache-type-v -ctxcp --ctx-checkpoints
+--swa-checkpoints -cms --checkpoint-min-step -cram --cache-ram
+--cache-reuse --kv-unified-per-slot -fa --flash-attn
+--rope-scaling --rope-scale --rope-freq-base --rope-freq-scale
+--yarn-orig-ctx --yarn-ext-factor --yarn-attn-factor --yarn-beta-slow
+--yarn-beta-fast
+-lm --load-mode -lzm --lazy-mode -dev --device -ngl --gpu-layers
+--n-gpu-layers -sm --split-mode -ts --tensor-split -mg --main-gpu
+-ot --override-tensor -ncmoe --n-cpu-moe -ncffn --n-cpu-ffn
+--moe-cache-mib --moe-cache-cpu-share -fit --fit -fitt --fit-target
+-fitc --fit-ctx --image-min-tokens --image-max-tokens
+--mtmd-batch-max-tokens -mmdev --mmproj-device
+-s --seed --samplers --sampler-seq --sampling-seq --temp --temperature
+--top-k --top-p --min-p --top-nsigma --top-n-sigma --xtc-probability
+--xtc-threshold --typical --typical-p --repeat-last-n --repeat-penalty
+--presence-penalty --frequency-penalty --dry-multiplier --dry-base
+--dry-allowed-length --dry-penalty-last-n --dry-sequence-breaker
+--adaptive-target --adaptive-decay --dynatemp-range --dynatemp-exp
+--mirostat --mirostat-lr --mirostat-ent
+-rea --reasoning --reasoning-format --reasoning-effort --reasoning-budget
+--reasoning-budget-message --chat-template --chat-template-kwargs
+--spec-type --draft --draft-n --draft-max --draft-min --draft-n-min
+--spec-draft-n-max --spec-draft-n-min
+-lv --verbosity --log-verbosity
+""".split())
+FLAGS_PLAIN = frozenset("""
+-cb --cont-batching -nocb --no-cont-batching --context-shift
+--no-context-shift -kvo --kv-offload -nkvo --no-kv-offload --swa-full
+-kvu --kv-unified -no-kvu --no-kv-unified --cache-idle-slots
+--no-cache-idle-slots --kv-unified-preempt --no-kv-unified-preempt
+--cache-prompt --no-cache-prompt --repack -nr --no-repack --no-host
+--op-offload --no-op-offload -cmoe --cpu-moe --moe-cache-fit
+--mlock --mmap --no-mmap -dio --direct-io -ndio --no-direct-io
+--mmproj-offload --no-mmproj-offload --warmup --no-warmup --jinja
+-bs --backend-sampling --reasoning-preserve --no-reasoning-preserve
+--ignore-eos -v --verbose --log-verbose --log-disable --perf --no-perf
+--offline
+""".split())
+
+
+def flags_allowed():
+    """Every flag that may be typed, for the panels' own check."""
+    return sorted(FLAGS_VALUE | FLAGS_PLAIN)
+
+
+# what sets the ones people try most
 REFUSED = {
     "-m": "the panel's Model", "--model": "the panel's Model",
     "--mmproj": "the panel's vision file", "-mm": "the panel's vision file",
@@ -480,10 +677,22 @@ def split_flags(text):
         parts = list(lex)
     except ValueError:
         raise ValueError("The extra flags have a quote that isn't closed.")
+    value = False                    # the last flag still waits for its value
     for p in parts:
-        name = p.split("=", 1)[0]
+        name, eq, _ = p.partition("=")
+        if not p.startswith("-") or re.match(r"-\.?\d", p):
+            if not value:
+                raise ValueError("The extra flags hold \"%s\", which belongs to no flag." % p[:60])
+            value = False
+            continue
         if name in REFUSED:
             raise ValueError("The extra flag %s isn't allowed: it's set by %s." % (name, REFUSED[name]))
+        if name not in FLAGS_VALUE and name not in FLAGS_PLAIN:
+            raise ValueError(
+                "The extra flag %s isn't allowed. Only flags for speed, memory and "
+                "sampling are. To use any other, start llama-server yourself and "
+                "pick My own server." % name[:60])
+        value = name in FLAGS_VALUE and not eq
     return parts
 
 
@@ -515,6 +724,12 @@ def running():
         if _RUN is None or not _RUN.alive():
             return None
         return {"model": _RUN.key[0], "mmproj": _RUN.key[1], "url": _RUN.url}
+
+
+def running_shown():
+    """running() for the panel: which model, not where it is."""
+    run = running()
+    return run and {k: tidy(run[k]) for k in ("model", "mmproj")}
 
 
 def stop():
@@ -586,6 +801,71 @@ def start(exe, model, mmproj="", ctx=CTX_DEFAULT, gpu_layers="auto",
         time.sleep(0.5)
 
 
+# ---------------------------------------------------------------------------
+# A Basalt server the user runs (github.com/jesdga95/basalt)
+# ---------------------------------------------------------------------------
+
+UNLOAD_WAIT = 10.0         # seconds a request still being finished may take
+
+
+def _own_url(cfg):
+    """The server's address (server_address), or ValueError."""
+    return server_address(cfg["url"])
+
+
+def basalt(cfg):
+    """What Basalt says of itself (its /health), when the user's own server
+    is one and Nexus may unload it, or None. Asks nothing of any other
+    setup."""
+    if not (cfg["own_server"] and cfg.get("url") and cfg.get("own_unload", True)):
+        return None
+    try:
+        status, body = _get(_own_url(cfg).rstrip("/") + "/health", timeout=1.5,
+                            api_key=cfg.get("api_key", ""))
+        told = json.loads(body.decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return told if isinstance(told, dict) and told.get("service") == "basalt" else None
+
+
+def needs_room(cfg):
+    """Whether Basalt is about to load its model, so ComfyUI's should leave
+    the graphics card first."""
+    told = basalt(cfg)
+    return bool(told) and not told.get("loaded") and not told.get("loading")
+
+
+def free_own_server(cfg, wait=UNLOAD_WAIT):
+    """Have the user's Basalt give its memory back. Whether it did. Any
+    other server is left alone. Never raises: a render goes on without."""
+    told = basalt(cfg)
+    if not told or not (told.get("loaded") or told.get("loading")):
+        return False
+    req = _sign(urllib.request.Request(
+        _own_url(cfg).rstrip("/") + "/unload", data=b"{}",
+        headers={"Content-Type": "application/json"}, method="POST"),
+        cfg.get("api_key", ""))
+    t0 = time.time()
+    while True:
+        try:
+            with _open(req, 30.0) as r:
+                said = json.loads(r.read(ANSWER_BYTES).decode("utf-8")).get("status")
+            if said in ("unloaded", "not loaded"):
+                log.info("[Nexus] Basalt unloaded its model (%.1f s)", time.time() - t0)
+                return True
+            problem = said
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and time.time() - t0 < wait:      # busy with a request
+                time.sleep(0.5)
+                continue
+            problem = {409: "it is busy with a request", 401: "it did not accept the API key",
+                       404: "its controls are on another port (--web-port)"}.get(e.code, "error %s" % e.code)
+        except (urllib.error.URLError, OSError, ValueError, AttributeError) as e:
+            problem = e
+        log.warning("[Nexus] Basalt kept its model loaded: %s. The render has less memory.", problem)
+        return False
+
+
 def free_comfy_memory():
     """Move ComfyUI's models off the graphics card so the LLM has it to
     itself. Nexus's model set stays in RAM, so the next render only moves
@@ -603,6 +883,88 @@ def free_comfy_memory():
 
 # held while Nexus's enhancer or Describe has a request out
 REQUEST = threading.Lock()
+
+
+def progress(news, since):
+    """How a request is going, for a panel: what an online service said of
+    itself (news), if anything, and how long it has been, in steps of 5
+    seconds."""
+    gone = int(time.time() - since) // 5 * 5
+    more = [news] if news else []
+    if gone and " in " not in news:
+        more.append("%d s" % gone)
+    return ", ".join(more)
+
+
+def waited(what, news, since):
+    """What the LLM is doing, with how it is going."""
+    more = progress(news, since)
+    return "%s (%s)" % (what, more) if more else what
+
+
+def who(cfg, pictures=False):
+    """The model a request goes to and where it runs, for the log."""
+    model = str((cfg.get("caption_model") if pictures else "") or cfg.get("model") or "")
+    service = cfg.get("service") or ""
+    if _is_online(service):
+        at = "the service" if service == "other" else online.SERVICES[service]["name"]
+    else:
+        at, model = "your server" if cfg.get("own_server") else "", os.path.basename(model)
+    return "%s on %s" % (model, at) if model and at else model or at or "the LLM"
+
+
+class Watch:
+    """One Enhance or Describe as the panel follows it: what it is doing
+    now, and its Stop."""
+
+    def __init__(self, what):
+        self.what, self.gone = what, threading.Event()
+        self.news = ("", time.time())
+
+    def hear(self, news):
+        self.news = (news, time.time())
+
+    def check(self, _seconds=None):
+        if self.gone.is_set():
+            raise RuntimeError("Stopped.")
+
+
+NOW = {"watch": None}
+
+
+def followed(watch, cfg, work, pictures=False):
+    """Run work(watch) so the panel can see how it goes and stop it. An
+    online request ends by itself once stopped and Nexus's own LLM is what
+    ends one there; a server of the user's own is left to finish alone."""
+    got, began = {}, time.time()
+
+    def go():
+        try:
+            got["answer"] = work(watch)
+        except BaseException as e:
+            got["error"] = e
+    NOW["watch"] = watch
+    log.info("[Nexus] %s with %s.", watch.what, who(cfg, pictures))
+    ended = "failed"
+    try:
+        t = threading.Thread(target=go, name="h3-nexus-ask", daemon=True)
+        t.start()
+        while t.is_alive() and not watch.gone.is_set():
+            t.join(0.25)
+        if watch.gone.is_set():
+            t.join(1.0)
+            if t.is_alive() and not cfg["own_server"]:
+                stop()
+                t.join(5.0)
+            ended = "stopped"
+            raise RuntimeError("Stopped.")
+        if "error" in got:
+            raise got["error"]
+        ended = "done"
+        return got["answer"]
+    finally:
+        NOW["watch"] = None
+        log.info("[Nexus] %s: %s after %.1f s.", watch.what, ended, time.time() - began)
 
 
 class CutOff(RuntimeError):
@@ -627,19 +989,65 @@ def clean_reply(text):
     return text
 
 
+def answer_room(cfg, base, thinking):
+    """How many tokens an answer may take. `base` fits the answer itself;
+    thinking counts toward the same limit, so it gets room of its own. Many
+    online models think whatever they are asked, so they always get it. A
+    Longest answer set for the user's own server or service replaces both."""
+    room = THINK_TOKENS if thinking or _is_online(cfg.get("service")) else 0
+    return cfg.get("max_tokens") or base + room
+
+
+def _is_online(service):
+    return service in online.SERVICES
+
+
+_OLLAMA = {}            # address -> whether it is Ollama, once it has answered
+
+
+def is_ollama(url, api_key=""):
+    """Whether the user's own server is Ollama. A server that is off is
+    asked again next time."""
+    if url not in _OLLAMA:
+        try:
+            told = json.loads(_get(url.rstrip("/") + "/api/version", timeout=1.5,
+                                   api_key=api_key)[1].decode("utf-8"))
+            _OLLAMA[url] = isinstance(told, dict) and set(told) == {"version"}
+        except (urllib.error.HTTPError, ValueError):
+            _OLLAMA[url] = False
+        except (urllib.error.URLError, OSError):
+            return False
+    return _OLLAMA[url]
+
+
+OWN = "own"             # config()'s service for a server of the user's own
 SAMPLING = ("top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
 
 
 def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
          temperature=TEMPERATURE, model="", timeout=CHAT_TIMEOUT,
-         sampling=None, thinking=False, seed=None, labels=None, timings=None):
+         sampling=None, thinking=False, seed=None, labels=None, timings=None,
+         api_key="", service="", cancelled=None, tell=None):
     """One request to an OpenAI-style chat server. Returns the reply text.
     timings: a dict to fill with llama-server's own count of the tokens read
     and written and how fast; left empty by servers that don't say.
 
     sampling: optional top_p, top_k, min_p, presence_penalty,
     repeat_penalty; a missing or None one is left to the server. labels:
-    one text per picture, sent right before it (for pictures in order)."""
+    one text per picture, sent right before it (for pictures in order).
+    service: config()'s, "" for the llama-server Nexus runs. An online one
+    gets its own kind of request, without the sampling and the seed, and
+    ends early once cancelled() says so. tell hears how it is going."""
+    if _is_online(service):
+        reply = clean_reply(online.chat(
+            service, url, system, user, images=images, labels=labels,
+            max_tokens=max_tokens, model=model, timeout=timeout, thinking=thinking,
+            timings=timings, api_key=api_key, cut_off=CutOff,
+            cancelled=cancelled, tell=tell))
+        if not reply:
+            raise RuntimeError("%s sent back an empty answer. Try again, or use another "
+                               "model." % online.SERVICES[service]["name"])
+        return reply
     if images and labels:
         content = []
         for lab, b in zip(labels, images):
@@ -662,6 +1070,9 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
         "chat_template_kwargs": dict({"enable_thinking": bool(thinking)},
                                      **({} if thinking else {"reasoning_effort": "off"})),
     }
+    if service == OWN and not thinking and is_ollama(url, api_key):
+        # Ollama doesn't read chat_template_kwargs, so it thought anyway
+        body["reasoning_effort"] = "none"
     for k in SAMPLING:
         v = (sampling or {}).get(k)
         if v is not None:
@@ -670,26 +1081,33 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
         body["seed"] = int(seed)
     if model:
         body["model"] = model
-    req = urllib.request.Request(
+    req = _sign(urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
+        headers={"Content-Type": "application/json"}, method="POST"), api_key)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        with _open(req, timeout) as r:
+            data = json.loads(r.read(ANSWER_BYTES).decode("utf-8"))
     except urllib.error.HTTPError as e:
-        detail = ""
-        try:
-            detail = e.read().decode("utf-8", "replace")[:400]
-        except Exception:
-            pass
+        if 300 <= e.code < 400:
+            raise RuntimeError("The server at %s sends requests on to another "
+                               "address. Type that one instead." % url)
+        detail = _said(e)
         if images and ("image" in detail.lower() or "mmproj" in detail.lower()
                        or "multimodal" in detail.lower()):
             raise RuntimeError("This model cannot see pictures. Pick a "
                                "vision file (mmproj) for it, or a model "
                                "that has one.")
+        if e.code in (401, 403):
+            raise RuntimeError(
+                "The server %s (error %s). Set it under Enhancer, My own "
+                "server." % ("did not accept the API key" if api_key else
+                             "asks for an API key", e.code))
         raise RuntimeError("The LLM answered with an error (%s): %s"
-                           % (e.code, detail or e.reason))
+                           % (e.code, detail or "it didn't say why. Is this "
+                              "an LLM server's address?"))
+    except ValueError:
+        raise RuntimeError("The LLM sent an answer Nexus could not read.")
     except (urllib.error.URLError, OSError) as e:
         raise RuntimeError("Could not reach the LLM at %s (%s)." % (url, e))
     if timings is not None and isinstance(data, dict) and isinstance(data.get("timings"), dict):
@@ -706,7 +1124,8 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
                      len(thought))
         if data["choices"][0].get("finish_reason") == "length":
             raise CutOff("The LLM's answer was cut off. A bigger context "
-                         "size, or thinking off, may help.")
+                         "size, or thinking off, may help. With your own "
+                         "server, so may a higher Longest answer.")
     except (KeyError, IndexError, TypeError, AttributeError):
         raise RuntimeError("The LLM sent an answer Nexus could not read.")
     reply = clean_reply(reply)
@@ -728,20 +1147,41 @@ def config(setup):
     def text(k):
         return str(p.get(k) or "").strip()
 
+    # an online service is a server Nexus doesn't run, like the user's own,
+    # with its own address, model and longest answer
+    away = p.get("online") is True
+    own = away or p.get("own_server") is True
+    sid = online.clean_id(p.get("service"))
+    problem = ""
+    url = text("url")
+    if away:
+        try:
+            url = online.address(p)
+        except ValueError as e:
+            url, problem = "", str(e)
     try:
         ctx = max(CTX_MIN, min(CTX_MAX, int(p.get("ctx", CTX_DEFAULT))))
     except (TypeError, ValueError):
         ctx = CTX_DEFAULT
     return {
-        "own_server": p.get("own_server") is True,
-        "url": text("url"),
+        "own_server": own,
+        "service": sid if away else OWN if own else "",
+        "url": url,
+        "url_problem": problem,
         "exe": text("exe").strip('"'),
-        "model": text("model"),
-        "caption_model": text("caption_model"),
+        # a server of the user's own is asked for the model named under its
+        # address, for everything; the picked files are llama-server's
+        "model": text("model_" + sid if away else "own_model" if own else "model"),
+        "caption_model": "" if own else text("caption_model"),
         "mmproj": text("mmproj"),
         "ctx": ctx,
+        # only for a server Nexus doesn't run
+        "max_tokens": _num(p.get("online_max_tokens" if away else "max_tokens"),
+                           None, ANSWER_MIN, ANSWER_MAX) if own else None,
+        "api_key": text("api_key") if own else "",
         "gpu_layers": gpu_layers_arg(p.get("gpu_layers", "auto")),
         "free_comfy": p.get("free_comfy", True) is not False,
+        "own_unload": not away and p.get("own_unload", True) is not False,
         "thinking": p.get("thinking") is True,
         "temperature": _num(p.get("temperature"), TEMPERATURE, 0.0, 2.0),
         "flags": str(p.get("flags") or "").strip()[:FLAGS_MAX],
@@ -765,6 +1205,27 @@ def _num(v, default, lo, hi):
     return int(n) if isinstance(lo, int) and isinstance(hi, int) else n
 
 
+def _service_url(cfg):
+    """An online service's address, once there is all it needs."""
+    name = online.SERVICES[cfg["service"]]["name"]
+    if not cfg["url"]:
+        raise RuntimeError(cfg.get("url_problem") or "Type the service's address under "
+                           "Enhancer, Online service.")
+    if not cfg["api_key"] and cfg["service"] != "other":
+        raise RuntimeError("Type your %s API key under Enhancer, Online service." % name)
+    if not cfg["model"]:
+        raise RuntimeError("Pick a model for %s under Enhancer first."
+                           % ("the service" if cfg["service"] == "other" else name))
+    return cfg["url"]
+
+
+def service_models(cfg):
+    """The names of the picked online service's models."""
+    if not _is_online(cfg.get("service")):
+        raise RuntimeError("Pick an online service first.")
+    return online.models(cfg["service"], _service_url(dict(cfg, model="any")), cfg["api_key"])
+
+
 def server_url(cfg, for_caption=False, on_wait=None):
     """A URL to send requests to, starting llama-server when Nexus runs it.
 
@@ -772,13 +1233,18 @@ def server_url(cfg, for_caption=False, on_wait=None):
     file. The enhancer uses its own model; when that is the caption model
     too, the vision file is loaded with it so switching back and forth does
     not reload anything."""
+    if _is_online(cfg.get("service")):
+        return _service_url(cfg)
     if cfg["own_server"]:
         if not cfg["url"]:
             raise RuntimeError("Type your server's address under Enhancer, "
                                "for example http://127.0.0.1:8080.")
-        url = cfg["url"]
-        if not re.match(r"^https?://", url):
-            url = "http://" + url
+        try:
+            url = _own_url(cfg)
+        except ValueError as e:
+            raise RuntimeError(str(e))
+        if needs_room(cfg):
+            free_comfy_memory()
         return url
     exe = find_server(cfg["exe"])
     if not exe:

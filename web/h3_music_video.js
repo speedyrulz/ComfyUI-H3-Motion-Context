@@ -876,7 +876,7 @@ function createPanel(node) {
           ${[["slow", "Slow, about 8 seconds a shot"], ["medium", "Medium, about 5 seconds"], ["fast", "Fast, about 3 seconds"]]
             .map(([v, l]) => `<option value="${v}"${s.pace === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>
         ${check("cutaways", "Cut away from the singer now and then", "Some sung lines play over other pictures.")}
-        ${check("use_llm", "Write shot ideas with your local LLM", "Uses the LLM set up in Nexus. Off: built-in ideas.")}
+        ${check("use_llm", "Write shot ideas with your LLM", "Uses the LLM set up in Nexus. If that is an online service, your lyrics are sent to it. Off: built-in ideas.")}
         <p class="dim small">Pace and cutaways take effect when you press "Rebuild shot list" on the Shot list step.</p>
       </div></div></div>`;
   }

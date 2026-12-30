@@ -18,9 +18,11 @@
 
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { VIEWER_CSS, createLowViewer, createUpViewer, overlayHost } from "./h3_nexus_viewer.js";
-import { HELP } from "./h3_nexus_help.js";
-import { DEFAULTS as STORY, LOOKS, THEME_VARS, createStoryPanel, onLook, post as storyPost, shareLook, themeVars } from "./h3_story_panel.js";
+import { openFileMenu } from "./h3_file_menu.js";
+import { VIEWER_CSS, createLive, createLowViewer, createUpViewer, overlayHost } from "./h3_nexus_viewer.js";
+import { HELP, HELP_CSS, helpHTML, helpText } from "./h3_nexus_help.js";
+import { LYRICS_CSS, createLyrics } from "./h3_nexus_lyrics.js";
+import { DEFAULTS as STORY, LOOKS, THEME_VARS, LLM_SOURCES, LLM_TIPS, OWN_NOTE, SENT_NOTE, SERVICES, createStoryPanel, dragTaller, findModels, flagProblem, mixNote, onLlm, onLook, pickNote, post as storyPost, serviceKey, serviceOf, shareLlm, shareLook, sourceOf, sourcePatch, themeVars } from "./h3_story_panel.js";
 
 const NODE_ID = "MiniMaxH3MotionContextNexus";
 const WIDGET = "nexus_ui";
@@ -189,6 +191,18 @@ const CSS = `
 .h3nx .nx-switch:disabled{cursor:default;opacity:.6;}
 
 /* loras */
+.h3nx .nx-pickbtn{display:flex;align-items:center;justify-content:space-between;gap:6px;text-align:left;}
+.h3nx .nx-pickbtn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.h3nx .nx-pickbtn svg{flex-shrink:0;}
+.h3nx .nx-pick{display:flex;flex-direction:column;gap:6px;}
+/* the search sits right under the name, above the trigger words */
+.h3nx .nx-lora > .nx-row:nth-child(2){order:1;}
+.h3nx .nx-lora > .nx-note,.h3nx .nx-lora > .nx-warn{order:2;}
+.h3nx .nx-pick-list{max-height:calc(var(--fs) * 20);overflow-y:auto;border:1px solid var(--line);border-radius:var(--rs);background:var(--panel2);scrollbar-width:thin;scrollbar-color:var(--dim) transparent;}
+.h3nx .nx-pick-list button{display:block;width:100%;padding:6px 8px;border:0;background:transparent;color:var(--text);font:inherit;font-size:.86em;text-align:left;cursor:pointer;overflow-wrap:anywhere;}
+.h3nx .nx-pick-list button.at,.h3nx .nx-pick-list button:hover{background:var(--panel);box-shadow:inset 2px 0 0 var(--accent);}
+.h3nx .nx-pick-list button.on{color:var(--accent);font-weight:600;}
+.h3nx .nx-pick-list .nx-note{padding:6px 8px;}
 .h3nx .nx-lora{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--line);border-radius:var(--rs);background:var(--panel);}
 .h3nx .nx-lora.off{opacity:.55;}
 /* the LoRA row: the file list keeps a usable width, and the strength and
@@ -248,6 +262,7 @@ const CSS = `
 .h3nx .nx-ctl .nx-btn{height:calc(var(--fs) * 2.7692);}
 .h3nx .nx-ctl-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
 .h3nx .nx-ctl-grid .nx-btn{width:100%;}
+.h3nx .nx-ctl-grid .nx-btn.stop{grid-column:1/-1;}
 .h3nx .nx-panel{display:flex;flex-direction:column;gap:8px;padding:12px;}
 .h3nx .nx-panel-h{display:flex;align-items:center;justify-content:space-between;gap:8px;}
 .h3nx .nx-panel-h b{font-weight:700;color:var(--accent);}
@@ -288,7 +303,24 @@ const CSS = `
 /* the audio track under the chain: its waveform, with every clip's place */
 .h3nx .nx-song{display:flex;flex-direction:column;gap:8px;padding:10px 12px;flex-shrink:0;}
 .h3nx .nx-song[hidden]{display:none;}
-.h3nx .nx-song-wave{position:relative;height:calc(var(--fs) * 5);border-radius:var(--rs);background:var(--stage);overflow:hidden;cursor:text;touch-action:none;outline:none;}
+/* room for the strip or for the players: the bar above it, dragged up or
+   down, and its buttons folded away. --tall scales waveform and lyrics. */
+.h3nx .nx-song{position:relative;--tall:1;}
+.h3nx .nx-song-pull{position:absolute;left:0;right:0;top:calc(var(--gap) * -1);height:var(--gap);cursor:row-resize;touch-action:none;}
+.h3nx .nx-song-pull::after{content:"";position:absolute;left:50%;top:50%;width:64px;height:3px;margin:-1.5px 0 0 -32px;border-radius:2px;background:var(--dim);opacity:.45;transition:opacity .15s,width .15s,margin .15s;}
+.h3nx .nx-song-pull:hover::after,.h3nx .nx-song-pull.drag::after{opacity:1;background:var(--accent);width:160px;margin-left:-80px;}
+.h3nx .nx-song-fold{position:absolute;right:12px;top:calc(var(--gap) * -1);height:var(--gap);padding:0 8px;border:0;background:none;color:var(--dim);font:inherit;font-size:.74em;line-height:var(--gap);cursor:pointer;}
+.h3nx .nx-song-fold:hover{color:var(--accent);}
+/* folded rows still come out for a warning, a choice to make, or Stop */
+.h3nx .nx-song.fold .nx-song-row:not(:has(.nx-now,.nx-warn,[data-spick]>button,.nx-lyr-say.err)){display:none;}
+.h3nx .nv-shelf-h{cursor:pointer;}
+.h3nx .nv-shelf-h b::before{content:"";display:inline-block;width:5px;height:5px;margin:0 7px 2px 1px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);}
+.h3nx .nx-viewers.shelf-fold .nv-shelf-h b::before{transform:rotate(-45deg);}
+.h3nx .nx-viewers.shelf-fold .nv-bar{display:none;}
+.h3nx .nx-viewers.shelf-fold .nv-shelf{padding-bottom:8px;}
+/* room for a second row of buttons keeps two players level; one needs none */
+.h3nx .nx-viewers.one .nv-actions{min-height:0;}
+.h3nx .nx-song-wave{position:relative;height:calc(var(--fs) * 5 * var(--tall));border-radius:var(--rs);background:var(--stage);overflow:hidden;cursor:text;touch-action:none;outline:none;}
 .h3nx .nx-song-wave:focus-visible{box-shadow:0 0 0 2px var(--accent);}
 .h3nx .nx-song-wave.band{cursor:pointer;}
 .h3nx .nx-song-wave.grab{cursor:ew-resize;}
@@ -300,6 +332,8 @@ const CSS = `
 .h3nx .nx-song-vol{display:flex;align-items:center;gap:6px;}
 .h3nx .nx-song-vol input{width:calc(var(--fs) * 6);accent-color:var(--accent);}
 .h3nx .nx-song-t{cursor:text;}
+.h3nx .nx-song-span{font-family:var(--mono);font-size:.82em;color:var(--dim);}
+.h3nx .nx-song-span:empty{display:none;}
 .h3nx .nx-song-wave canvas{display:block;width:100%;height:100%;}
 .h3nx .nx-song-head{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.6);pointer-events:none;z-index:1;}
 .h3nx .nx-song-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;}
@@ -350,13 +384,6 @@ const CSS = `
 .h3nx .nx-colors label{display:flex;flex-direction:column;gap:4px;font-size:.8em;color:var(--dim);}
 .h3nx .nx-colors input[type=color]{width:100%;height:calc(var(--fs) * 2.4615);padding:2px;border:1px solid var(--edge-soft);border-radius:var(--rs);background:var(--panel);cursor:pointer;}
 /* help */
-.h3nx .nx-help{display:flex;flex-direction:column;gap:6px;}
-.h3nx .nx-help details{border:1px solid var(--edge-soft);border-radius:var(--rs);background:var(--panel);}
-.h3nx .nx-help summary{cursor:pointer;padding:8px 10px;font-weight:600;font-size:.9em;list-style:none;display:flex;align-items:center;gap:8px;}
-.h3nx .nx-help summary::-webkit-details-marker{display:none;}
-.h3nx .nx-help details[open] summary{color:var(--accent);}
-.h3nx .nx-help ul{margin:0;padding:0 12px 10px 28px;display:flex;flex-direction:column;gap:5px;font-size:.86em;line-height:1.5;}
-.h3nx .nx-help mark{background:color-mix(in srgb,var(--accent) 30%,transparent);color:inherit;border-radius:2px;}
 /* enhancer */
 .h3nx .nx-enh-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;row-gap:6px;}
 .h3nx .nx-enh-bar .nx-sel{min-width:calc(var(--fs) * 9);}
@@ -364,6 +391,8 @@ const CSS = `
 .h3nx .nx-enh-bar .nx-sel{flex:1;min-width:0;}
 .h3nx .nx-ver{display:flex;align-items:center;gap:4px;font-family:var(--mono);font-size:.8em;color:var(--dim);white-space:nowrap;flex-shrink:0;}
 .h3nx .nx-msg{font-size:.82em;line-height:1.45;color:var(--dim);overflow-wrap:anywhere;}
+.h3nx .nx-now{display:flex;gap:8px;align-items:center;color:var(--accent);}
+.h3nx .nx-now>span{flex:1;min-width:0;}
 .h3nx .nx-msg.err{color:var(--bad,#E5484D);}
 .h3nx .nx-notes{display:flex;flex-direction:column;gap:6px;}
 .h3nx .nx-noterow{display:flex;gap:6px;align-items:flex-start;}
@@ -381,7 +410,6 @@ const CSS = `
 .h3nx .nx-reflist{display:flex;flex-wrap:wrap;gap:8px;}
 .h3nx .nx-ref{position:relative;width:112px;display:flex;flex-direction:column;gap:3px;}
 .h3nx .nx-ref .nx-thumb{width:112px;height:80px;cursor:zoom-in;position:relative;padding:0;}
-.h3nx .nx-thumb video{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none;}
 .h3nx .nx-thumb .nx-aud{display:flex;flex-direction:column;align-items:center;gap:4px;padding:4px;}
 .h3nx .nx-thumb{width:76px;height:56px;border-radius:var(--rs);border:1px solid var(--line);background:var(--panel2) center/cover no-repeat;display:flex;align-items:center;justify-content:center;color:var(--dim);font-size:.72em;text-align:center;padding:4px;overflow:hidden;word-break:break-all;}
 .h3nx .nx-thumb.drop{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent);}
@@ -392,6 +420,12 @@ const CSS = `
 .h3nx .nx-ref .nx-role{position:absolute;bottom:22px;left:2px;height:18px;padding:0 5px;border-radius:4px;border:0;background:rgba(0,0,0,.6);color:#fff;font-size:.68em;cursor:pointer;}
 .h3nx .nx-ref .nx-role.set{background:var(--accent);color:#0A0B0D;font-weight:700;}
 /* reference and RefMod on/off, and dragging a reference to a new place */
+.h3nx .nx-live-sw{margin-left:auto;display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--dim);font:inherit;font-size:.8em;cursor:pointer;padding:0;}
+.h3nx .nx-live-sw:hover,.h3nx .nx-live-sw.on{color:var(--text);}
+.h3nx .nx-live-sw .nx-track{width:26px;height:16px;}
+.h3nx .nx-live-sw .nx-knob{top:3px;left:3px;width:10px;height:10px;}
+.h3nx .nx-live-sw.on .nx-track{background:var(--accent);}
+.h3nx .nx-live-sw.on .nx-knob{left:13px;background:var(--ink);}
 .h3nx .nx-ref .nx-mini-sw{position:absolute;top:2px;left:2px;z-index:1;background:rgba(0,0,0,.55);border-radius:var(--rs);}
 .h3nx .nx-ref.off .nx-thumb,.h3nx .nx-ref.off .nx-sound{opacity:.35;}
 .h3nx .nx-ref.off .nx-reftag{color:var(--dim);}
@@ -434,7 +468,7 @@ function injectCSS() {
   if (document.getElementById("h3nx-styles")) return;
   const s = document.createElement("style");
   s.id = "h3nx-styles";
-  s.textContent = FONTS + CSS + VIEWER_CSS;
+  s.textContent = FONTS + CSS + VIEWER_CSS + LYRICS_CSS + HELP_CSS;
   document.head.appendChild(s);
 }
 
@@ -552,11 +586,11 @@ async function loadLists(force) {
   if (LISTS_LOADED && !force) return LISTS_LOADED;
   LISTS_LOADED = (async () => {
     try {
-      const r = await api.fetchApi(`${BASE}/models`);
+      const r = await api.fetchApi(`${BASE}/models`, { timeoutMs: null });
       const d = await r.json();
       LISTS = { diffusion: d.diffusion || [], gguf: d.gguf || [], clip: d.clip || [],
                 vae: d.vae || [], loras: d.loras || [], refmods: d.refmods || [],
-                refmods_ready: !!d.refmods_ready, upscale_models: d.upscale_models || [],
+                refmods_ready: !!d.refmods_ready, taeh3: !!d.taeh3, upscale_models: d.upscale_models || [],
                 smooth_models: d.smooth_models || [], gpu_codecs: d.gpu_codecs || [],
                 vram_room: d.vram_room || null };
       if (d.spec) SPEC = d.spec;
@@ -577,7 +611,7 @@ async function loadLists(force) {
 // at the last clean-up, so read again after every run.
 async function loadRoom() {
   try {
-    const r = await api.fetchApi(`${BASE}/vram_room`, { cache: "no-store" });
+    const r = await api.fetchApi(`${BASE}/vram_room`, { timeoutMs: null, cache: "no-store" });
     const d = await r.json();
     LISTS.vram_room = d.vram_room || null;
   } catch { /* keeps the last one */ }
@@ -587,9 +621,11 @@ async function loadRoom() {
 // change them on one Nexus node and every Nexus node follows. They live in
 // the ComfyUI user folder (nexus_presets.py), never in a workflow, so a
 // workflow from someone else cannot choose a program for Nexus to run.
-const LLM_DEFAULTS = { own_server: false, url: "", exe: "", model: "", caption_model: "", mmproj: "",
-                       ctx: 8192, gpu_layers: "auto", free_comfy: true, flags: "" };
-let PREFS = { look: "obsidian", font_px: 13, font_px_full: 11, llm: { ...LLM_DEFAULTS } };
+const LLM_DEFAULTS = { own_server: false, url: "", own_model: "", exe: "", model: "", caption_model: "", mmproj: "",
+                       ctx: 8192, gpu_layers: "auto", free_comfy: true, own_unload: true, thinking: false, flags: "",
+                       max_tokens: null, api_key_set: false,
+                       online: false, service: "openrouter", service_url: "", online_max_tokens: null };
+let PREFS = { look: "obsidian", font_px: 13, font_px_full: 11, live_preview: false, llm: { ...LLM_DEFAULTS } };
 let PREFS_LOADED = false;
 let PREFS_LOADING = null;
 let PREFS_DIRTY = {};             // changed before the saved prefs were read
@@ -604,7 +640,15 @@ const mergePrefs = (base, patch) => {
 const tellPrefs = () => {
   PREF_LISTENERS.forEach((fn) => { try { fn(); } catch { /* */ } });
   if (PREFS_LOADED || PREFS_DIRTY.look) shareLook(PREFS);     // the Story nodes wear it too
+  if (PREFS_LOADED) shareLlm(PREFS.llm);                      // and use the same LLM
 };
+// the LLM setup changed on a Story node, which saves it itself
+onLlm((patch) => {
+  const llm = { ...PREFS.llm, ...patch };
+  if (JSON.stringify(llm) === JSON.stringify(PREFS.llm)) return;
+  PREFS = { ...PREFS, llm };
+  tellPrefs();
+});
 // a look picked on a Story node, which saves it itself
 onLook((p) => {
   if (p.look === PREFS.look) return;
@@ -619,7 +663,7 @@ function loadPrefs() {
   if (PREFS_LOADING) return PREFS_LOADING;
   PREFS_LOADING = (async () => {
     try {
-      const r = await api.fetchApi(`${BASE}/prefs`);
+      const r = await api.fetchApi(`${BASE}/prefs`, { timeoutMs: null });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       PREFS = mergePrefs(mergePrefs(PREFS, await r.json()), PREFS_DIRTY);
       PREFS_LOADED = true;
@@ -630,14 +674,6 @@ function loadPrefs() {
   })();
   return PREFS_LOADING;
 }
-// The extra llama-server flags Nexus sets itself and refuses (the server
-// checks again when the LLM starts; this only warns while typing).
-const REFUSED_FLAGS = ["-m", "--model", "--mmproj", "-mm", "-mu", "--model-url", "-hf", "-hfr", "--hf-repo",
-  "--host", "--port", "--api-key", "--api-key-file"];
-const flagProblem = (text) => {
-  const bad = String(text || "").split(/\s+/).map((t) => t.split("=")[0]).filter((t) => REFUSED_FLAGS.includes(t));
-  return bad.length ? `Not allowed in Extra flags: ${[...new Set(bad)].join(", ")}. The model, vision file, host, port and API key are set for you. The LLM won't start until they're removed.` : "";
-};
 let prefsTimer = null, prefsWrite = Promise.resolve(), prefsError = null;
 // One save at a time, in order, so older settings never overwrite newer.
 function writePrefs() {
@@ -646,11 +682,17 @@ function writePrefs() {
   const body = JSON.stringify(PREFS);
   prefsWrite = prefsWrite.then(async () => {
     try {
-      const r = await api.fetchApi(`${BASE}/prefs`, {
+      const r = await api.fetchApi(`${BASE}/prefs`, { timeoutMs: null,
         method: "POST", headers: { "Content-Type": "application/json" }, body,
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       prefsError = null;
+      // the saved API key belongs to one address: another address has none
+      const told = await r.json().catch(() => null), set = told?.llm?.api_key_set;
+      if (typeof set === "boolean" && set !== !!PREFS.llm?.api_key_set) {
+        PREFS = mergePrefs(PREFS, { llm: { api_key_set: set } });
+        tellPrefs();
+      }
     } catch (e) {
       prefsError = e;
       console.warn("[Nexus] prefs save", e);
@@ -681,13 +723,17 @@ function setPrefs(patch) {
   return loadPrefs();
 }
 
+// timeoutMs: null on this pack's requests: ComfyUI's page gives up on any
+// request after 60 seconds, and an LLM that thinks, a movie or a big upload
+// takes longer. The work went on, but its answer was thrown away.
+
 // Live control lists for patch nodes that name none of their own inputs.
 const SCHEMAS = {};
 async function loadSchema(node, onDone) {
   if (node in SCHEMAS) return;
   SCHEMAS[node] = null;
   try {
-    const r = await api.fetchApi(`${BASE}/patch_schema?node=${encodeURIComponent(node)}`);
+    const r = await api.fetchApi(`${BASE}/patch_schema?node=${encodeURIComponent(node)}`, { timeoutMs: null });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
     SCHEMAS[node] = d;
@@ -721,7 +767,7 @@ api.addEventListener(EVENT, ({ detail }) => {
   if (!detail?.io_id) return;
   const h = HANDLERS.get(detail.io_id);
   if (h) h(detail);
-  else {
+  else if (detail.stage !== "preview") {      // the next step brings another
     // parked until the panel is ready; a few panels' worth at most
     const q = (PENDING.get(detail.io_id) || []).concat([detail]).slice(-64);
     PENDING.delete(detail.io_id);
@@ -759,7 +805,7 @@ app.registerExtension({
         return out;
       };
       // the Story settings Nexus doesn't have its own of
-      const STORY_KEYS = ["idea", "dialogue", "clips", "ahead", "steer", "steer_clip", "think", "seed"];
+      const STORY_KEYS = ["idea", "dialogue", "clips", "ahead", "steer", "steer_clip", "think", "seed", "word_times"];
       const cleanStory = (x) => Object.fromEntries(STORY_KEYS.map((k) => {
         const v = x && x[k], d = STORY[k];
         if (typeof d === "number") return [k, Number.isFinite(Number(v)) && v !== null && v !== "" && v !== undefined ? Math.max(0, Math.round(Number(v))) : d];
@@ -788,13 +834,13 @@ app.registerExtension({
         geiru_drop: false, dense_after: 12,
         song: "", song_start: 0, song_end: 0,
         start_image: "", end_image: "",
-        ref_images: [], ref_videos: [], ref_audios: [], ref_image_size: "match",
+        ref_images: [], ref_videos: [], ref_audios: [], ref_image_size: "match", ref_image_px: 1024,
         refmods: [],
         start_note: "", end_note: "",
         enhanced: "", enhanced_versions: [], enhanced_index: 0, use_enhanced: false,
         sys_prompts: {},
         llm_auto_describe: true,
-        lr_refine: true, lr_start_noise: 63, lr_refine_steps: 4,
+        lr_refine: true, lr_start_noise: 63, lr_refine_steps: 4, lr_crf: 16, live_preview: false,
         auto_upscale: "off", upscale_model: "", scale: "2x", custom_scale: 2.0,
         frame_rate: "24", smooth_model: "",
         refine: true, start_noise: 63, upscale_steps: 4, upscale_mode: "Refine", reference_noise: 83.5, reference_steps: 4, token_budget: memBudget(memClass("auto")),
@@ -817,6 +863,7 @@ app.registerExtension({
       let ioId = "";
       let presets = [];
       let presetName = "";
+      let loraPick = null;          // the LoRA list that's open: { i: row, q: typed, at: highlighted }
       const loraNotes = {};         // LoRA row index -> CivitAI message
       let renaming = null;          // preset id being renamed
       let confirmDel = null;        // preset id waiting for a second click
@@ -903,8 +950,10 @@ app.registerExtension({
         id: () => ioId,
         state: () => st.story,
         touch: () => {},
+        typed: () => lyrics.draw(),
         song: () => !!st.song,
-        locked: () => rendering() ? "Wait for the render to finish." : enhBusy ? "The LLM is busy with a description or the enhancer." : "",
+        locked: () => rendering() ? "Wait for the render to finish."
+          : enhBusy ? enhAbout === LYRICS ? "Wait for Time lyrics to finish." : "The LLM is busy with a description or the enhancer." : "",
         problem: () => !llmReady() ? "Pick the LLM under Enhancer first."
           : !canVision() ? "Pick a vision file (mmproj) under Enhancer: every clip after the first is written from how the last one ended." : "",
         ask: async (path, more = {}) => {
@@ -953,21 +1002,7 @@ app.registerExtension({
       // drag the handle under a prompt box to size it; remembered with the node
       const gripTa = (grip, ta, key) => {
         if (!grip || !ta) return;
-        grip.addEventListener("pointerdown", (e) => {
-          e.preventDefault(); e.stopPropagation();
-          grip.setPointerCapture(e.pointerId); grip.classList.add("drag");
-          const y0 = e.clientY, h0 = ta.offsetHeight;
-          const scale = root.getBoundingClientRect().height / (root.offsetHeight || 1) || 1;
-          const move = (ev) => { ta.style.height = `${Math.round(Math.min(1600, Math.max(40, h0 + (ev.clientY - y0) / scale)))}px`; };
-          const up = () => {
-            grip.removeEventListener("pointermove", move);
-            for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) grip.removeEventListener(ev, up);
-            grip.classList.remove("drag"); open[key] = ta.offsetHeight;
-          };
-          grip.addEventListener("pointermove", move);
-          // a cancelled pointer (touch, pen, the window losing it) ends the drag too
-          for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) grip.addEventListener(ev, up);
-        });
+        dragTaller(grip, ta, root, (h) => { open[key] = h; });
         grip.addEventListener("dblclick", (e) => { e.stopPropagation(); ta.style.height = ""; delete open[key]; });
       };
       gripTa(work.querySelector('[data-tagrip="prompt"]'), promptTa, "ta_prompt");
@@ -977,7 +1012,7 @@ app.registerExtension({
       viewers.className = "nx-viewers";
       viewers.innerHTML = `
         <div class="nx-card nx-viewer" aria-label="Low-res viewer" data-lowcard>
-          <div class="nx-panel-h"><b>Low-res</b><span class="nx-tag">staging</span></div>
+          <div class="nx-panel-h"><b>Low-res</b><button class="nx-live-sw" data-livetog><span class="nx-track"><span class="nx-knob"></span></span>Live preview</button><span class="nx-tag">staging</span></div>
         </div>
         <div class="nx-card nx-viewer" aria-label="Upscaled viewer" data-upcard>
           <div class="nx-panel-h"><b>Upscaled</b><span class="nx-tag">chain</span></div>
@@ -1144,12 +1179,18 @@ app.registerExtension({
       songCard.setAttribute("aria-label", "Audio track");
       songCard.hidden = true;
       songCard.innerHTML = `
+        <div class="nx-song-pull" data-spull role="separator" aria-orientation="horizontal" title="Drag up for a taller waveform and lyrics, down for taller players. Double-click to put it back."></div>
+        <button class="nx-song-fold" data-sfold></button>
         <div class="nx-song-wave" data-swave tabindex="0" aria-label="Audio track. Click to move the playhead, Space to play, arrows to step."><canvas></canvas><div class="nx-song-live" data-slive hidden><i></i></div><div class="nx-song-hover" data-shover hidden></div><div class="nx-song-head" data-shead></div><div class="nx-song-tip" data-stip hidden></div></div>
         <div class="nx-song-row">
           <button class="nx-btn sm" data-splay style="min-width:calc(var(--fs) * 5)" title="Play or pause from the playhead (Space)">Play</button>
           <span class="nx-song-t" data-stime title="Click to type a time for the playhead, like 1:23.40 or 83.4"></span>
           <button class="nx-btn sm" data-sloop aria-pressed="false" title="Repeat: the stretch you Shift-dragged on the waveform, or else the last clip part or join you played, or else Start to End (L)">Loop</button>
           <button class="nx-btn sm" data-sjoin title="Play a second either side of the join nearest the playhead (J)">Play join</button>
+          <button class="nx-btn sm" data-sfollow aria-pressed="false" title="Zoom in and let the waveform and the lyrics scroll by as the track plays, with the playhead staying put (F)">Follow</button>
+          <button class="nx-btn sm" data-sout title="Zoom out (Ctrl and the wheel do it too)" aria-label="Zoom out">-</button>
+          <button class="nx-btn sm" data-sin title="Zoom in (Ctrl and the wheel do it too)" aria-label="Zoom in">+</button>
+          <span class="nx-song-span" data-sspan title="How much of the track is on screen"></span>
           <button class="nx-btn sm" data-szoom hidden title="Show the whole track again (or double-click the waveform)">Whole track</button>
           <span class="nx-song-vol"><button class="nx-btn sm" data-smute aria-pressed="false" title="Mute the audio track">Mute</button><input type="range" data-svol min="0" max="1" step="0.01" title="Audio track volume" aria-label="Audio track volume"/></span>
           <button class="nx-btn sm" data-sstart title="Clip 1 starts where the playhead is now">Start here</button>
@@ -1180,6 +1221,77 @@ app.registerExtension({
       const vueTick = setInterval(paintVue, 2000);
 
       root.append(head, vueWarn, body, songCard, strip);
+
+      // Room: how tall the audio strip is, and whether its buttons and the
+      // clips under the players are folded. Kept in this browser, full
+      // screen apart from the node.
+      const ROOM_KEY = "h3nx.room";
+      const TALL = [0.6, 6];
+      const roomAll = () => { try { return JSON.parse(localStorage.getItem(ROOM_KEY) || "{}") || {}; } catch { return roomKept; } };
+      let roomKept = {};              // when the browser keeps nothing
+      const roomSide = () => isFull() ? "full" : "node";
+      const roomNow = () => ({ tall: 1, buttons: true, shelf: true, ...(roomAll()[roomSide()] || {}) });
+      const setRoom = (x) => {
+        const all = roomAll(), k = roomSide();
+        all[k] = { ...roomNow(), ...x };
+        roomKept = all;
+        try { localStorage.setItem(ROOM_KEY, JSON.stringify(all)); } catch { /* private mode */ }
+        paintRoom();
+      };
+      const fsPx = () => parseFloat(getComputedStyle(root).getPropertyValue("--fs")) || 13;
+      const tallUnit = () => (songCard.querySelector(".nx-lyr-lane")?.clientHeight ? 7 : 5) * fsPx();
+      const tallNow = () => Number(songCard.style.getPropertyValue("--tall")) || 1;
+      // the columns always keep some height, whatever was saved elsewhere
+      const tallMost = () => Math.max(TALL[0], Math.min(TALL[1], tallNow() + (body.clientHeight - fsPx() * 24) / tallUnit()));
+      const paintRoom = () => {
+        const r = roomNow();
+        const want = Math.max(TALL[0], Number(r.tall) || 1);
+        if (songCard.hidden || !body.clientHeight) songCard.style.setProperty("--tall", "1");
+        else songCard.style.setProperty("--tall", String(Math.round(Math.min(want, tallMost()) * 1000) / 1000));
+        songCard.classList.toggle("fold", !r.buttons);
+        const f = songCard.querySelector("[data-sfold]");
+        f.textContent = r.buttons ? "Hide buttons" : "Show buttons";
+        f.title = r.buttons ? "Fold the audio track's buttons away. Space, T, F and the other keys still work with the waveform clicked."
+          : "Bring the audio track's buttons back";
+        f.setAttribute("aria-expanded", String(!!r.buttons));
+        viewers.classList.toggle("shelf-fold", !r.shelf);
+        viewers.querySelectorAll(".nv-shelf-h").forEach((h) => {
+          h.title = r.shelf ? "Click to fold the clips away and give the player their room" : "Click to show the clips";
+          h.setAttribute("aria-expanded", String(!!r.shelf));
+        });
+      };
+      songCard.querySelector("[data-sfold]").onclick = (e) => { e.stopPropagation(); setRoom({ buttons: !roomNow().buttons }); };
+      viewers.addEventListener("click", (e) => {
+        if (!e.target.closest?.(".nv-shelf-h")) return;
+        e.stopPropagation(); setRoom({ shelf: !roomNow().shelf });
+      });
+      const pull = songCard.querySelector("[data-spull]");
+      pull.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault(); e.stopPropagation();
+        try { pull.setPointerCapture(e.pointerId); } catch { /* the pointer is gone */ }
+        pull.classList.add("drag");
+        const y0 = e.clientY, was = tallNow(), unit = tallUnit(), most = tallMost();
+        const scale = root.getBoundingClientRect().width / (root.offsetWidth || 1) || 1;
+        let moved = false;
+        const move = (ev) => {
+          const dy = (y0 - ev.clientY) / scale;
+          if (Math.abs(dy) >= 1) moved = true;
+          songCard.style.setProperty("--tall", String(Math.round(Math.min(most, Math.max(TALL[0], was + dy / unit)) * 1000) / 1000));
+        };
+        const ends = ["pointerup", "pointercancel", "lostpointercapture"];
+        const done = () => {
+          pull.removeEventListener("pointermove", move);
+          for (const ev of ends) pull.removeEventListener(ev, done);
+          pull.classList.remove("drag");
+          if (moved) setRoom({ tall: tallNow() });
+        };
+        pull.addEventListener("pointermove", move);
+        for (const ev of ends) pull.addEventListener(ev, done);
+      });
+      pull.addEventListener("dblclick", (e) => { e.stopPropagation(); setRoom({ tall: 1 }); });
+      const roomSize = new ResizeObserver(() => paintRoom());
+      roomSize.observe(root);
 
       // Keep the canvas from grabbing clicks, drags and scrolls meant for
       // the panel. Attached once; per-render stacking was an Oasis bug.
@@ -1245,8 +1357,9 @@ app.registerExtension({
           for (const [k, v] of Object.entries(themeVars(custom))) root.style.setProperty(k, v);
         } else root.dataset.look = LOOKS.some((l) => l.id === look) ? look : "obsidian";
         root.style.setProperty("--fs", fontNow() + "px");
-        paintWidths();
+        paintWidths(); paintRoom();
         renderHead();
+        paintLiveSw();
         if (open.look || open.enhancer) renderRail();
         else hooks.renderEnh();
         // the look being made stays on screen while other prefs change
@@ -1292,10 +1405,12 @@ app.registerExtension({
       // the chain in Nexus/<chain>, its upscale in Nexus/<chain>/upscale
       // or Nexus/<upscale output folder>
       const ROOT = () => SPEC.root || "Nexus";
-      const cleanFolder = (v, dflt = "") => String(v ?? "").trim().replace(/\\/g, "/").split("/")
-        .filter((x) => x && x !== "." && x !== "..").map((x) => x.replace(/[^A-Za-z0-9_\-]/g, "_")).join("/") || dflt;
+      // letters and numbers of any language: clean_folder in nexus_registry.py
+      const cleanFolder = (v, dflt = "") => String(v ?? "").normalize("NFC").trim().replace(/\\/g, "/").split("/")
+        .filter((x) => x && x !== "." && x !== "..").map((x) => x.replace(/[^\p{L}\p{M}\p{N}_\-]/gu, "_")).join("/") || dflt;
       const chainRel = () => `${ROOT()}/${chainName()}`;
       const upOut = () => cleanFolder(st.up_output);
+      const upKey = () => `${chainName()}|${upOut()}`;
       const upRel = () => upOut() ? `${ROOT()}/${upOut()}` : `${chainRel()}/${SPEC.upscale_sub || "upscale"}`;
       const picks = new Map();      // "chain|clip" -> the take the chain uses
       let takes = null;             // {chain, clip, picked, takes} for the Clip being made
@@ -1310,7 +1425,7 @@ app.registerExtension({
       const fetchTakes = (chain, clip, force = false) => {
         const k = takeKey(chain, clip), out = upOut();
         if (!force && fetching.has(k)) return fetching.get(k);
-        const pending = api.fetchApi(`${BASE}/takes?${new URLSearchParams({ chain, clip: String(clip), out })}`)
+        const pending = api.fetchApi(`${BASE}/takes?${new URLSearchParams({ chain, clip: String(clip), out })}`, { timeoutMs: null })
           .then(async (r) => {
             const d = await r.json();
             if (!r.ok || d.error || fetching.get(k) !== pending) return null;
@@ -1367,7 +1482,7 @@ app.registerExtension({
           return later.length ? `Clip ${later[0]}${later.length > 1 ? " on" : ""} carried on from the take in use now, so ${later.length > 1 ? "their joins" : "its join"} will not match take ${e.take}. Make ${later.length > 1 ? "them" : "it"} again after. Click again to use it.` : "";
         },
         pick: async (e) => {
-          const r = await api.fetchApi(`${BASE}/takes/pick`, { method: "POST", headers: { "Content-Type": "application/json" },
+          const r = await api.fetchApi(`${BASE}/takes/pick`, { timeoutMs: null, method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ chain: e.chain, clip: e.clip, take: e.take, out: upOut() }) });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
@@ -1377,7 +1492,7 @@ app.registerExtension({
           if (storyOn()) story.reload();       // it takes on the prompt this take was made from
         },
         deleteTake: async (e) => {
-          const r = await api.fetchApi(`${BASE}/takes/delete`, { method: "POST", headers: { "Content-Type": "application/json" },
+          const r = await api.fetchApi(`${BASE}/takes/delete`, { timeoutMs: null, method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ chain: e.chain, clip: e.clip, take: e.take }) });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
@@ -1417,6 +1532,24 @@ app.registerExtension({
         busy: () => busy(),
       });
       viewers.querySelector("[data-lowcard]").appendChild(low.root);
+      // the clip being sampled, in the low-res player's place until it's done
+      const live = createLive(low.player);
+      const liveSw = viewers.querySelector("[data-livetog]");
+      // The switch is kept with your looks on this computer, not with the
+      // workflow. The state carries a copy, which the run reads.
+      const paintLiveSw = () => {
+        st.live_preview = PREFS.live_preview === true;
+        if (!st.live_preview) live.hide();
+        liveSw.classList.toggle("on", st.live_preview === true);
+        liveSw.setAttribute("aria-pressed", String(st.live_preview === true));
+        liveSw.title = "Watch the new clip take shape here while it samples: the new part, looping at its real speed. Applies from the next run, and stays as you set it for every workflow. "
+          + (LISTS.taeh3 ? "Sharp, with taeh3."
+            : "It is rough and blurry. For a sharp one, put taeh3.safetensors (madebyollin's, about 23 MB) in ComfyUI/models/vae_approx.");
+      };
+      liveSw.onclick = (e) => {
+        e.stopPropagation();
+        setPrefs({ live_preview: PREFS.live_preview !== true });
+      };
       viewers.querySelector("[data-upcard]").appendChild(up.root);
       // Coming back to this browser tab or window: files may have been
       // deleted or made outside the panel (by hand, another tab), so both
@@ -1446,6 +1579,7 @@ app.registerExtension({
         });
         const lowCard = viewers.querySelector("[data-lowcard]"), upCard = viewers.querySelector("[data-upcard]");
         lowCard.hidden = v === "up"; upCard.hidden = v === "low";
+        viewers.classList.toggle("one", v !== "split");
         if (lowCard.hidden) low.player.pause();
         if (upCard.hidden) up.player.pause();
         paintLink();
@@ -1462,7 +1596,7 @@ app.registerExtension({
         const name = chainName(), seq = ++chainRead;
         let info = null;
         try {
-          const r = await api.fetchApi(`${BASE}/chain?name=${encodeURIComponent(name)}`);
+          const r = await api.fetchApi(`${BASE}/chain?name=${encodeURIComponent(name)}`, { timeoutMs: null });
           if (r.ok) info = await r.json();
         } catch { /* never mistake a read failure for an empty chain */ }
         if (seq !== chainRead || name !== chainName()) return false;
@@ -1475,12 +1609,15 @@ app.registerExtension({
         if (d.stage === "skipped" || (job && d.request_id !== job.request_id)) return;
         if (d.stage === "started") { startRun(d); return; }
         if (myPrompt && d.prompt_id && myPrompt !== d.prompt_id) return;
+        if (d.stage === "preview") { if (running && st.live_preview === true) live.show(d); return; }
+        if (d.stage === "decode" && d.state === "live" && live.on()) live.note("Decoding");
         if (d.stage === "clip" && d.state === "done") {
           lastClip = d.result; lastUp = null; running = false; hooks.timerDone();
           for (const k of Object.keys(stageState)) if (stageState[k].kind === "live") stageState[k] = { kind: "done", note: "" };
           setModelStatus(d.status);
           if (d.result) {
             low.addResult(d.result);
+            live.hide();
             if (d.result.take != null) picks.set(takeKey(d.result.chain, d.result.clip), d.result.take);
           }
           loadTakes(true); up.refresh();
@@ -1755,6 +1892,21 @@ app.registerExtension({
         return html + `<div class="nx-note">Leave its node out of the workflow: Nexus runs it for you.</div>`;
       };
       const speedBody = () => memField() + (SPEC.model_patches || []).map(patchBlock).join("");
+      // LoRAs matching what's typed: every word somewhere in the name or its
+      // folder, in any order. The list shows this many at most, so thousands
+      // of files stay quick.
+      const PICK_MAX = 300;
+      const loraHits = () => {
+        const words = (loraPick?.q || "").toLowerCase().split(/\s+/).filter(Boolean);
+        return LISTS.loras.filter((n) => { const t = n.toLowerCase(); return words.every((w) => t.includes(w)); });
+      };
+      const loraRows = () => {
+        const hits = loraHits(), cur = st.loras?.[loraPick.i]?.name;
+        if (!hits.length) return `<div class="nx-note">${LISTS.loras.length ? "No LoRA matches." : "No LoRAs in models/loras."}</div>`;
+        return hits.slice(0, PICK_MAX).map((n, k) =>
+          `<button type="button" tabindex="-1" data-lhit="${esc(n)}" class="${k === loraPick.at ? "at" : ""}${n === cur ? " on" : ""}">${esc(n)}</button>`).join("")
+          + (hits.length > PICK_MAX ? `<div class="nx-note">${hits.length - PICK_MAX} more. Type to narrow it down.</div>` : "");
+      };
       const loraBody = () => {
         const rows = (st.loras || []).map((l, i) => {
           const on = l.enabled !== false;
@@ -1762,7 +1914,7 @@ app.registerExtension({
             <div class="nx-row">
               <div class="nx-grip" draggable="true" data-lgrip="${i}" title="Drag to reorder">${"<i></i>".repeat(6)}</div>
               <button class="nx-mini-sw${on ? " on" : ""}" data-lon="${i}" aria-pressed="${on}" title="${on ? "On, click to switch off" : "Off, click to switch on"}"><span class="nx-track"><span class="nx-knob"></span></span></button>
-              <select class="nx-sel" data-lname="${i}">${optList(LISTS.loras, l.name || "", "Pick a LoRA")}</select>
+              <button type="button" class="nx-sel nx-pickbtn" data-lname="${i}" aria-expanded="${loraPick?.i === i}" title="${esc(l.name || "Pick a LoRA")}"><span>${l.name ? esc(l.name) + (LISTS.loras.length && !LISTS.loras.includes(l.name) ? " (not found)" : "") : "Pick a LoRA"}</span>${ICON.down}</button>
               <input class="nx-in num nx-str" type="number" step="0.05" data-lstr="${i}" value="${esc(l.strength_model ?? 1)}" title="Strength"/>
               <button class="nx-x" data-ldel="${i}" aria-label="Remove LoRA" title="Remove">${ICON.x}</button>
             </div>
@@ -1770,6 +1922,9 @@ app.registerExtension({
               <input class="nx-in" type="text" data-ltrig="${i}" value="${esc(l.trigger_words || "")}" placeholder="Trigger words (optional)" title="Added to the front of the prompt while this LoRA is on"/>
               <button class="nx-civit" data-lcivit="${i}"${l.name ? "" : " disabled"} title="Find this file on CivitAI and open its page. Fills empty trigger words from CivitAI.">CivitAI</button>
             </div>
+            ${loraPick?.i === i ? `<div class="nx-pick">
+              <input class="nx-in" type="text" data-lfind value="${esc(loraPick.q)}" placeholder="Type to search ${LISTS.loras.length} LoRAs" spellcheck="false" autocomplete="off" aria-label="Search LoRAs"/>
+              <div class="nx-pick-list" data-lhits>${loraRows()}</div></div>` : ""}
             ${loraNotes[i] ? `<div class="${loraNotes[i].warn ? "nx-warn" : "nx-note"}">${esc(loraNotes[i].text)}</div>` : ""}
           </div>`;
         }).join("");
@@ -1956,8 +2111,10 @@ app.registerExtension({
       const queueJob = async (j) => {
         const inactive = node.mode === 2 || node.mode === 4;
         const inGraph = inactive ? "" : pluginInGraph(), clash = inactive ? "" : guardClash();
-        if (inactive || inGraph || clash) {
+        const timing = !!enhBusy && enhAbout === LYRICS;
+        if (inactive || inGraph || clash || timing) {
           errorText = inactive ? "Enable this Nexus node before starting a run."
+            : timing ? TIMING
             : clash || `Remove the ${inGraph} node from the workflow (or bypass it). Nexus runs it itself, with the settings in its own section.`;
           chainFailed(); renderStrip();
           return;
@@ -1965,7 +2122,7 @@ app.registerExtension({
         const request = job = { ...j, request_id: newId() };
         submitted = stopRequested = false;
         myPrompt = null;
-        chain.waiting = true; chain.gotClip = false; chain.sure = null; chain.msg = "";
+        chain.waiting = true; chain.gotClip = false; chain.sure = chain.sureUp = null; chain.msg = "";
         renderRail(); renderHead(); up.repaint();
         const task = submission.then(async () => {
           if (removed || job !== request) return;
@@ -2050,9 +2207,10 @@ app.registerExtension({
       const chainEnds = (n) => songCovered(n) || storyDone(n);
       // the shortest length that reaches the end from `at` seconds. Not
       // under 73 frames, the shortest of the usual clip lengths, or under
-      // what the held frames need.
+      // what Motion Context can hold: the held sound runs on over the Geiru
+      // drop, and has to be less than half of the clip.
       const songFit = (at, hold, drop) => {
-        let f = snapUp(Math.max(73, 2 * hold + drop + 1));
+        let f = snapUp(Math.max(73, 2 * (hold + drop) + 1));
         while (f < GRID().max && at + f / FPS() < songStop() - END_SLACK) f = snapUp(f + 1);
         return at + f / FPS() >= songStop() - END_SLACK ? f : null;
       };
@@ -2112,7 +2270,7 @@ app.registerExtension({
         if (!name) { paintSong(); return; }
         paintSong();
         try {
-          const r = await api.fetchApi(`${BASE}/song?name=${encodeURIComponent(name)}`);
+          const r = await api.fetchApi(`${BASE}/song?name=${encodeURIComponent(name)}`, { timeoutMs: null });
           const d = await r.json();
           if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
           if (removed || songFor !== name) return;
@@ -2155,6 +2313,9 @@ app.registerExtension({
       let songDrag = null, songHover = null, songTyping = false;
       const SONG_BAND = 16;          // px at the top of a clip's block: click picks the clip
       const SONG_MIN_VIEW = 0.5;     // seconds: the closest zoom
+      const FOLLOW_VIEW = 12;        // seconds on screen when Follow zooms in
+      const FOLLOW_AT = 0.35;        // where on the strip the playhead stays
+      let songFollow = false;
       const VOL_KEY = "h3nx.song_volume";
       const songVol = (() => { try { return { volume: 1, muted: false, ...JSON.parse(localStorage.getItem(VOL_KEY) || "{}") }; } catch { return { volume: 1, muted: false }; } })();
       const saveVol = () => { try { localStorage.setItem(VOL_KEY, JSON.stringify(songVol)); } catch { /* private mode */ } };
@@ -2175,6 +2336,13 @@ app.registerExtension({
         return Math.min(songInfo.duration, Math.max(0, a + (clientX - r.left) / Math.max(1, r.width) * (b - a)));
       };
       const pxOf = (t) => { const [a, b] = viewOf(); return (t - a) / (b - a) * songWave.clientWidth; };
+      // The pointer on the strip in its own pixels. On ComfyUI's canvas the
+      // node is drawn bigger or smaller by the canvas's zoom, and the
+      // pointer comes in screen pixels.
+      const songAt = (e) => {
+        const r = songWave.getBoundingClientRect(), by = songWave.clientWidth / Math.max(1, r.width);
+        return { x: (e.clientX - r.left) * by, y: (e.clientY - r.top) * by, width: songWave.clientWidth };
+      };
       const snapFrame = (t) => Math.round(t * FPS()) / FPS();
       // every clip on the track: the ones made, and the one being made.
       // at/end: all it hears; from/to: the part it keeps.
@@ -2199,17 +2367,18 @@ app.registerExtension({
       const saveView = () => {
         if (!viewKey() || !songOn()) return;
         SONG_VIEWS.set(viewKey(), { song: st.song, t: songAudio.currentTime || 0, view: songView,
-                                    sel: songSel, part: songPart, loop: songLoopOn });
+                                    sel: songSel, part: songPart, loop: songLoopOn, follow: songFollow });
         if (SONG_VIEWS.size > 64) SONG_VIEWS.delete(SONG_VIEWS.keys().next().value);
       };
       const restoreView = () => {
         const v = SONG_VIEWS.get(viewKey());
-        if (!v || v.song !== st.song) { songView = songSel = songPart = null; return; }
-        ({ view: songView, sel: songSel, part: songPart, loop: songLoopOn } = v);
+        if (!v || v.song !== st.song) { songView = songSel = songPart = null; songFollow = false; return; }
+        ({ view: songView, sel: songSel, part: songPart, loop: songLoopOn, follow: songFollow } = v);
         const seekTo = () => { songAudio.currentTime = Math.min(v.t, songInfo?.duration || v.t); paintHead(); };
         if (songAudio.readyState >= 1) seekTo(); else songAudio.addEventListener("loadedmetadata", seekTo, { once: true });
       };
-      const drawSong = () => {
+      // scrolling: only the picture moves, the rest of the row stays
+      const drawSong = (scrolling = false) => {
         const w = songWave.clientWidth, h = songWave.clientHeight;
         if (!w || !h || !songOn()) return;
         const dpr = Math.min(3, window.devicePixelRatio || 1);
@@ -2233,16 +2402,17 @@ app.registerExtension({
         }
         if (songSel) block(songSel.a, songSel.b, "#ffffff", 0.16);
         const peaks = songInfo.peaks || [], N = peaks.length, stop = songStop(), mid = H / 2;
-        const bars = Math.max(1, Math.floor(W / (2 * dpr)));
-        for (let i = 0; i < bars; i++) {
-          const t0 = va + i / bars * (vb - va), t1 = va + (i + 1) / bars * (vb - va);
+        // bars sit at fixed times, so they keep their height while scrolling
+        const each = (vb - va) / Math.max(1, Math.floor(W / (2 * dpr)));
+        for (let i = Math.floor(va / each + 1e-6); i * each < vb; i++) {
+          const t0 = Math.max(0, i * each), t1 = (i + 1) * each;
           const a = Math.min(N - 1, Math.floor(t0 / dur * N)), b = Math.max(a + 1, Math.floor(t1 / dur * N));
           let v = 0;
           for (let k = a; k < b; k++) v = Math.max(v, peaks[k] || 0);
           const t = (t0 + t1) / 2, size = Math.max(dpr, v * (H - 4 * dpr));
           g.globalAlpha = t >= st.song_start && t <= stop ? 0.95 : 0.28;
           g.fillStyle = dim;
-          g.fillRect(i * 2 * dpr, mid - size / 2, dpr, size);
+          g.fillRect(x(t0), mid - size / 2, dpr, size);
         }
         g.globalAlpha = 1;
         g.font = `600 ${Math.round(11 * dpr)}px ui-monospace, Consolas, monospace`;
@@ -2262,6 +2432,31 @@ app.registerExtension({
           g.fillRect(at, 0, 2 * dpr, H);
           g.beginPath(); g.moveTo(at - 5 * dpr, H); g.lineTo(at + 7 * dpr, H); g.lineTo(at + dpr, H - 8 * dpr); g.closePath(); g.fill();
         }
+        if (scrolling) lyrics.lay(); else lyrics.draw();
+      };
+      // Follow: the stretch on screen moves so the playhead stays put. Not
+      // while something is dragged, which would run away from the pointer.
+      const songScroll = () => {
+        if (!songFollow || !songView || songDrag || lyrics.dragging()) return false;
+        const [a, b] = viewOf(), span = b - a, was = a;
+        const from = Math.min(Math.max(0, (songAudio.currentTime || 0) - span * FOLLOW_AT), songInfo.duration - span);
+        songView = [from, from + span];
+        return Math.abs(from - was) > 1e-4;
+      };
+      const setFollow = (on) => {
+        songFollow = on;
+        if (on && (!songView || songView[1] - songView[0] > 30)) songView = [0, Math.min(FOLLOW_VIEW, songInfo.duration)];
+        songScroll(); paintSong(); saveView();
+      };
+      // the buttons zoom around the playhead when it's on screen, else around the middle
+      const songZoom = (by) => {
+        const dur = songInfo.duration, [a, b] = viewOf(), span = b - a, t0 = songAudio.currentTime || 0;
+        const t = t0 >= a && t0 <= b ? t0 : (a + b) / 2;
+        const next = Math.min(dur, Math.max(SONG_MIN_VIEW, span * by));
+        const from = Math.min(Math.max(0, t - (t - a) * next / span), dur - next);
+        songView = next >= dur - 1e-6 ? null : [from, from + next];
+        if (!songView) songFollow = false;
+        songScroll(); paintSong(); saveView();
       };
       // the clip being rendered: outlined, filled as its steps go by
       const paintLive = () => {
@@ -2284,6 +2479,7 @@ app.registerExtension({
         head.style.left = `${Math.min(100, Math.max(0, f * 100))}%`;
         if (!songTyping) songQ("[data-stime]").textContent = `${songTime(t)} / ${songTime(songInfo.duration)}`;
         songQ("[data-splay]").textContent = songAudio.paused ? "Play" : "Pause";
+        lyrics.head();
       };
       let songTick = 0;
       const songLoop = () => {
@@ -2294,6 +2490,7 @@ app.registerExtension({
           const r = loopRange();
           if (t >= r.b || t < r.a - 0.05) songAudio.currentTime = r.a;
         } else if (songStopAt != null && t >= songStopAt) { songAudio.pause(); songStopAt = null; saveView(); }
+        if (songScroll()) drawSong(true);
         paintHead();
         songTick = requestAnimationFrame(songLoop);
       };
@@ -2319,6 +2516,9 @@ app.registerExtension({
         if (!songOn()) return;
         songAudio.currentTime = Math.min(songInfo.duration, Math.max(0, t));
         songStopAt = null;
+        // a jump out of the stretch on screen takes it along
+        const [a, b] = viewOf();
+        if (songFollow && (t < a || t > b) && songScroll()) drawSong();
         paintHead(); saveView();
       };
       const playJoin = () => {
@@ -2344,8 +2544,9 @@ app.registerExtension({
         if (removed) return;
         if ((songFor ?? "") !== (st.song || "")) { loadSong(); return; }
         const on = songOn();
-        songCard.hidden = !on;
+        if (songCard.hidden === on) { songCard.hidden = !on; paintRoom(); }
         if (!on) return;
+        if (storyOn()) lyrics.asked();
         const p = songPlan(), warn = songWarn(), off = busy() ? " disabled" : "";
         let text, pick = "";
         const b = (attr, label, title, sel) => `<button class="nx-btn sm${sel ? " primary" : ""}" ${attr} title="${esc(title)}"${off}>${esc(label)}</button>`;
@@ -2376,6 +2577,12 @@ app.registerExtension({
         loop.classList.toggle("primary", songLoopOn);
         songQ("[data-sjoin]").disabled = !songJoins().length;
         songQ("[data-szoom]").hidden = !songView;
+        const follow = songQ("[data-sfollow]"), [va, vb] = viewOf();
+        follow.setAttribute("aria-pressed", String(songFollow));
+        follow.classList.toggle("primary", songFollow);
+        songQ("[data-sout]").disabled = !songView;
+        songQ("[data-sin]").disabled = vb - va <= SONG_MIN_VIEW + 1e-6;
+        songQ("[data-sspan]").textContent = songView ? `${(vb - va).toFixed(vb - va < 10 ? 1 : 0)} s` : "";
         const mute = songQ("[data-smute]");
         mute.textContent = songVol.muted ? "Unmute" : "Mute";
         mute.setAttribute("aria-pressed", String(!!songVol.muted));
@@ -2398,7 +2605,10 @@ app.registerExtension({
       songQ("[data-spart]").onclick = (e) => { e.stopPropagation(); const p = songPlan(); if (p.at != null) songPlay(p.at, p.end); };
       songQ("[data-sloop]").onclick = (e) => { e.stopPropagation(); setLoop(!songLoopOn); };
       songQ("[data-sjoin]").onclick = (e) => { e.stopPropagation(); playJoin(); };
-      songQ("[data-szoom]").onclick = (e) => { e.stopPropagation(); songView = null; drawSong(); paintSong(); saveView(); };
+      songQ("[data-szoom]").onclick = (e) => { e.stopPropagation(); songView = null; songFollow = false; paintSong(); saveView(); };
+      songQ("[data-sfollow]").onclick = (e) => { e.stopPropagation(); setFollow(!songFollow); };
+      songQ("[data-sin]").onclick = (e) => { e.stopPropagation(); songZoom(0.6); };
+      songQ("[data-sout]").onclick = (e) => { e.stopPropagation(); songZoom(1 / 0.6); };
       songQ("[data-smute]").onclick = (e) => { e.stopPropagation(); songVol.muted = !songVol.muted; applyVol(); saveVol(); paintSong(); };
       songQ("[data-svol]").oninput = (e) => {
         songVol.volume = Number(e.target.value); if (songVol.volume > 0) songVol.muted = false;
@@ -2436,7 +2646,7 @@ app.registerExtension({
       // the top of a clip picks that clip
       const markerNear = (clientX) => {
         if (busy()) return null;
-        const r = songWave.getBoundingClientRect(), x = clientX - r.left;
+        const { x } = songAt({ clientX, clientY: 0 });
         const d = [["song_start", Math.abs(pxOf(st.song_start) - x)], ["song_end", Math.abs(pxOf(songStop()) - x)]]
           .filter(([, v]) => v <= 6).sort((a, b) => a[1] - b[1]);
         return d.length ? d[0][0] : null;
@@ -2447,7 +2657,7 @@ app.registerExtension({
         loadTakes(); renderRail(); renderStrip(); renderControls();
       };
       const showHover = (e) => {
-        const r = songWave.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+        const { x, y, width } = songAt(e);
         const t = tAt(e.clientX), b = blockAt(t), mark = songDrag?.kind === "marker" ? songDrag.k : markerNear(e.clientX);
         const band = !mark && !songDrag && y < SONG_BAND && b;
         songWave.classList.toggle("grab", !!mark);
@@ -2464,7 +2674,7 @@ app.registerExtension({
         }
         tip.textContent = text;
         const w = tip.offsetWidth;
-        tip.style.left = `${Math.min(Math.max(0, x + 10), r.width - w - 4)}px`;
+        tip.style.left = `${Math.min(Math.max(0, x + 10), width - w - 4)}px`;
       };
       const hideHover = () => {
         songQ("[data-shover]").hidden = songQ("[data-stip]").hidden = true;
@@ -2474,7 +2684,7 @@ app.registerExtension({
         if (!songOn() || e.button !== 0) return;
         e.stopPropagation();
         songWave.focus({ preventScroll: true });
-        const t = tAt(e.clientX), y = e.clientY - songWave.getBoundingClientRect().top;
+        const t = tAt(e.clientX), { y } = songAt(e);
         const mark = markerNear(e.clientX), b = y < SONG_BAND ? blockAt(t) : null;
         if (mark) songDrag = { kind: "marker", k: mark };
         else if (e.shiftKey) { songDrag = { kind: "sel", a: t }; songSel = null; drawSong(); }
@@ -2507,13 +2717,13 @@ app.registerExtension({
       songWave.addEventListener("dblclick", (e) => {
         e.stopPropagation();
         if (!songOn()) return;
-        const y = e.clientY - songWave.getBoundingClientRect().top, b = y < SONG_BAND ? blockAt(tAt(e.clientX)) : null;
+        const { y } = songAt(e), b = y < SONG_BAND ? blockAt(tAt(e.clientX)) : null;
         if (b) songPlay(b.at, b.end);
-        else if (songView) { songView = null; drawSong(); paintSong(); saveView(); }
+        else if (songView) { songView = null; songFollow = false; paintSong(); saveView(); }
       });
       // Ctrl and the wheel zoom around the pointer; the wheel alone scrolls
       // sideways while zoomed in
-      songWave.addEventListener("wheel", (e) => {
+      const songWheel = (e) => {
         if (!songOn()) return;
         const dur = songInfo.duration, [a, b] = viewOf(), span = b - a;
         if (e.ctrlKey || e.metaKey) {
@@ -2521,6 +2731,7 @@ app.registerExtension({
           const t = tAt(e.clientX), next = Math.min(dur, Math.max(SONG_MIN_VIEW, span * Math.exp(e.deltaY * 0.002)));
           const from = Math.min(Math.max(0, t - (t - a) * next / span), dur - next);
           songView = next >= dur - 1e-6 ? null : [from, from + next];
+          if (!songView) songFollow = false;
         } else if (songView) {
           e.preventDefault();
           const move = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / Math.max(1, songWave.clientWidth) * span;
@@ -2528,22 +2739,62 @@ app.registerExtension({
           songView = [from, from + span];
         } else return;
         drawSong(); paintHead(); paintSong(); saveView();
-        showHover(e);
-      }, { passive: false });
+        if (songWave.contains(e.target)) showHover(e);
+      };
+      songWave.addEventListener("wheel", songWheel, { passive: false });
+      // the lyrics under it, for a story
+      const lyrics = createLyrics({
+        esc,
+        on: () => songOn() && storyOn(),
+        why: () => rendering() ? "Wait for the render to finish." : enhBusy ? "The LLM is busy." : "",
+        text: () => String(st.story.dialogue || ""), words: () => st.story.word_times,
+        put: (text, words) => story.setLyrics(text, words),
+        song: () => st.song, chain: chainName, time: () => songAudio.currentTime || 0, dur: () => songInfo.duration,
+        view: viewOf, seek: songSeek, play: songPlay, wheel: songWheel,
+        focus: () => songWave.focus({ preventScroll: true }),
+        get: async (path) => {
+          const r = await api.fetchApi(`${BASE}${path}`, { timeoutMs: null });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        },
+        post: (path, body) => post(path, body),
+        working: () => !!enhBusy && enhAbout === LYRICS,
+        showWork: (box) => { box.innerHTML = nowLine(); bindNow(box); },
+        run: async (what, work) => {
+          const show = () => { renderEnh(); renderRefs(); story.sync(); lyrics.paint(); };
+          enhBusy = what; enhAbout = LYRICS; enhErr = false; enhMsg = "";
+          followLLM(); show();
+          try { return await work(); }
+          finally {
+            enhBusy = "";
+            if (!removed) { if (errorText === TIMING) { errorText = ""; renderStrip(); } show(); }
+          }
+        },
+      });
+      songCard.insertBefore(lyrics.el, songWave.nextSibling);
       // keys while the waveform has focus
       songWave.addEventListener("keydown", (e) => {
+        if (songOn() && storyOn() && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") { e.preventDefault(); lyrics.undo(); return; }
         if (!songOn() || e.ctrlKey || e.metaKey || e.altKey) return;
         const step = e.shiftKey ? 1 : 1 / FPS();
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") songSeek((songAudio.currentTime || 0) + (e.key === "ArrowLeft" ? -step : step));
         else if (e.key === " ") { if (songAudio.paused) songPlay(null); else { songStopAt = null; songAudio.pause(); saveView(); } }
         else if (e.key === "j" || e.key === "J") playJoin();
         else if (e.key === "l" || e.key === "L") setLoop(!songLoopOn);
+        else if (e.key === "f" || e.key === "F") setFollow(!songFollow);
+        else if (e.key === "t" || e.key === "T") { if (!e.repeat) lyrics.tap(); }
         else if (e.key === "Escape" && songSel) { songSel = null; drawSong(); saveView(); }
         else return;
         e.preventDefault();
       });
       const songSize = new ResizeObserver(() => { if (!songCard.hidden) drawSong(); });
       songSize.observe(songWave);
+      const useSong = (name) => {
+        if (busy()) return;
+        st.song = name; st.song_start = 0; st.song_end = 0;
+        errorText = "";
+        renderRail(); renderStrip();
+      };
       const setSong = async (files) => {
         const f = (files || [])[0];
         if (!f || busy()) return;
@@ -2606,6 +2857,7 @@ app.registerExtension({
         if (what === "chain" && chain.on) { stopChain(); renderHead(); return; }
         if (busy()) return;
         if (what !== "clear") chain.sure = null;
+        if (what !== "clearup") chain.sureUp = null;
         if (what === "approve") {
           stopChain();
           const n = Number(st.clip_index);
@@ -2658,7 +2910,7 @@ app.registerExtension({
           const name = chainName();
           if (chain.sure !== name) {
             chain.sure = name;
-            chain.msg = `Click again to delete the saved clips and takes in ${name}.`;
+            chain.msg = `Click again to delete the saved clips in ${name}: latents, low-res videos and takes. The chain movie and upscales are kept.`;
             renderRail(); return;
           }
           chain.sure = null;
@@ -2666,21 +2918,45 @@ app.registerExtension({
           chain.msg = `Clearing ${name}…`;
           renderRail();
           try {
-            const { slots, removed: tk, locked } = await post("/chain/clear", { chain: name });
+            const { slots, removed: tk, videos, locked } = await post("/chain/clear", { chain: name });
             for (const map of [picks, fetching]) {
               for (const k of map.keys()) if (k.startsWith(name + "|")) map.delete(k);
             }
             takes = null;
             low.dropTakes(name);
             low.prune();
-            chain.msg = (slots ? `Removed ${slots} saved clip${slots === 1 ? "" : "s"}` : "No saved clips to remove") +
-              (tk ? ` and the takes of ${tk} clip${tk === 1 ? "" : "s"}` : "") + ". Files you named yourself, saved copies and movies are kept." + (storyOn() ? " So is the story: Start over in the Story panel wipes it." : "") +
-              (locked ? ` ${locked} take file${locked === 1 ? " was" : "s were"} in use and will be removed the next time you clear.` : "");
+            chain.msg = (slots ? `Removed ${slots} saved clip${slots === 1 ? "" : "s"}` : videos ? `Removed ${videos} low-res video${videos === 1 ? "" : "s"}` : "No saved clips to remove") +
+              (tk ? ` and the takes of ${tk} clip${tk === 1 ? "" : "s"}` : "") + ". Files you named yourself, saved copies, movies and upscales are kept." + (storyOn() ? " So is the story: Start over in the Story panel wipes it." : "") +
+              (locked ? ` ${locked} file${locked === 1 ? " was" : "s were"} in use and will be removed the next time you clear.` : "");
             up.refresh();
             if (storyOn()) story.reload();
           } catch (err) { chain.msg = "Could not clear: " + err.message; }
           finally { chain.clearing = false; }
           await loadChain();
+          renderRail();
+        } else if (what === "clearup") {
+          const name = chainName(), out = upOut(), key = upKey();
+          const sure = chain.sureUp === key;
+          chain.sureUp = null;
+          chain.clearing = true;
+          chain.msg = sure ? "Clearing the upscales…" : "Looking at the upscales…";
+          renderRail();
+          try {
+            if (sure) await up.letGoOfClips();
+            const d = await post("/upscales/clear", { chain: name, out, sure });
+            if (sure) {
+              chain.msg = `${d.removed ? `Removed ${d.removed} upscale${d.removed === 1 ? "" : "s"}` : "Removed the leftover files"}. The upscaled movie, saved copies and low-res clips are kept.` +
+                (d.locked ? ` ${d.locked} file${d.locked === 1 ? " was" : "s were"} in use and will be removed the next time you clear.` : "");
+            } else if (!d.upscales && !d.rest) chain.msg = `No upscales to clear in ${upRel()}.`;
+            else {
+              if (upKey() === key) chain.sureUp = key;
+              const gb = d.bytes / 1e9;
+              chain.msg = !d.upscales ? `Click again to delete the leftover previews and records in ${upRel()}.` : `Click again to delete ${d.upscales} upscale${d.upscales === 1 ? "" : "s"} in ${upRel()} and free ${gb >= 1 ? gb.toFixed(1) + " GB" : Math.max(1, Math.round(d.bytes / 1e6)) + " MB"}: latents, frames and videos. The upscaled movie and low-res clips are kept.`;
+            }
+          } catch (err) { chain.msg = "Could not clear the upscales: " + err.message; }
+          finally { chain.clearing = false; }
+          if (removed) return;
+          if (sure) { up.refresh(); await loadTakes(true); }
           renderRail();
         }
       };
@@ -2753,7 +3029,7 @@ app.registerExtension({
         const shift = st.patches?.sigma_shift;
         try {
           const r = await api.fetchApi(`${BASE}/sigmas?${new URLSearchParams({ scheduler: st.scheduler, steps: st.steps,
-            shift: (shift?.custom && shift.shift_video) || 12 })}`);
+            shift: (shift?.custom && shift.shift_video) || 12 })}`, { timeoutMs: null });
           const d = await r.json();
           if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
           st.sigmas = d.sigmas.join(", ");
@@ -2767,7 +3043,9 @@ app.registerExtension({
         const n = lengthNote();
         const samplers = SPEC.samplers || ["res_multistep"];
         const schedulers = SPEC.schedulers || ["simple"];
-        const opts = (list, v) => list.map((x) => `<option value="${esc(x)}"${x === v ? " selected" : ""}>${esc(x)}</option>`).join("");
+        const lost = [[samplers, st.sampler_name, "sampler"], [schedulers, st.custom_sigmas ? schedulers[0] : st.scheduler, "scheduler"]]
+          .filter(([list, v]) => SPEC.samplers && !list.includes(v)).map(([, v, what]) => `The ${what} ${v} isn't in this ComfyUI. Install the node pack it comes from, or pick another.`);
+        const opts = (list, v) => (list.includes(v) ? "" : `<option value="${esc(v)}" selected>${esc(v)} (missing)</option>`) + list.map((x) => `<option value="${esc(x)}"${x === v ? " selected" : ""}>${esc(x)}</option>`).join("");
         return `
           <div class="nx-row">
             <div class="nx-field"><span class="nx-lbl">Length (frames)</span>
@@ -2791,6 +3069,7 @@ app.registerExtension({
             <div class="nx-field"><span class="nx-lbl">Sampler</span><select class="nx-sel" data-c="sampler_name">${opts(samplers, st.sampler_name)}</select></div>
             <div class="nx-field"><span class="nx-lbl">Scheduler</span><select class="nx-sel" data-c="scheduler"${st.custom_sigmas ? ' disabled title="Custom sigmas is on, and its list replaces the scheduler."' : ""}>${opts(schedulers, st.scheduler)}</select></div>
           </div>
+          ${lost.map((t) => `<span class="nx-warn">${esc(t)}</span>`).join("")}
           ${sw("data-sigtog", st.custom_sigmas, "Custom sigmas", st.custom_sigmas
             ? "The main pass follows this list. Refine and upscale keep their own steps."
             : "Off: Steps and Scheduler decide the noise levels")}
@@ -2877,7 +3156,8 @@ app.registerExtension({
             <button class="nx-btn primary" data-cb="reroll" title="${made ? `Make clip ${n} again. The last one is kept as a take.` : `Make clip ${n}.`}"${busy() ? " disabled" : ""}>Run/Re-roll</button>
             <button class="nx-btn${chain.on ? " primary" : ""}" data-cb="chain" title="Keep making clips one after another, until Chain makes is reached or you click Stop."${!chain.on && busy() ? " disabled" : ""}>${chain.on ? "Stop" : "Chain"}</button>
             <button class="nx-btn" data-cb="reset" title="Go back to the first clip. Nothing is deleted or run."${busy() ? " disabled" : ""}>Reset</button>
-            <button class="nx-btn${chain.sure ? " danger" : ""}" data-cb="clear" title="Delete this chain's saved clip files and every take kept for them. Files you named yourself, saved copies and movies are kept."${busy() ? " disabled" : ""}>${chain.sure ? "Sure? Clear" : "Clear latents"}</button>
+            <button class="nx-btn${chain.sure ? " danger" : ""}" data-cb="clear" title="Delete this chain's saved clips: their latents, low-res videos and every take. Files you named yourself, saved copies, movies and upscales are kept."${busy() ? " disabled" : ""}>${chain.sure ? "Sure? Clear" : "Clear latents"}</button>
+            <button class="nx-btn${chain.sureUp === upKey() ? " danger" : ""}" data-cb="clearup" title="Delete every clip's upscale in ${esc(upRel())}: latents, frames and videos, clips that have left the chain included. The upscaled movie, saved copies and low-res clips are kept."${busy() ? " disabled" : ""}>${chain.sureUp === upKey() ? "Sure? Clear" : "Clear upscales"}</button>
             <button class="nx-btn stop" data-stopnow title="Stop the run now. Anything waiting behind it is dropped."${busy() && !chain.clearing ? "" : " disabled"}>${ICON.stop}<span>Stop</span></button>
           </div>
           <div class="nx-row" style="align-items:flex-end">
@@ -2940,7 +3220,7 @@ app.registerExtension({
             if (k === "clip_index") v = Math.min(9999, Math.max(1, v));
             if (k === "chain_folder") {
               v = cleanFolder(v, "h3_context");
-              chain.sure = null; chain.msg = ""; chainInfo = null; takes = null;
+              chain.sure = chain.sureUp = null; chain.msg = ""; chainInfo = null; takes = null;
             }
             st[k] = v;
             if (stepping) {
@@ -3003,7 +3283,7 @@ app.registerExtension({
           };
         });
         $$("[data-ctx]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); st.context_length = Number(b.dataset.ctx); renderRail(); });
-        $$("[data-songadd]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); pick("audio/*,video/*,.mp3,.wav,.flac,.m4a,.aac,.ogg", false, setSong); });
+        $$("[data-songadd]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); pick("audio", "Load an audio track", 1, "audio/*,video/*,.mp3,.wav,.flac,.m4a,.aac,.ogg", ([name]) => useSong(name), setSong); });
         $$("[data-songdel]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation(); st.song = ""; st.song_start = st.song_end = 0; unfit(); renderRail(); renderStrip();
         });
@@ -3102,7 +3382,7 @@ app.registerExtension({
           clearTimeout(tilePlan.timer);
           tilePlan.timer = setTimeout(async () => {
             try {
-              const r = await api.fetchApi(`${BASE}/tile_plan?${new URLSearchParams(q)}`);
+              const r = await api.fetchApi(`${BASE}/tile_plan?${new URLSearchParams(q)}`, { timeoutMs: null });
               const d = await r.json();
               if (tilePlan.key === key) { tilePlan.data = d; renderRail(); }
             } catch { /* the line just stays empty */ }
@@ -3144,7 +3424,8 @@ app.registerExtension({
             <input class="nx-in" type="text" data-uf="up_output" value="${esc(st.up_output || "")}" placeholder="${esc(chainName())}/${esc(SPEC.upscale_sub || "upscale")}" spellcheck="false"${busy() ? " disabled" : ""}/>
             <span class="nx-note">output/${esc(upRel())}</span></div>
           <div class="nx-field" title="H.264 plays almost everywhere. H.265 makes smaller files. ProRes makes a large, near lossless .mov for editing software."><span class="nx-lbl">Codec</span>${segU("codec", u.codecs, "Codec")}</div>
-          ${st.codec !== "ProRes" ? numU("Quality (CRF)", "crf", 1, lim.crf, "Lower is better and bigger. 10 to 14 for files you will process further, 16 to 18 for a final movie, 23 for a quick draft.") : ""}
+          ${numU("Low-res quality (CRF)", "lr_crf", 1, LRL("lr_crf") || [0, 51], "The low-res clips' own video files, always H.264. Lower is better and bigger. 10 to 14 if they are your finished video or go to an editor, 20 to 23 for small files. New takes only. The chain and the upscale work from the saved latent, so this never changes them.")}
+          ${st.codec !== "ProRes" ? numU("Upscale quality (CRF)", "crf", 1, lim.crf, "Lower is better and bigger. 10 to 14 for files you will process further, 16 to 18 for a final movie, 23 for a quick draft.") : ""}
           <span class="nx-note">${st.codec === "ProRes" ? "ProRes 422 HQ, encoded on the CPU." : gpu ? "Encoded on the graphics card." : "Encoded on the CPU."} Sound: the chain's own, 320k.</span>
           ${sw('data-utog="keep_frames"', st.keep_frames !== false, "Keep frames", st.keep_frames !== false ? "Changing a Video setting later re-encodes without decoding again" : "Saves disk space; a Video change later means decoding again")}
           ${more("video", st.codec !== "ProRes" && !gpu ? `<div class="nx-field" title="Slower makes smaller files at the same quality."><span class="nx-lbl">Encoder speed</span>
@@ -3153,7 +3434,7 @@ app.registerExtension({
 
       const bindUp = () => {
         const $$ = (sel) => scope.querySelectorAll(sel);
-        const lim = (k) => (UPS().limits || {})[k] || (k === "custom_scale" ? UPS().custom : null);
+        const lim = (k) => (UPS().limits || {})[k] || (k === "custom_scale" ? UPS().custom : LRL(k) || (k === "lr_crf" ? [0, 51] : null));
         const changed = () => {
           if (stepping) { stepping.up = true; return; }
           up.refresh(); renderRail();
@@ -3195,25 +3476,28 @@ app.registerExtension({
             const l = lim(k);
             if (l) v = Math.min(l[1], Math.max(l[0], v));
             if (k === "token_budget") st.custom_budget = true;
-            st[k] = ["upscale_steps", "token_budget", "crf"].includes(k) ? Math.round(v) : v;
+            st[k] = ["upscale_steps", "token_budget", "crf", "lr_crf"].includes(k) ? Math.round(v) : v;
             changed();
           };
         });
       };
 
-      const helpBody = () => {
-        const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-        const hay = (t) => `${t.title} ${t.keys} ${t.points.join(" ")}`.toLowerCase();
-        const shown = words.length ? HELP.filter((t) => words.every((w) => hay(t).includes(w))) : HELP;
-        const mark = (txt) => {
-          let h = esc(txt);
-          for (const w of words) if (w.length > 2) h = h.replace(new RegExp(`(${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig"), "<mark>$1</mark>");
-          return h;
-        };
-        if (!shown.length) return `<div class="nx-note">No help topic matches "${esc(query.trim())}".</div>`;
-        return `<div class="nx-help">${shown.map((t) => `<details${words.length || open[`help_${t.id}`] ? " open" : ""} data-help="${t.id}">
-          <summary>${SICON.help}${mark(t.title)}</summary>
-          <ul>${t.points.map((x) => `<li>${mark(x)}</li>`).join("")}</ul></details>`).join("")}</div>`;
+      const helpBody = () => helpHTML(query.trim().toLowerCase().split(/\s+/).filter(Boolean),
+        (id) => !!open[`help_${id}`], esc, SICON.help);
+      // a link in Help: opens the section it names, or another topic
+      const helpGo = (to) => {
+        const topic = /^help:/.test(to) ? to.slice(5) : "", key = topic ? "help" : to;
+        query = ""; searchIn.value = ""; searchShut.clear();
+        open[key] = true;
+        if (topic) open[`help_${topic}`] = true;
+        renderRail();
+        const at = topic ? scope.querySelector(`[data-help="${cssEsc(topic)}"]`)
+          : scope.querySelector(`[data-sec="${cssEsc(key)}"]`)?.closest(".nx-sec");
+        const box = at?.closest(".nx-rail-scroll");
+        if (!box) return;
+        const r = box.getBoundingClientRect(), by = box.offsetHeight / Math.max(1, r.height);
+        box.scrollTop += (at.getBoundingClientRect().top - r.top) * by - 4;
+        if (!topic) at.classList.add("found");
       };
       const BASE_SECTIONS = [
         { key: "presets", label: "Presets", keys: "preset save load rename delete order setup",
@@ -3238,13 +3522,13 @@ app.registerExtension({
           sum: () => `${st.scale === "Custom" ? `${st.custom_scale}x` : st.scale} · ${st.frame_rate} fps${st.sharpen === true ? ` · sharpen ${Number(st.sharpen_amount).toFixed(2)}` : ""}`, body: upscaleBody },
         { key: "uprefine", side: "right", label: "Upscale refine", keys: "refine upscale strength start noise steps tile budget detail",
           sum: () => byRef() ? `reference · ${st.reference_noise}% · ${st.reference_steps} steps` : st.refine !== false ? `${st.start_noise}% · ${st.upscale_steps} steps` : "off", body: refineBody },
-        { key: "video", side: "right", label: "Video", keys: "video codec h.264 h.265 hevc prores crf quality encode speed keep frames",
+        { key: "video", side: "right", label: "Video", keys: "video codec h.264 h.265 hevc prores crf low-res quality encode speed keep frames",
           sum: () => `${st.codec}${st.codec !== "ProRes" ? ` · CRF ${st.crf}` : ""}`, body: videoBody },
         { key: "enhancer", label: "Enhancer", keys: "enhancer llm llama llama.cpp server gguf mmproj vision describe caption system prompt context gpu layers",
-          sum: () => LC().own_server ? "your server" : LC().model ? leaf(LC().model) : "not set up", body: () => hooks.enhBody() },
+          sum: () => LC().online ? (LC().service === "other" ? "online service" : SERVICES[LC().service]?.name || "online service") : LC().own_server ? "your server" : LC().model ? leaf(LC().model) : "not set up", body: () => hooks.enhBody() },
         { key: "look", label: "Appearance", keys: "appearance look theme color colour obsidian console mint chocolate cyber text size font",
           sum: () => `${(LOOKS.find((l) => l.id === PREFS.look) || LOOKS[0]).label} · ${fontNow()} px`, body: lookBody },
-        { key: "help", label: "Help", keys: "help guide how " + HELP.map((t) => `${t.title} ${t.keys} ${t.points.join(" ")}`).join(" "),
+        { key: "help", label: "Help", keys: "help guide how " + HELP.map(helpText).join(" "),
           sum: () => `${HELP.length} topics`, body: () => helpBody() },
       ];
 
@@ -3424,6 +3708,7 @@ app.registerExtension({
         storyPoke();
       };
       const renderRail = () => {
+        paintLiveSw();
         const kept = keepFocus();
         const top = railScroll.scrollTop, top2 = railScroll2.scrollTop, top3 = work.scrollTop;
         const q = query.trim();
@@ -3446,6 +3731,9 @@ app.registerExtension({
       };
 
       // rail events
+      // Enter, but not the one that picks a word while typing Japanese,
+      // Chinese or Korean (229: Safari's sign of that)
+      const enter = (e) => e.key === "Enter" && !e.isComposing && e.keyCode !== 229;
       const stop = (el, ev = "click") => el.addEventListener(ev, (e) => e.stopPropagation());
       const bindRail = () => {
         const $$ = (sel) => scope.querySelectorAll(sel);
@@ -3460,6 +3748,7 @@ app.registerExtension({
           renderRail();
         });
         $$("[data-help]").forEach((d) => d.addEventListener("toggle", () => { if (!query.trim()) open[`help_${d.dataset.help}`] = d.open; }));
+        $$("[data-helpgo]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); helpGo(b.dataset.helpgo); });
         $$("[data-more]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation(); const k = `more_${b.dataset.more}`; open[k] = !open[k]; renderRail();
         });
@@ -3548,7 +3837,7 @@ app.registerExtension({
         scope.querySelector("[data-unload]")?.addEventListener("click", async (e) => {
           e.stopPropagation();
           try {
-            const r = await api.fetchApi(`${BASE}/unload`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+            const r = await api.fetchApi(`${BASE}/unload`, { timeoutMs: null, method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
             const d = await r.json().catch(() => ({}));
             if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
             setModelStatus(d.status);
@@ -3561,33 +3850,75 @@ app.registerExtension({
           await loadLists(true);
         });
         // loras
+        // ---- the LoRA list with its search ----
+        const openPick = (i) => {
+          const at = LISTS.loras.indexOf(st.loras[i].name);
+          loraPick = { i, q: "", at: at >= 0 && at < PICK_MAX ? at : 0 };
+          renderRail();
+          scope.querySelector("[data-lfind]")?.focus({ preventScroll: true });
+          seePick();
+        };
+        const closePick = () => {
+          const i = loraPick?.i;
+          loraPick = null;
+          renderRail();
+          scope.querySelector(`[data-lname="${i}"]`)?.focus({ preventScroll: true });
+        };
+        // scroll the list itself, never the column
+        const seePick = () => {
+          const box = scope.querySelector("[data-lhits]"), el = box?.querySelector(".at");
+          if (!el) return;
+          const y = el.offsetTop - box.offsetTop;
+          if (y < box.scrollTop) box.scrollTop = y;
+          else if (y + el.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = y + el.offsetHeight - box.clientHeight;
+        };
+        const takePick = (name) => {
+          const { i } = loraPick;
+          if (st.loras[i].name !== name) { st.loras[i].name = name; delete loraNotes[i]; }
+          closePick();
+        };
+        const paintPick = () => {
+          const box = scope.querySelector("[data-lhits]");
+          if (!box) return;
+          box.innerHTML = loraRows();
+          seePick();
+        };
+        $$("[data-lfind]").forEach((el) => {
+          stop(el);
+          el.oninput = () => { loraPick.q = el.value; loraPick.at = 0; paintPick(); };
+          el.addEventListener("keydown", (e) => {
+            e.stopPropagation();
+            const hits = loraHits().slice(0, PICK_MAX);
+            if (enter(e)) { e.preventDefault(); if (hits[loraPick.at]) takePick(hits[loraPick.at]); }
+            else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              loraPick.at = Math.max(0, Math.min(hits.length - 1, loraPick.at + (e.key === "ArrowDown" ? 1 : -1)));
+              paintPick();
+            }
+          });
+        });
+        $$("[data-lhits]").forEach((box) => box.onclick = (e) => {
+          e.stopPropagation();
+          const b = e.target.closest("[data-lhit]");
+          if (b) takePick(b.dataset.lhit);
+        });
         scope.querySelector("[data-ladd]")?.addEventListener("click", (e) => {
           e.stopPropagation();
           st.loras = [...(st.loras || []), { name: "", strength_model: 1.0, strength_clip: 1.0, enabled: true, trigger_words: "" }];
-          renderRail();
+          openPick(st.loras.length - 1);
         });
         $$("[data-ldel]").forEach((b) => b.onclick = (e) => {
-          e.stopPropagation(); st.loras = st.loras.filter((_, i) => i !== +b.dataset.ldel);
+          e.stopPropagation(); st.loras = st.loras.filter((_, i) => i !== +b.dataset.ldel); loraPick = null;
           for (const k of Object.keys(loraNotes)) delete loraNotes[k];
           renderRail();
         });
         $$("[data-lon]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation(); const l = st.loras[+b.dataset.lon]; l.enabled = l.enabled === false; renderRail();
         });
-        $$("[data-lname]").forEach((el) => {
-          stop(el);
-          // the CivitAI button follows the pick at once, even if this
-          // browser reports the pick as input and not change
-          const pick = () => {
-            const i = +el.dataset.lname;
-            if (st.loras[i].name === el.value) return;
-            st.loras[i].name = el.value; delete loraNotes[i];
-            const civ = scope.querySelector(`[data-lcivit="${i}"]`);
-            if (civ) civ.disabled = !el.value;
-            renderRail();
-          };
-          el.addEventListener("input", pick);
-          el.onchange = pick;
+        $$("[data-lname]").forEach((b) => b.onclick = (e) => {
+          e.stopPropagation();
+          const i = +b.dataset.lname;
+          if (loraPick?.i === i) closePick(); else openPick(i);
         });
         $$("[data-lstr]").forEach((el) => {
           stop(el);
@@ -3631,7 +3962,7 @@ app.registerExtension({
             if (from < at) at -= 1;
             if (from === at) { renderRail(); return; }
             const arr = st.loras.slice(); const [m] = arr.splice(from, 1); arr.splice(at, 0, m);
-            st.loras = arr;
+            st.loras = arr; loraPick = null;
             for (const k of Object.keys(loraNotes)) delete loraNotes[k];
             renderRail();
           });
@@ -3648,7 +3979,7 @@ app.registerExtension({
             scope.querySelectorAll("[data-ppick]").forEach((el) =>
               el.parentElement.classList.toggle("on", !!hit && el.dataset.ppick === hit.id));
           };
-          pn.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") savePreset(); });
+          pn.addEventListener("keydown", (e) => { e.stopPropagation(); if (enter(e)) savePreset(); });
         }
         scope.querySelector("[data-psave]")?.addEventListener("click", (e) => { e.stopPropagation(); savePreset(); });
         $$("[data-pload]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loadPreset(b.dataset.pload); });
@@ -3669,8 +4000,8 @@ app.registerExtension({
           stop(el);
           el.addEventListener("keydown", (e) => {
             e.stopPropagation();
-            if (e.key === "Enter") renamePreset(el.dataset.renameIn, el.value);
-            if (e.key === "Escape") { renaming = null; renderRail(); }
+            if (enter(e)) renamePreset(el.dataset.renameIn, el.value);
+            if (e.key === "Escape" && !e.isComposing) { renaming = null; renderRail(); }
           });
         });
         $$("[data-rename-ok]").forEach((b) => b.onclick = (e) => {
@@ -3706,6 +4037,9 @@ app.registerExtension({
                                         subfolder: i >= 0 ? name.slice(0, i) : "", type });
         return api.apiURL(`/view?${q.toString()}`);
       };
+      // what a tile shows: a small copy, or a video's first frame. The browser
+      // unpacks a full-size file whole to draw it, and dragging stutters.
+      const thumbBg = (name) => `background-image:url('${esc(api.apiURL(`${BASE}/thumb?${new URLSearchParams({ name })}`))}')`;
       const leaf = (n) => String(n || "").split("/").pop();
       const upload = async (file) => {
         const body = new FormData();
@@ -3713,7 +4047,7 @@ app.registerExtension({
         // no overwrite: ComfyUI reuses an identical file and renames a
         // different one with the same name (every pasted picture is
         // image.png), then answers with the name it used
-        const r = await api.fetchApi("/upload/image", { method: "POST", body });
+        const r = await api.fetchApi("/upload/image", { timeoutMs: null, method: "POST", body });
         const d = await r.json();
         if (!r.ok || !d.name) throw new Error(d.error || `upload failed (HTTP ${r.status})`);
         return d.subfolder ? `${d.subfolder}/${d.name}` : d.name;
@@ -3777,11 +4111,13 @@ app.registerExtension({
         }
         renderRefs();
       };
-      const pick = (accept, multiple, cb) => {
-        const inp = document.createElement("input");
-        inp.type = "file"; inp.accept = accept; inp.multiple = multiple;
-        inp.onchange = () => cb(Array.from(inp.files || []));
-        inp.click();
+      // The file menu (h3_file_menu.js). names gets files already in the
+      // input folder, files gets ones to upload.
+      let closeMenu = null;
+      const pick = (kind, title, max, accept, names, files) => {
+        if (max < 1) return;
+        const when = (fn) => (got) => { if (!removed) fn(got); };
+        closeMenu = openFileMenu({ kind, title, max, accept, from: root, names: when(names), files: when(files) });
       };
       // Only references that are on are sent, numbered 1, 2, 3 in the order
       // shown, so a tile's label is its number among the ones that are on.
@@ -3792,9 +4128,9 @@ app.registerExtension({
         const on = refOn(it);
         const isVid = k === "ref_videos" || (k === "ref_audios" && VIDEO_RE.test(name));
         const thumb = k === "ref_images"
-          ? `<div class="nx-thumb" data-peek="${esc(name)}" data-kind="image" style="background-image:url('${esc(viewURL(name))}')" title="${esc(name)}\nClick to look closer"></div>`
+          ? `<div class="nx-thumb" data-peek="${esc(name)}" data-kind="image" style="${thumbBg(name)}" title="${esc(name)}\nClick to look closer"></div>`
           : isVid
-            ? `<div class="nx-thumb" data-peek="${esc(name)}" data-kind="video" title="${esc(name)}\nClick to look closer"><video src="${esc(viewURL(name))}#t=0.1" muted preload="metadata" playsinline></video></div>`
+            ? `<div class="nx-thumb" data-peek="${esc(name)}" data-kind="video" style="${thumbBg(name)}" title="${esc(name)}\nClick to look closer"></div>`
             : `<div class="nx-thumb" data-peek="${esc(name)}" data-kind="audio" title="${esc(name)}\nClick to listen"><span class="nx-aud">${ICON.sound || "♪"}<span>${esc(leaf(name))}</span></span></div>`;
         const snd = k === "ref_videos"
           ? `<button class="nx-sound${it.use_audio === false ? " off" : ""}" data-refsnd="${i}" title="Use this video's own sound">sound</button>` : "";
@@ -3834,12 +4170,14 @@ app.registerExtension({
         const name = st[k];
         const dim = k === "start_image" && holding();
         return `<div class="nx-slot${dim ? " dim" : ""}">
-          <div class="nx-thumb" data-slot="${k}" tabindex="0" title="Click to pick, or drop or paste a picture"${name ? ` style="background-image:url('${esc(viewURL(name))}')"` : ""}>${name ? "" : label}</div>
+          <div class="nx-thumb" data-slot="${k}" tabindex="0" title="Click to pick, or drop or paste a picture"${name ? ` style="${thumbBg(name)}"` : ""}>${name ? "" : label}</div>
           <div class="nx-field" style="flex:1"><b style="font-size:.9em">${label}</b>
             <span class="nx-note">${name ? esc(leaf(name)) : "None"}${dim ? " · not used while continuing a chain" : ""}</span>
             ${name ? `<div class="nx-row"><button class="nx-btn sm" data-peek="${esc(name)}" data-kind="image">View</button><button class="nx-btn sm" data-slotclear="${k}">Remove</button></div>` : ""}</div>
         </div>`;
       };
+      // the short side of reference pictures, in H3's steps of 32
+      const refPx = (v, was) => { const n = parseFloat(v); return Number.isFinite(n) ? Math.min(2048, Math.max(256, Math.round(n / 32) * 32)) : was; };
       const renderRefs = () => {
         storyPoke();
         const title = work.querySelector("[data-refs-title]"), sub = work.querySelector("[data-refs-sub]");
@@ -3851,8 +4189,10 @@ app.registerExtension({
             ${refGroup("ref_videos", "Video", "Video", "video/*")}
             ${refGroup("ref_audios", "Sound (a video gives its sound)", "Audio", "audio/*,video/*")}
             <div class="nx-field"><span class="nx-lbl">Reference size</span>
-              <div class="nx-seg full">${[["match", "Match", "References are sized to match the clip"], ["max", "Max", "References at the largest size: sharper, slower"]].map(([v, l, t]) =>
+              <div class="nx-seg full">${[["match", "Match", "References are sized to match the clip"], ["size", "Size", "Pick how big reference pictures may be: larger is sharper, but slower"], ["max", "Max", "References at the largest size, up to 2048 on the short side: sharpest, and much slower"]].map(([v, l, t]) =>
                 `<button data-refsize="${v}" class="${st.ref_image_size === v ? "on" : ""}" title="${t}">${l}</button>`).join("")}</div></div>
+            ${st.ref_image_size === "size" ? `${numField("Short side (px)", "data-refpx", st.ref_image_px, 32, 256, 2048, "Pictures are shrunk to this on their short side, with their shape kept. Smaller ones aren't enlarged. As a rough guide, on a small clip each widescreen picture adds about 5% to the work at 768, 8% at 1024, 18% at 1536 and 32% at 2048.")}
+            <span class="nx-note">For reference pictures, not videos. Bigger keeps more detail, but every step takes longer.</span>` : ""}
             ${hooks.notesBlock()}
             <div class="nx-sub-head">RefMods</div>
             ${refmodRows()}`;
@@ -3894,7 +4234,16 @@ app.registerExtension({
       const bindRefs = () => {
         const $$ = (sel) => refsBox.querySelectorAll(sel);
         $$("[data-refadd]").forEach((b) => b.onclick = (e) => {
-          e.stopPropagation(); pick(b.dataset.accept, true, (files) => addRefFiles(files, b.dataset.refadd));
+          e.stopPropagation();
+          const k = b.dataset.refadd, room = LIMIT(k) - (st[k] || []).length;
+          pick({ ref_images: "image", ref_videos: "video", ref_audios: "audio" }[k],
+            { ref_images: "Add picture references", ref_videos: "Add video references", ref_audios: "Add sound references" }[k],
+            room, b.dataset.accept, (names) => {
+              names.slice(0, LIMIT(k) - (st[k] || []).length).forEach((name) => {
+                st[k] = [...(st[k] || []), k === "ref_videos" ? { name, use_audio: true } : { name }];
+              });
+              renderRefs();
+            }, (files) => addRefFiles(files, k));
         });
         $$("[data-refdel]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation(); const k = b.dataset.refdel;
@@ -3958,6 +4307,11 @@ app.registerExtension({
           if (v && typeof v === "object") v.use_audio = v.use_audio === false; renderRefs();
         });
         $$("[data-refsize]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); st.ref_image_size = b.dataset.refsize; renderRefs(); });
+        $$("[data-refpx]").forEach((el) => {
+          stop(el);
+          el.addEventListener("keydown", (e) => e.stopPropagation());
+          el.onchange = () => { st.ref_image_px = refPx(el.value, st.ref_image_px); el.value = st.ref_image_px; };
+        });
         $$("[data-refdrop]").forEach((el) => {
           el.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); });
           el.addEventListener("drop", async (e) => {
@@ -3994,7 +4348,13 @@ app.registerExtension({
             catch (err) { errorText = "Upload failed: " + err.message; renderStrip(); }
             renderRefs();
           };
-          t.onclick = (e) => { e.stopPropagation(); pick("image/*", false, set); };
+          t.onclick = (e) => {
+            e.stopPropagation();
+            pick("image", k === "start_image" ? "First frame" : "Last frame", 1, "image/*", ([name]) => {
+              st[k] = name; st[k === "start_image" ? "start_note" : "end_note"] = "";
+              renderRefs();
+            }, set);
+          };
           t.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); t.classList.add("drop"); });
           t.addEventListener("dragleave", () => t.classList.remove("drop"));
           t.addEventListener("drop", async (e) => { e.preventDefault(); e.stopPropagation(); t.classList.remove("drop"); set(await dropFiles(e.dataTransfer)); });
@@ -4018,7 +4378,7 @@ app.registerExtension({
         note("Reading the file. A big LoRA can take a few seconds the first time.");
         let sha;
         try {
-          const r = await api.fetchApi(`${BASE}/lora_hash?name=${encodeURIComponent(l.name)}`);
+          const r = await api.fetchApi(`${BASE}/lora_hash?name=${encodeURIComponent(l.name)}`, { timeoutMs: null });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || !d.sha256) throw new Error(d.error || `HTTP ${r.status}`);
           sha = d.sha256;
@@ -4051,7 +4411,7 @@ app.registerExtension({
 
       // presets
       const post = async (path, payload) => {
-        const r = await api.fetchApi(`${BASE}${path}`, {
+        const r = await api.fetchApi(`${BASE}${path}`, { timeoutMs: null,
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload || {}),
         });
@@ -4062,8 +4422,43 @@ app.registerExtension({
 
       // ---- the enhancer, captions and system prompts ----
       let LLM = null;               // model files, llama-server, what is loaded, the prompt library
+      const LYRICS = " lyrics";     // enhAbout while Time lyrics listens
+      const TIMING = "Time lyrics is using the graphics card. Wait for it to finish, or press Stop beside it.";
       let enhBusy = "";             // what the LLM is doing right now
       let enhMsg = "", enhErr = false;
+      let enhAbout = "";            // the reference being described, or the last one, by its label
+      let llmNow = "", llmTimer = null, llmStopping = false;   // what the server says of it
+      const nowText = () => llmStopping ? "Stopping..." : llmNow || enhBusy;
+      const nowLine = () => `<div class="nx-msg nx-now"><span data-llmnow>${esc(nowText())}</span><button class="nx-btn sm" data-llmcancel${llmStopping ? " disabled" : ""}>Stop</button></div>`;
+      const showNow = () => root.querySelectorAll("[data-llmnow]").forEach((el) => { el.textContent = nowText(); });
+      const bindNow = (box) => box.querySelectorAll("[data-llmcancel]").forEach((b) => b.onclick = async (e) => {
+        e.stopPropagation();
+        llmStopping = true;
+        showNow();
+        root.querySelectorAll("[data-llmcancel]").forEach((x) => { x.disabled = true; });
+        try { await post("/llm/cancel", {}); }
+        catch { llmStopping = false; root.querySelectorAll("[data-llmcancel]").forEach((x) => { x.disabled = false; }); showNow(); }
+      });
+      // asks how it is going until it is done, one question at a time
+      const followLLM = () => {
+        clearInterval(llmTimer);
+        llmNow = ""; llmStopping = false;
+        let asking = false;
+        const timer = llmTimer = setInterval(async () => {
+          if (!enhBusy || removed) { clearInterval(timer); return; }
+          if (asking) return;
+          asking = true;
+          try {
+            const r = await api.fetchApi(`${BASE}/llm/now`, { timeoutMs: null });
+            const d = await r.json();
+            if (timer === llmTimer && enhBusy && d.now) {
+              llmNow = `${enhBusy.split(".")[0]} (${d.now})`;
+              showNow();
+            }
+          } catch { /* the next one asks again */ }
+          asking = false;
+        }, 1000);
+      };
       let RMLIB = null;             // RefMod library: name -> {concept, description}
       let confirmSysDel = false;
       const VERSIONS_MAX = 12;
@@ -4075,7 +4470,7 @@ app.registerExtension({
       const setLLM = (k, v) => setPrefs({ llm: { [k]: v } });
       const loadLLM = async () => {
         try {
-          const r = await api.fetchApi(`${BASE}/llm`);
+          const r = await api.fetchApi(`${BASE}/llm`, { timeoutMs: null });
           if (r.ok) LLM = await r.json();
         } catch (e) { console.warn("[Nexus] llm", e); }
         renderEnh();
@@ -4084,7 +4479,7 @@ app.registerExtension({
       const loadRefmodLib = async () => {
         if (!LISTS.refmods_ready) return;
         try {
-          const r = await api.fetchApi("/refmods/library");
+          const r = await api.fetchApi("/refmods/library", { timeoutMs: null });
           const d = await r.json();
           RMLIB = {};
           for (const e of (Array.isArray(d) ? d : [])) RMLIB[e.name] = e;
@@ -4095,8 +4490,10 @@ app.registerExtension({
         : st.mode === "i2v" ? (st.start_image && st.end_image ? "fl2v" : st.end_image ? "l2v" : "i2v") : "t2v";
       const libFor = (k) => (LLM && LLM.prompts && LLM.prompts[k]) || [BUILT_IN];
       const sysName = (k) => { const n = (st.sys_prompts || {})[k]; return n && libFor(k).includes(n) ? n : BUILT_IN; };
-      const llmReady = () => LC().own_server ? !!String(LC().url || "").trim() : !!LC().model;
-      const canVision = () => llmReady() && (LC().own_server || !!LC().mmproj);
+      const svcOf = (C = LC()) => serviceOf(C);
+      const llmReady = () => LC().online ? !!LC()["model_" + svcOf()] && (svcOf() === "other" ? !!LC().service_url : !!LC().api_key_set)
+        : LC().own_server ? !!String(LC().url || "").trim() : !!LC().model;
+      const canVision = () => llmReady() && (LC().online || LC().own_server || !!LC().mmproj);
       const rendering = () => busy() || !!job || jobs.length > 0;
       const rmInfo = (name) => (RMLIB && name ? RMLIB[name] : null);
       const rmText = (d) => {
@@ -4136,11 +4533,13 @@ app.registerExtension({
           <div class="nx-notes">${t.map((x, i) => `<div class="nx-noterow"><b>${esc(x.label)}</b>
             <div class="nx-tawrap nx-notewrap"><textarea data-note="${i}" spellcheck="true" placeholder="${x.describe ? "What it shows. Describe fills this in." : "What it is: a voice, music, sound effects."}"${open[`ta_note_${x.label}`] ? ` style="height:${open[`ta_note_${x.label}`] | 0}px"` : ""}>${esc(x.get() || "")}</textarea>
             <div class="nx-tagrip sm" data-tagrip="${esc(`note_${x.label}`)}" data-noteta="${i}" role="separator" aria-orientation="horizontal" title="Drag to make the box taller or shorter. Double-click to put it back."></div></div>
-            ${x.describe ? `<button class="nx-btn sm" data-describe="${i}"${dis} title="${esc(why || "Have the LLM look at it and describe it")}">Describe</button>` : ""}</div>`).join("")}</div>
+            ${x.describe ? `<button class="nx-btn sm" data-describe="${i}"${dis} title="${esc(why || "Have the LLM look at it and describe it")}">Describe</button>` : ""}</div>${enhBusy && enhAbout === x.label ? nowLine()
+              : !enhBusy && enhErr && enhAbout === x.label ? `<div class="nx-msg err">${esc(enhMsg)}</div>` : ""}`).join("")}</div>
           ${can.length > 1 ? `<button class="nx-btn sm" data-describeall style="align-self:flex-start"${dis} title="${esc(why || "Describe every picture and video that has no note yet")}">Describe all without a note</button>` : ""}`;
       };
       const bindNotes = () => {
         const t = noteTargets();
+        bindNow(refsBox);
         refsBox.querySelectorAll("[data-note]").forEach((el) => {
           el.addEventListener("keydown", (e) => e.stopPropagation());
           el.addEventListener("input", () => { const x = t[+el.dataset.note]; if (x) x.set(el.value); });
@@ -4162,12 +4561,13 @@ app.registerExtension({
           promptTa.value = st.user_prompt;
         });
       };
-      const LOAD_NOTE = " The first time loads the LLM, which can take a minute.";
+      const loadNote = () => LC().online || LC().own_server ? "" : " The first time loads the LLM, which can take a minute.";
       const runDescribe = async (targets) => {
         if (enhBusy || rendering()) return false;
         for (const t of targets) {
-          enhBusy = `Describing ${t.label === "First" || t.label === "Last" ? `the ${t.label.toLowerCase()} frame` : t.label}.${LOAD_NOTE}`;
-          enhErr = false; renderEnh(); renderRefs();
+          enhBusy = `Describing ${t.label === "First" || t.label === "Last" ? `the ${t.label.toLowerCase()} frame` : t.label}.${loadNote()}`;
+          enhAbout = t.label;
+          enhErr = false; followLLM(); renderEnh(); renderRefs();
           try {
             const original = t.get();
             await flushPrefs();
@@ -4179,7 +4579,8 @@ app.registerExtension({
             current.set(d.text || "");
             if (d.running && LLM) LLM.running = d.running;
           } catch (e) {
-            enhBusy = ""; enhMsg = `${t.label} not described: ${e.message}`; enhErr = true;
+            const stopped = e.message === "Stopped.";
+            enhBusy = ""; enhMsg = stopped ? e.message : `${t.label} not described: ${e.message}`; enhErr = !stopped;
             renderEnh(); renderRefs(); return false;
           }
         }
@@ -4194,7 +4595,7 @@ app.registerExtension({
           const miss = noteTargets().filter((t) => t.describe && !(t.get() || "").trim());
           if (miss.length && !(await runDescribe(miss))) return;
         }
-        enhBusy = `Writing the prompt.${LOAD_NOTE}`; enhErr = false; renderEnh();
+        enhBusy = `Writing the prompt.${loadNote()}`; enhErr = false; enhAbout = ""; followLLM(); renderEnh();
         try {
           await flushPrefs();
           const d = await post("/enhance", { state: st, refmods: refmodInfo() });
@@ -4203,7 +4604,8 @@ app.registerExtension({
           if (d.running && LLM) LLM.running = d.running;
           enhMsg = `Written with the ${d.prompt_name === BUILT_IN ? "built-in" : `"${d.prompt_name}"`} ${KIND_LABEL[d.kind] || ""} system prompt. It is what gets rendered now.`;
           enhErr = false;
-        } catch (e) { enhMsg = e.message; enhErr = true; }
+          if (d.warning) { enhMsg = d.warning; enhErr = true; }
+        } catch (e) { enhMsg = e.message; enhErr = e.message !== "Stopped."; }
         enhBusy = ""; renderEnh(); if (open.enhancer) renderRail();
       };
       const setVersion = (i) => {
@@ -4256,8 +4658,9 @@ app.registerExtension({
             <div class="nx-seg">${[["0", "Yours"], ["1", "Enhanced"]].map(([v, l]) =>
               `<button data-usee="${v}" class="${(st.use_enhanced && has ? "1" : "0") === v ? "on" : ""}"${v === "1" && !has ? " disabled" : ""}>${l}</button>`).join("")}</div>
           </div>
-          ${enhBusy || enhMsg ? `<div class="nx-msg${enhErr && !enhBusy ? " err" : ""}">${esc(enhBusy || enhMsg)}</div>` : ""}`;
+          ${enhBusy ? nowLine() : enhMsg ? `<div class="nx-msg${enhErr ? " err" : ""}">${esc(enhMsg)}</div>` : ""}`;
         enhRedraw = false;
+        bindNow(enhBox);
         bindEnh();
         if (typing) {
           const ta = enhBox.querySelector("[data-enhta]");
@@ -4305,7 +4708,7 @@ app.registerExtension({
         const name = sysName(kind);
         let text = "", readError = "";
         try {
-          const r = await api.fetchApi(`${BASE}/prompts/text?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`);
+          const r = await api.fetchApi(`${BASE}/prompts/text?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`, { timeoutMs: null });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || typeof d.text !== "string") throw new Error(d.error || `HTTP ${r.status}`);
           text = d.text;
@@ -4391,19 +4794,56 @@ app.registerExtension({
             `<button data-lgl="${v}" class="${m === v ? "on" : ""}">${l}</button>`).join("")}</div>
           ${m === "num" ? `<input class="nx-in num" type="number" data-ln="gpu_layers" value="${esc(LC().gpu_layers)}" min="0" max="999" step="1" aria-label="GPU layers"/>` : ""}</div>`;
       };
+      // The models of the service picked, once Find models has asked for them.
+      let svcModels = { key: "", list: [], msg: "", busy: false };
+      const svcKey = () => serviceKey(LC());
+      const onlineBody = (C) => {
+        const id = svcOf(C), S = SERVICES[id], mk = "model_" + id;
+        const found = svcModels.key === svcKey() ? svcModels : { list: [], msg: "" };
+        const pick = found.list.find((m) => m.id === C[mk]);
+        return `
+            <div class="nx-field"><span class="nx-lbl">Service</span>
+              <select class="nx-sel" data-lf="service">${Object.entries(SERVICES).map(([v, s]) => `<option value="${v}"${v === id ? " selected" : ""}>${s.name}</option>`).join("")}</select></div>
+            <span class="nx-note">${S.note}</span>
+            ${id === "other" ? `<div class="nx-field" title="${LLM_TIPS.service_url}"><span class="nx-lbl">Service address</span>
+              <input class="nx-in" data-lf="service_url" value="${esc(C.service_url || "")}" placeholder="https://api.example.com/v1" spellcheck="false"/></div>` : ""}
+            <div class="nx-field" title="${LLM_TIPS.service_key}"><span class="nx-lbl">API key</span>
+              <div class="nx-row"><input class="nx-in" type="password" data-lkey autocomplete="new-password" spellcheck="false" placeholder="${C.api_key_set ? "Saved. Type a new one to replace it" : S.keys ? `From ${S.keys}` : "The service's API key"}"/>
+              ${C.api_key_set ? `<button class="nx-btn sm" data-lkeydel>Remove</button>` : ""}</div></div>
+            <div class="nx-field" title="${LLM_TIPS.service_model}"><span class="nx-lbl">Model name</span>
+              <div class="nx-row"><input class="nx-in" data-lf="${mk}" list="nx-svc-models" value="${esc(C[mk] || "")}" placeholder="Press Find models, then pick or type" spellcheck="false"/>
+              <button class="nx-btn sm" data-svcmodels${svcModels.busy ? " disabled" : ""}>${svcModels.busy ? "Looking…" : "Find models"}</button></div>
+              <datalist id="nx-svc-models">${found.list.map((m) => `<option value="${esc(m.id)}"${m.note ? ` label="${esc(m.note)}"` : ""}></option>`).join("")}</datalist></div>
+            ${pick?.note ? `<span class="nx-note" data-svcpick>${pickNote(pick)}</span>` : ""}
+            ${mixNote(C) ? `<span class="nx-note" data-svcmix>${mixNote(C)}</span>` : ""}
+            ${found.msg ? `<span class="nx-note" data-svcmsg>${esc(found.msg)}</span>` : ""}
+            <div class="nx-field" title="${LLM_TIPS.service_longest}"><span class="nx-lbl">Longest answer (tokens)</span>
+              <input class="nx-in num" type="number" data-ln="online_max_tokens" value="${esc(C.online_max_tokens ?? "")}" min="256" max="131072" step="256" placeholder="Auto"/></div>
+            <span class="nx-note">${SENT_NOTE}</span>`;
+      };
       const enhBody = () => {
         const L = LLM || {};
         const C = LC();
-        const own = !!C.own_server;
+        const away = !!C.online, own = !away && !!C.own_server;
         const run = L.running;
         const models = L.models || [], projs = L.mmproj || [];
         return `
-          <div class="nx-seg full">${[["0", "Nexus runs llama-server"], ["1", "My own server"]].map(([v, l]) =>
-            `<button data-llmown="${v}" class="${(own ? "1" : "0") === v ? "on" : ""}">${l}</button>`).join("")}</div>
-          ${own ? `
-            <div class="nx-field" title="Any server that speaks the OpenAI chat API: llama-server, LM Studio, koboldcpp."><span class="nx-lbl">Server address</span>
+          <div class="nx-seg full">${LLM_SOURCES.map(([v, l]) =>
+            `<button data-llmown="${v}" class="${sourceOf(C) === v ? "on" : ""}">${l}</button>`).join("")}</div>
+          ${away ? onlineBody(C) : own ? `
+            <div class="nx-field" title="${LLM_TIPS.url}"><span class="nx-lbl">Server address</span>
               <input class="nx-in" data-lf="url" value="${esc(C.url || "")}" placeholder="http://127.0.0.1:8080" spellcheck="false"/></div>
-            <span class="nx-note">Nexus can't stop your server, so it keeps its memory during renders. To describe pictures, load a vision model there with its mmproj.</span>`
+            <div class="nx-field" title="${LLM_TIPS.key}"><span class="nx-lbl">API key</span>
+              <div class="nx-row"><input class="nx-in" type="password" data-lkey autocomplete="new-password" spellcheck="false" placeholder="${C.api_key_set ? "Saved. Type a new one to replace it" : "Only if your server asks for one"}"/>
+              ${C.api_key_set ? `<button class="nx-btn sm" data-lkeydel>Remove</button>` : ""}</div></div>
+            <div class="nx-field" title="${LLM_TIPS.own_model}"><span class="nx-lbl">Model name</span>
+              <input class="nx-in" data-lf="own_model" value="${esc(C.own_model || "")}" placeholder="Only if your server has several" spellcheck="false"/></div>
+            <div class="nx-field" title="${LLM_TIPS.longest}"><span class="nx-lbl">Longest answer (tokens)</span>
+              <input class="nx-in num" type="number" data-ln="max_tokens" value="${esc(C.max_tokens ?? "")}" min="256" max="131072" step="256" placeholder="Auto"/></div>
+            ${sw('data-lpt="own_unload"', C.own_unload !== false, "Unload Basalt before renders", C.own_unload !== false
+              ? "Basalt drops its model before a render and loads it again when it's next needed"
+              : "Off: it stays loaded, for Basalt on another card or computer")}
+            <span class="nx-note">${OWN_NOTE}</span>`
           : `
             ${L.exe ? "" : exeField(L)}
             <div class="nx-field"><span class="nx-lbl">Enhancer model</span>
@@ -4415,25 +4855,33 @@ app.registerExtension({
             ${more("enhancer", `${L.exe ? exeField(L) : ""}
             ${numField("Context size", 'data-ln="ctx"', C.ctx, 1024, 2048, 131072, "How much text the LLM holds at once. 8192 fits every built-in system prompt with room for the answer; more uses more memory.")}
             ${gplField()}
-            <div class="nx-field" title="More llama-server flags, typed as on a command line, added to the end of its start line. One of yours that sets context size, GPU layers or thinking replaces the setting above. The model, vision file, host, port and API key are set by Nexus and refused here. Changing them restarts the LLM on the next use."><span class="nx-lbl">Extra flags</span>
+            <div class="nx-field" title="More llama-server flags, typed as on a command line, added to the end of its start line. One of yours that sets context size, GPU layers or thinking replaces the setting above. Only flags for speed, memory and sampling are allowed. Changing them restarts the LLM on the next use."><span class="nx-lbl">Extra flags</span>
               <input class="nx-in" data-lflags spellcheck="false" placeholder="e.g. -fa on -t 6" value="${esc(C.flags || "")}"/></div>
             ${sw('data-lpt="free_comfy"', C.free_comfy !== false, "Make room first", C.free_comfy !== false
               ? "ComfyUI's models are unloaded before the LLM loads. The next render loads them again."
               : "Off: the LLM loads beside whatever ComfyUI has loaded")}`)}`}
+          ${sw('data-lpt="thinking"', C.thinking === true, "Thinking", away ? (C.thinking === true
+            ? "The LLM thinks hard before Enhance and every Story step. Slower, and it costs more."
+            : "Off: it's asked to think as little as it can. Some online models always think a bit.") : C.thinking === true
+            ? "The LLM thinks before Enhance and every Story step. Slower, and it uses more memory."
+            : "Off: it answers straight away, which is faster")}
           ${sw('data-lt="llm_auto_describe"', st.llm_auto_describe !== false, "Describe before enhancing", st.llm_auto_describe !== false
             ? "Pictures and videos without a note are described first"
             : "Off: only the notes already written are used")}
           <div class="nx-row" style="align-items:center">
-            <span class="nx-note" style="flex:1">${run ? `Loaded: ${esc(leaf(run.model))}${run.mmproj ? " with vision" : ""}. It stops by itself before each render.` : own ? "" : "Not loaded."}</span>
+            <span class="nx-note" style="flex:1">${run ? `Loaded: ${esc(leaf(run.model))}${run.mmproj ? " with vision" : ""}. It stops by itself before each render.` : own || away ? "" : "Not loaded."}</span>
             ${run ? `<button class="nx-btn sm" data-llmstop>Unload</button>` : ""}
             <button class="nx-btn sm" data-llmrefresh title="Look again for models and llama-server">Refresh</button>
           </div>
-          <span class="nx-note">This setup is kept on this computer and shared by every Nexus node. Workflows and presets never carry it.</span>`;
+          <span class="nx-note">This setup is kept on this computer and shared by every Nexus and Story node. Workflows and presets never carry it.</span>`;
       };
       const bindLLM = () => {
         const $$ = (sel) => scope.querySelectorAll(sel);
         $$("[data-llmown]").forEach((b) => b.onclick = (e) => {
-          e.stopPropagation(); setLLM("own_server", b.dataset.llmown === "1"); renderRail(); renderEnh(); renderRefs();
+          e.stopPropagation();
+          const v = b.dataset.llmown;
+          setPrefs({ llm: sourcePatch(v) });
+          renderRail(); renderEnh(); renderRefs();
         });
         $$("[data-lf]").forEach((el) => {
           stop(el);
@@ -4449,12 +4897,40 @@ app.registerExtension({
             }
           };
         });
+        scope.querySelector("[data-svcmodels]")?.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const key = svcKey();
+          svcModels = { key, list: [], msg: "", busy: true };
+          renderRail();
+          try {
+            await flushPrefs();      // it asks the service that is saved
+            svcModels = await findModels(key);
+          } catch (err) { svcModels = { key, list: [], msg: err.message, busy: false }; }
+          if (!removed) renderRail();
+        });
+        // the key goes straight to the server and is never kept in the page
+        const saveKey = async (key) => {
+          try {
+            await flushPrefs();      // it is saved for the address set now
+            const p = await post("/prefs", { llm: { api_key: key } });
+            PREFS = mergePrefs(PREFS, { llm: { api_key_set: !!p?.llm?.api_key_set } });
+            errorText = "";
+            tellPrefs();
+          } catch (err) { errorText = err.message; }
+          renderRail(); renderStrip();
+        };
+        $$("[data-lkey]").forEach((el) => {
+          stop(el);
+          el.addEventListener("keydown", (e) => e.stopPropagation());
+          el.onchange = () => { const v = el.value.trim(); if (v) saveKey(v); };
+        });
+        $$("[data-lkeydel]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); saveKey(""); });
         $$("[data-lflags]").forEach((el) => {
           stop(el);
           el.addEventListener("keydown", (e) => e.stopPropagation());
           el.onchange = () => {
             setLLM("flags", el.value.trim());
-            errorText = flagProblem(el.value);
+            errorText = flagProblem(el.value, LLM?.flags_ok);
             renderStrip();
           };
         });
@@ -4463,7 +4939,8 @@ app.registerExtension({
           el.addEventListener("keydown", (e) => e.stopPropagation());
           el.onchange = () => {
             const k = el.dataset.ln, v = parseInt(el.value, 10);
-            const lim = k === "ctx" ? [2048, 131072] : [0, 999];
+            const lim = k === "ctx" ? [2048, 131072] : k === "max_tokens" || k === "online_max_tokens" ? [256, 131072] : [0, 999];
+            if ((k === "max_tokens" || k === "online_max_tokens") && el.value === "") { setLLM(k, null); renderRail(); return; }
             if (stepping) {
               // Commit this preference once instead of scheduling a POST per tick.
               stepping.pref = { key: k, value: Math.min(lim[1], Math.max(lim[0], v)) };
@@ -4559,10 +5036,12 @@ app.registerExtension({
         out.chain_folder = cleanFolder(out.chain_folder, "h3_context");
         out.up_output = cleanFolder(out.up_output);
         out.source_type = oneOf(out.source_type, SPEC.sources, d.source_type);
-        out.sampler_name = oneOf(out.sampler_name, SPEC.samplers, d.sampler_name);
-        out.scheduler = oneOf(out.scheduler, SPEC.schedulers, d.scheduler);
+        // one this ComfyUI doesn't have stays picked, and the panel says so:
+        // changing it quietly would change the picture
+        for (const k of ["sampler_name", "scheduler"]) if (typeof out[k] !== "string" || !out[k].trim()) out[k] = d[k];
         out.seed_control = oneOf(out.seed_control, ["randomize", "increment", "fixed"], d.seed_control);
-        out.ref_image_size = oneOf(out.ref_image_size, ["match", "max"], d.ref_image_size);
+        out.ref_image_size = oneOf(out.ref_image_size, ["match", "size", "max"], d.ref_image_size);
+        out.ref_image_px = refPx(out.ref_image_px, d.ref_image_px);
         out.aspect_lock = oneOf(out.aspect_lock, ["", ...RATIOS], "");
         out.auto_upscale = oneOf(out.auto_upscale, ["off", "approve", "all"], d.auto_upscale);
         out.scale = oneOf(out.scale, U.scales, d.scale);
@@ -4588,6 +5067,8 @@ app.registerExtension({
         out.dense_after = num(out.dense_after, d.dense_after, 0, 120, true);
         out.lr_start_noise = num(out.lr_start_noise, d.lr_start_noise, ...(LRL("lr_start_noise") || [5, 100]));
         out.lr_refine_steps = num(out.lr_refine_steps, d.lr_refine_steps, ...(LRL("lr_refine_steps") || [1, 20]), true);
+        out.live_preview = out.live_preview === true;
+        out.lr_crf = num(out.lr_crf, d.lr_crf, ...(LRL("lr_crf") || [0, 51]), true);
         out.custom_scale = num(out.custom_scale, d.custom_scale, ...(U.custom || [null, null]));
         out.start_noise = num(out.start_noise, d.start_noise, ...range("start_noise"));
         out.upscale_steps = num(out.upscale_steps, d.upscale_steps, ...range("upscale_steps"), true);
@@ -4636,7 +5117,7 @@ app.registerExtension({
         return out;
       };
       const loadPresets = async () => {
-        try { const r = await api.fetchApi(`${BASE}/presets`); presets = await r.json(); }
+        try { const r = await api.fetchApi(`${BASE}/presets`, { timeoutMs: null }); presets = await r.json(); }
         catch (e) { console.warn("[Nexus] presets", e); presets = []; }
         if (!Array.isArray(presets)) presets = [];
       };
@@ -4896,7 +5377,7 @@ app.registerExtension({
           if (job !== request) return;
           if (q?.id) {
             const targeted = async (url, body) => {
-              const r = await api.fetchApi(url, { method: "POST", headers: { "Content-Type": "application/json" },
+              const r = await api.fetchApi(url, { timeoutMs: null, method: "POST", headers: { "Content-Type": "application/json" },
                                                   body: JSON.stringify(body) });
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
             };
@@ -4918,14 +5399,14 @@ app.registerExtension({
       };
       const startRun = (d) => {
         myPrompt = d.prompt_id || myPrompt || lastStarted;
-        running = true; errorText = ""; resetStages(); timerStart(); songHooks.progress = 0;
+        running = true; errorText = ""; resetStages(); timerStart(); songHooks.progress = 0; live.reset();
         if ((!job || job.kind === "clip") && Number(st.clip_index) <= 1) stageState.hold = { kind: "done", note: "clip 1" };
         renderHead(); renderStrip(); renderRail(); up.repaint();
       };
       const onError = ({ detail }) => {
         if (!isMine(detail)) return;
         myPrompt = null;
-        chainFailed();
+        chainFailed(); live.hide();
         running = false; timerStop(false);
         for (const k of Object.keys(stageState)) if (stageState[k].kind === "live") stageState[k] = { kind: "fail", note: "stopped" };
         // an error in another node of this panel's prompt (a plugin
@@ -4937,7 +5418,7 @@ app.registerExtension({
       const onInterrupted = ({ detail } = {}) => {
         if (!isMine(detail)) return;
         myPrompt = null;
-        chainFailed(); running = false; timerStop(false); errorText = "Stopped."; renderHead(); renderStrip(); renderRail(); };
+        chainFailed(); live.hide(); running = false; timerStop(false); errorText = "Stopped."; renderHead(); renderStrip(); renderRail(); };
       const onProgress = ({ detail }) => {
         if (!running || !mine(detail) || (detail.prompt_id && !isMine(detail))) return;
         // the step count belongs to whichever sampler is running: the clip's
@@ -5099,7 +5580,7 @@ app.registerExtension({
             if (typeof o.io_id === "string" && o.io_id) ioId = o.io_id;
             const ex = o.execState;
             if (ex && typeof ex === "object") st = sanitize(ex);
-            chain.sure = null; chain.msg = "";
+            chain.sure = chain.sureUp = null; chain.msg = "";
             if (o.uiState?.open) open = { ...open, ...o.uiState.open };
             if (o.uiState?.lastClip) lastClip = cleanLastClip(o.uiState.lastClip);
             if (o.uiState?.lastUp) lastUp = cleanLastUp(o.uiState.lastUp);
@@ -5175,7 +5656,7 @@ app.registerExtension({
       node.onRemoved = function () {
         handOver();
         try { saveView(); songAudio.pause(); } catch { /* the strip was never set up */ }
-        removed = true;
+        removed = true; live.hide(); closeMenu?.();
         if (registered) { HANDLERS.delete(registered); registered = null; }
         clearInterval(tTick); tTick = null;
         clearInterval(vueTick);
@@ -5196,8 +5677,8 @@ app.registerExtension({
         if (root.classList.contains("nx-fill")) unfill();
         window.removeEventListener("focus", lookAgain);
         document.removeEventListener("visibilitychange", onVisible);
-        songAudio.pause(); songAudio.removeAttribute("src"); songSize.disconnect();
-        low.destroy(); up.destroy(); story.destroy(); clearTimeout(storyWait);
+        songAudio.pause(); songAudio.removeAttribute("src"); songSize.disconnect(); roomSize.disconnect();
+        low.destroy(); up.destroy(); lyrics.destroy(); story.destroy(); clearTimeout(storyWait);
         if (_removed) _removed.apply(this, arguments);
       };
 

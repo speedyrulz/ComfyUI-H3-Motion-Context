@@ -26,13 +26,13 @@ movie: a movie that is one frame off has every later shot out of time.
 import logging
 import os
 import re
-import tempfile
 
 from . import mv_render
 from . import nexus_registry as reg
 from . import nexus_song as tracks
 from . import nexus_view as view
 from . import upscale_plan as plan_of
+from . import work_dirs
 
 log = logging.getLogger("h3_motion_context")
 
@@ -275,8 +275,7 @@ def build(plan_id, upscaled=False, send=mv_render._quiet):
     os.makedirs(folder, exist_ok=True)
     send(stage="movie", state="live", note="Checking the clips", fraction=0.0)
     # beside the movie, so the links never cross a disk
-    with view._MOVIE_LOCK, tempfile.TemporaryDirectory(
-            prefix=".movie_", dir=folder, ignore_cleanup_errors=True) as work:
+    with view._MOVIE_LOCK, work_dirs.folder(folder, ".movie_") as work:
         # read first: whoever holds both locks takes the project's before the
         # view's (mv_farm.py has the whole order)
         progress = mv_project.load_progress(plan_id)
