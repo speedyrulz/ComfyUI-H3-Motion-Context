@@ -21,6 +21,9 @@ it shares with the clip before it.
                overlap_frames of clip N get exactly the noise the last
                overlap_frames of clip N-1 got, so both upscales draw
                nearly the same detail in the frames the join fades across.
+    memory     a step that runs out of graphics memory is done again with
+               smaller tiles, and the clip goes on with those. The steps
+               before it stay as they are.
     audio      carried through untouched. The refine does not re-sample
                sound.
     pinned     for every clip after the first, the caller adds the
@@ -51,12 +54,14 @@ import comfy.samplers
 import comfy.utils
 import latent_preview
 
+from . import vram
 from .chain_noise import ChainNoise
 from .tile_plan import (  # noqa: F401  (TOKEN_CEILING is re-exported)
     TOKEN_CEILING,
     keyframe_steps,
     reference_window,
     refine_grid,
+    smaller_refine_grid,
 )
 
 _LOG = logging.getLogger("h3_motion_context")
@@ -237,7 +242,8 @@ def _sample(piece, cond, model, noise, sampler, sigmas, negative, cfg):
 def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
                  chain_seed, clip_index, timeline_start, overlap_steps,
                  token_budget, tile_overlap, min_tile_size, negative=None,
-                 cfg=1.0, held=None, protection=None, reference=None):
+                 cfg=1.0, held=None, protection=None, reference=None,
+                 smaller=None):
     """Re-sample an upscaled clip in jointly stepped tiles. Returns video.
 
     video is [1,C,T,H,W], audio [1,32,2,T]. The audio rides along frozen
@@ -263,6 +269,9 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     reference, when given, is the clip's low-res latent [1,C,T,h,w]. Every
     tile gets the part of it under the tile as a reference video, counted in
     the token budget.
+
+    smaller, when given, is called without arguments each time a step ran out
+    of graphics memory and is about to be done again with smaller tiles.
     """
     prefix = "h3_motion_context: chain upscale"
     if video.shape[0] != 1:
@@ -291,9 +300,10 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
                 "%s: the low-res clip is shaped %s, this clip %s. They have "
                 "to match apart from size." % (prefix, tuple(reference.shape),
                                                tuple(video.shape)))
+    low_size = None if reference is None else tuple(reference.shape[3:])
     got, tokens = refine_grid(
         (h, w), t, pinned_steps, tile_overlap, token_budget, min_tile_size,
-        None if reference is None else tuple(reference.shape[3:]))
+        low_size)
     dev = video.device
 
     def build(got):
@@ -359,6 +369,7 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     frozen = torch.zeros((1, 32, 2, int(audio.shape[-1])),
                          device=audio.device, dtype=audio.dtype)
     zero = _NoNoise(chain.seed)
+    using = []      # the protection's model for the tile being sampled
 
     def one_step(step, x, tiles):
         """x after one step: every tile sampled, then merged."""
@@ -382,6 +393,7 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
             tile_model = model
             if guard is not None:
                 tile_model, mv = guard.tile(model, mv, step, r0, c0, tr, tc)
+                using[:] = [tile_model]
             piece = {
                 "samples": comfy.nested_tensor.NestedTensor((xt, audio)),
                 "noise_mask": comfy.nested_tensor.NestedTensor((mv, frozen)),
@@ -405,7 +417,40 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
         return done
 
     for step in range(len(sigmas) - 1):
-        x = one_step(step, x, tiles)
+        done = None
+        while done is None:
+            try:
+                done = one_step(step, x, tiles)
+                continue
+            except Exception as error:
+                if not vram.out_of_memory(error):
+                    raise
+                lower = smaller_refine_grid(
+                    (h, w), t, pinned_steps, tile_overlap, tokens,
+                    min_tile_size, low_size)
+                if lower is None:
+                    raise
+                vram.forget_frames(error)
+            # outside the except block, so nothing holds the failed step's
+            # tensors any more. Every step starts from one whole picture, so
+            # only this one is done again. The next clip tries the chosen
+            # budget first
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            _LOG.warning(
+                "%s: step %d of %d ran out of graphics memory with tiles of "
+                "%dx%dpx (%d tokens). The clip goes on from that step with "
+                "tiles of %dx%dpx (%d tokens); no setting has to change.",
+                prefix, step + 1, steps, got[2], got[3], tokens,
+                lower[0][2], lower[0][3], lower[1])
+            if smaller is not None:
+                smaller()
+            vram.after_out_of_memory()
+            # only now: a model copy dropped while it is loaded leaves its
+            # weights on the card for good
+            using.clear()
+            got, tokens = lower
+            tiles = build(got)
+        x = done
 
     # H3MC-HOOK: the real held steps go back into the output, so nothing
     # the protection showed the model is left in the saved clip.
@@ -416,6 +461,5 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
         # throws the copy away, and a copy dropped while loaded leaves its
         # weights on the card for good. In Nexus on 24 and 32 GB the RAM
         # copy stays, and with the clean-up switched off all of it does
-        from .vram import let_go
-        let_go(model)
+        vram.let_go(model)
     return x

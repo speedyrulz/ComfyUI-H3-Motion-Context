@@ -1972,8 +1972,11 @@ class MiniMaxH3ChainUpscale:
                     "step": 1024,
                     "tooltip": "Advanced. How much the refine works on at "
                                "once. Higher means fewer, bigger tiles and "
-                               "more VRAM. Above about %d INT8 models "
-                               "crash." % TOKEN_CEILING}),
+                               "more VRAM. If the card runs out of memory "
+                               "the refine goes on with smaller tiles by "
+                               "itself; lowering this only saves the failed "
+                               "tries, and redoes finished clips. Above "
+                               "about %d INT8 models crash." % TOKEN_CEILING}),
                 "tile_overlap": ("INT", {
                     "default": 64, "min": 0, "max": 1024, "step": 32,
                     "tooltip": "Advanced. How much refine tiles overlap, in "
@@ -2478,6 +2481,9 @@ class MiniMaxH3ChainUpscale:
                     seed, index, start, overlap_steps, token_budget,
                     tile_overlap, min_tile_size, held=head,
                     protection=guard,
+                    # starts with "refining": Nexus counts steps by it
+                    smaller=lambda: report("refining with smaller tiles, "
+                                           "graphics memory ran out"),
                     **({"reference": low_video} if by_reference else {}))
                 del guard
                 del cond, head, low_video

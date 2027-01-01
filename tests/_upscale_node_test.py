@@ -10,6 +10,7 @@ Numpy only, no ComfyUI or torch.
     python tests/_upscale_node_test.py
 """
 
+import gc
 import json
 import os
 import shutil
@@ -20,6 +21,7 @@ import tempfile
 import threading
 import time
 import types
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -36,6 +38,7 @@ SMOOTHED = []
 LABELS = []
 SHARPENED = []
 REFERENCES = []
+SMALLER = []       # clips whose refine says it goes on with smaller tiles
 
 try:
     from PIL import Image as PIL_IMAGE
@@ -202,6 +205,8 @@ def install(outdir):
                       (tuple(held.shape), float(held.a.flat[0])),
                       cond[0][0]))
         REFERENCES.append(k.get("reference"))
+        if index in SMALLER:
+            k["smaller"]()
         out = video.a + 0.0
         if held is not None:
             out[:, :, :held.shape[2]] = held.a
@@ -455,6 +460,63 @@ def keep_checks(vram, mm, Model, Loaded, calls):
     print("VRAM: with the clean-up off nothing is unloaded, and only for that run")
 
 
+def out_of_memory_checks(vram, mm, Model, Loaded):
+    """After a memory error the card is cleared even with the clean-up
+    switched off; RAM copies and a second card are left alone."""
+    saved = dict(mm.__dict__)
+    calls = []
+    main, second = Model(True), Model(True)
+    card = type("Device", (), {"type": "cuda", "index": 1})()
+    mm.current_loaded_models = [Loaded(main), Loaded(second)]
+    mm.current_loaded_models[1].device = card
+    mm.get_torch_device = lambda: "cuda"
+    mm.free_memory = lambda need, dev, keep_loaded=(): calls.append(
+        ("free", need, dev, [e.model for e in keep_loaded]))
+    mm.soft_empty_cache = lambda: calls.append(("empty",))
+    try:
+        with vram.main_card_kept(True), patch.object(
+                vram, "between_steps", lambda why: calls.append(("between",))):
+            vram.after_out_of_memory()
+        assert calls == [("between",), ("free", vram.FREE_ALL, "cuda", [main]),
+                         ("empty",)], calls
+        assert main.vram_freed and not second.vram_freed
+
+        # both ways PyTorch says it, and an older ComfyUI
+        class Full(Exception):
+            pass
+        mm.OOM_EXCEPTION = Full
+        assert vram.out_of_memory(Full()) and not vram.out_of_memory(KeyError())
+        mm.is_oom = lambda error: isinstance(error, (Full, KeyError))
+        assert vram.out_of_memory(KeyError())
+    finally:
+        for k in list(mm.__dict__):
+            if k not in saved:
+                delattr(mm, k)
+        mm.__dict__.update(saved)
+
+    def deep():
+        big = Model(False)
+        alive.append(weakref.ref(big))
+        raise ValueError("inner")
+
+    def outer():
+        big = Model(False)
+        alive.append(weakref.ref(big))
+        try:
+            deep()
+        except ValueError as error:
+            raise KeyError("outer") from error
+    alive = []
+    try:
+        outer()
+    except KeyError as error:
+        vram.forget_frames(error)
+        gc.collect()
+        assert [ref() for ref in alive] == [None, None], alive
+        assert error.__traceback__ is not None, "still says where"
+    print("VRAM: a memory error clears the main card whatever the setting")
+
+
 def vram_checks():
     """Dynamic VRAM models give up only the graphics card and keep their RAM
     copy; every other model is unloaded fully, as before; a ComfyUI without
@@ -671,6 +733,7 @@ def vram_checks():
         assert calls[0] == ("clones", dyn, False) and calls[-1] == ("empty",), calls
         vram.unload_now(None)
         keep_checks(vram, mm, Model, Loaded, calls)
+        out_of_memory_checks(vram, mm, Model, Loaded)
 
         class Inner:
             pass
@@ -900,6 +963,40 @@ def kept_until_it_can_run_checks(up, run):
     assert files() == before
     print("refused settings: the finished upscale stays, and nothing is "
           "upscaled first")
+
+
+def smaller_tiles_checks(up, run):
+    """A refine that went on with smaller tiles makes a finished clip like
+    any other: its record holds the budget that was asked for."""
+    root = os.path.join(fresh_output(), "h3_chain_upscale", "h3_context")
+    make_chain(up.folder_paths.get_output_directory(), 3)
+    said = []
+    SMALLER.append(2)
+    try:
+        with patch.object(up, "_report",
+                          lambda node, clip, clips, stage: said.append(
+                              (clip, stage))):
+            run(1)
+            run(2)
+    finally:
+        SMALLER.clear()
+    notes = [x for x in said if "smaller tiles" in x[1]]
+    assert len(notes) == 1 and notes[0][0] == 2 \
+        and notes[0][1].startswith("refining"), said
+    one, two = (up.plan.read_json(os.path.join(
+        root, "clip_%05d" % i, "manifest.json")) for i in (1, 2))
+    assert two["settings"]["token_budget"] == 70000, two["settings"]
+    assert set(two) == set(one), "nothing else is written down"
+    CALLS.clear()
+    run(2)
+    assert not kinds("refine") and not kinds("decode"), "it is finished"
+    run(3)
+    assert [c[1] for c in kinds("refine")] == [3] and kinds("refine")[0][6]
+    out = run(1, make_movie=True)
+    assert os.path.isfile(out["result"][0])
+    st = up.chain_status("h3_context")
+    assert st["done"] == [1, 2, 3] and st["movie_state"] == "current", st
+    print("smaller tiles: the clip stays finished, the chain and movie go on")
 
 
 def linked_output_checks(up, run):
@@ -1915,6 +2012,7 @@ def main():
     print("LoRAs: a Nexus model already carrying the clip's LoRAs is not re-patched")
     vram_checks()
     for checks in (stopped_decode_checks, kept_until_it_can_run_checks,
+                   smaller_tiles_checks,
                    linked_output_checks, same_name_checks, copy_checks):
         checks(up, run)
     print("upscale node test passed")
