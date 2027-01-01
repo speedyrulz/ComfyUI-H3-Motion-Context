@@ -1386,9 +1386,10 @@ run finds it and makes the clip again.
 
 ### Settings
 
-The defaults are a good start: 63% start noise, 4 steps and CRF 14. Lower
-`token_budget` if the refine runs out of VRAM, and never set it above about
-74,900 with an INT8 model: that crashes.
+The defaults are a good start: 63% start noise, 4 steps and CRF 14. If the
+refine runs out of VRAM, it carries on by itself with smaller tiles, from the
+step it had reached. Never set `token_budget` above about 74,900 with an INT8
+model: that crashes.
 
 Changing any setting that alters the picture redoes the clips it
 affects. Changing only a Video setting re-encodes without upscaling
@@ -1456,7 +1457,10 @@ again.
   in one queue](#make-and-upscale-in-one-queue) and [Geiru drop](#geiru-drop)
   above.
 - `token_budget`, `tile_overlap`, `min_tile_size`, `blend_curve`:
-  advanced. Lower `token_budget` if the refine runs out of VRAM. Above
+  advanced. When the refine runs out of VRAM it goes on with smaller tiles by
+  itself, and the clip counts as finished like any other; the ComfyUI log
+  says which tiles it used. Each clip tries `token_budget` first, so lowering
+  it only saves the failed tries, and it redoes finished clips. Above
   about 74,900 the INT8 fast kernels crash. The held frames are part of
   the clip, so every clip uses the same budget as the first.
   `blend_curve` shapes the join fade, and is only used with refine off.
@@ -2649,7 +2653,7 @@ python tests/_mock_harness.py        # the layout checks against a fake stock mo
 python tests/_node_smoke_test.py     # Motion Context, Trim and Save/Load end to end
 python tests/_disk_plan_test.py      # upscale tiling, decode resume and audio fit math
 python tests/_sparse_hold_test.py    # which rows run dense at the join, Sol-Attn, Spark and SLA
-python tests/_reference_torch_test.py # Reference upscale: each tile's part of the low-res clip (needs torch)
+python tests/_reference_torch_test.py # the refine's tiles: Reference mode, retry with smaller tiles (needs torch)
 python tests/_upscale_plan_test.py   # chain upscale: clip state, joined movie and sound
 python tests/_upscale_node_test.py   # chain upscale end to end with fakes
 python tests/_geiru_drop_test.py     # Geiru drop from Motion Context through Trim, Save Latent and the upscale
@@ -2880,7 +2884,7 @@ What each file in the pack does.
 | `tile_plan.py` | Upscale and refine tiling, decode resume and audio fit math. No torch. |
 | `frame_grid.py` | How frames map onto H3's latent steps. No torch. |
 | `sharpen.py` | The sharpening applied to finished frames. No torch. |
-| `vram.py` | Clears the graphics card between steps, by how much memory the card has. No torch. |
+| `vram.py` | Clears the graphics card between steps, by how much memory the card has, and after running out of it. No torch. |
 | `nexus_node.py`, `nexus_pipeline.py` | H3 Motion Context Nexus, and what one run does, step by step. |
 | `nexus_registry.py`, `nexus_models.py`, `nexus_refs.py` | What Nexus knows about H3, its model loading and speed patches, and its references. |
 | `nexus_preview.py` | The live preview: each step's frames, rough or with taeh3, for the panel to loop. |
@@ -2938,7 +2942,7 @@ What each file in the pack does.
 | `tests/_safety_test.py` | What a browser or a shared workflow must not be able to do. |
 | `tests/_work_dirs_test.py` | Working folders: normal permissions, and cleaned up. |
 | `tests/_live_preview_test.py` | The live preview in Nexus. |
-| `tests/_reference_torch_test.py` | The Reference upscale: each tile's part of the low-res clip. Needs torch. |
+| `tests/_reference_torch_test.py` | The refine's tiles: each one's part of the low-res clip in Reference mode, that a normal run's picture stays the same, and the retry with smaller tiles after running out of graphics memory. Needs torch. |
 | `tests/_take_check_test.py` | The check-takes script. |
 
 </details>
