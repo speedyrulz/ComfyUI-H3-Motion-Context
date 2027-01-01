@@ -87,8 +87,10 @@ with tempfile.TemporaryDirectory() as base:
     try:
         # a link inside goes, what it points to stays; a link with the name
         # of a working folder is somebody else's
-        os.symlink(away, os.path.join(old, "link"))
-        os.utime(old, (time.time() - 8 * 86400,) * 2)
+        try:
+            os.symlink(away, os.path.join(old, "link"))
+        finally:        # a refused link counts as a change on Windows
+            os.utime(old, (time.time() - 8 * 86400,) * 2)
         link = os.path.join(root, ".nexus-00000005")
         os.symlink(away, link)
         os.utime(link, (time.time() - 99 * 86400,) * 2,
