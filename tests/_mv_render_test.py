@@ -527,14 +527,29 @@ def stop_checks(w):
         if st["user_prompt"] == "prompt 3":
             raise RuntimeError("out of memory")
     w.before = bang
+    out = w.render()
+    p = J.load_progress(w.id)
+    check("a failing shot is named, and the others are made",
+          out["failed"] == [{"shot": "s3", "text": "out of memory"}]
+          and out["after"] == out["skipped"] == [] and len(out["made"]) == 7
+          and out["notes"] == ["Shot 3 failed: out of memory", "Try again "
+                               "with the same button, or with the button on "
+                               "the shot."]
+          and p["failed"] == {"s3": {"kind": "render",
+                                     "text": "out of memory"}}
+          and p["last_error"] is None and p["running"] is None, (out, p))
+    st = w.status()
+    check("only that one is missing", [k for k in st if st[k] != "done"]
+          == ["s3"] and st["s3"] == "missing", st)
     err = raises(RuntimeError, w.render)
     p = J.load_progress(w.id)
-    check("a failing shot stops the job and is named", err == "out of memory"
+    check("a job in which no shot could be made ends with its error",
+          err == "out of memory" and w.made() == ["prompt 3"]
           and p["last_error"] == {"shot": "s3", "text": "out of memory"}
-          and p["running"] is None, p["last_error"])
-    st = w.status()
-    check("what was finished stays finished", (st["s1"], st["s2"], st["s3"])
-          == ("done", "done", "missing"))
+          and list(p["failed"]) == ["s3"] and p["running"] is None, p)
+    w.before = lambda st, s: None
+    w.project(CUTS, {"geiru_drop": True})
+    w.render(["s1", "s2"])
     seen = []
 
     def stop(st, s):
