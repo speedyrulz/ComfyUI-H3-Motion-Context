@@ -13,10 +13,17 @@ Standard library only.
 import contextlib
 import logging
 import os
+import re
 import shutil
+import stat
+import time
 import uuid
 
 log = logging.getLogger("h3_motion_context")
+
+# Seconds before a folder counts as left behind. Nothing works in one for
+# days, also not another ComfyUI with the same output folder.
+LEFT = 7 * 86400.0
 
 
 def make(parent, prefix):
@@ -45,3 +52,30 @@ def folder(parent, prefix):
         except OSError as e:
             log.warning("Could not remove the working folder %s (%s). It can "
                         "be deleted by hand.", path, e)
+
+
+def sweep(parent, prefix, age=LEFT):
+    """Removes the folders of make() that a crash or a power cut left in
+    `parent`: only real folders with exactly such a name, and only when
+    nothing was put in them for `age` seconds. Links are not followed."""
+    ours = re.compile(re.escape(prefix) + "[0-9a-f]{8}")
+    try:
+        names = [n for n in os.listdir(parent) if ours.fullmatch(n)]
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(parent, name)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) \
+                    or time.time() - st.st_mtime <= age:
+                continue
+            shutil.rmtree(path)     # refuses a Windows junction
+        except FileNotFoundError:
+            continue                # another ComfyUI was faster
+        except OSError as e:
+            log.warning("Could not remove the old working folder %s (%s). It "
+                        "can be deleted by hand.", path, e)
+        else:
+            log.info("Removed the working folder %s, left behind by a run "
+                     "that was cut off.", path)

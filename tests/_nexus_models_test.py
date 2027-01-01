@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import types
+from unittest.mock import patch
 
 _PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
@@ -793,6 +794,11 @@ def hash_checks(R, root):
     check("a missing LoRA gives None", R.lora_sha256("nope.safetensors") is None)
     check("a path outside the loras folder gives None",
           R.lora_sha256("../vae/video.safetensors") is None)
+    fp = sys.modules["folder_paths"]
+    drive = os.path.splitdrive(os.path.abspath(root))[0] + os.sep
+    with patch.object(fp, "get_folder_paths", lambda kind: [drive]):
+        check("a loras folder that is a whole drive works",
+              R.lora_sha256("turbo.safetensors", store) is not None)
 
 
 # ---------------------------------------------------------------------------

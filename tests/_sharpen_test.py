@@ -70,6 +70,17 @@ def main():
     one = S._rcas(big, 0.35)
     check("bands give exactly the one-pass picture",
           (S.rcas(big, 0.35) == one).all())
+    # a band's working arrays have to fit in the CPU's cache, so a tall
+    # frame gets more bands, not taller ones
+    tall, real = [], S._rcas
+    S._rcas = lambda img, a: tall.append(img.shape[0]) or real(img, a)
+    try:
+        huge = rng.integers(0, 256, (2160, 3840, 3), dtype=np.uint8)
+        same = (S.rcas(huge, 0.35) == real(huge, 0.35)).all()
+    finally:
+        S._rcas = real
+    check("a 4K frame is done in low bands, and looks the same",
+          same and max(tall) < 2 * S.MIN_BAND_ROWS + 2, max(tall))
     check("shape and type kept", one.shape == big.shape and one.dtype == np.uint8)
 
     # grain: a lone bright pixel gets half the push. At full strength the

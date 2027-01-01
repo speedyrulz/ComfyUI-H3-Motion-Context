@@ -211,9 +211,8 @@ class StoryLLM:
     _wait_free = 10.0
     make_room = False      # clear ComfyUI's models before the LLM loads
 
-    def __init__(self, think_any=False, on_step=None, check=None, make_room=False):
+    def __init__(self, think_any=False, on_step=None, check=None):
         from . import nexus_llm as llm
-        self.make_room = make_room
         self.on_step = on_step or (lambda step: None)
         self.check = check or (lambda: None)       # raises when the user stopped it
         self._next = ""
@@ -895,11 +894,13 @@ def write(where, data, k, on_step=None, check=None, warm=False):
     job = where.job(data, k)
     if ending:
         job["ending"] = ending
-    loaded = _not_warm()           # left loaded by the last write: the room is made
-    llm = StoryLLM(think_any=job["think"], on_step=step, check=check, make_room=not loaded)
+    llm = StoryLLM(think_any=job["think"], on_step=step, check=check)
     if first:
         preflight(where, llm)
     where.keep(data, k)
+    # from here on this write stops the LLM itself. One left loaded by the last
+    # write keeps its timer when this one is refused above, and the room is made
+    llm.make_room = not _not_warm()
     memo = eng.Memo(llm, _progress(where))
     wrote = False
     try:
@@ -1244,10 +1245,11 @@ def describe(where, key, on_step=None, check=None):
             text = text.replace(was, name)
         if on_step:
             on_step(text)
-    loaded, began, done = _not_warm(), time.time(), False
-    llm = StoryLLM(on_step=step, check=check, make_room=not loaded)
+    began, done = time.time(), False
+    llm = StoryLLM(on_step=step, check=check)
     log.info("[Story] Describing %s with %s.", key, llm.llm.who(llm.cfg, True))
     kept = dict(llm.captions)
+    llm.make_room = not _not_warm()     # as in write()
     try:
         llm.captions.forget(*jpgs)
         text = eng._caption(llm, {}, jpgs, what, labels, where.ui["seed"], eng._BLIND, prompt).strip()

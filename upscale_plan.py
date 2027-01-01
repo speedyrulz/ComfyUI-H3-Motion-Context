@@ -653,6 +653,25 @@ def _array_bytes(value, head):
         return ("unreadable %s" % (value.dtype,)).encode()
 
 
+def video_vae_id(vae):
+    """Stable across reloads. Stock and Sol share a wrapper and can even
+    share a model class. Include the decoder, its normalization and a small
+    sample of each weight, not a copy of the whole VAE."""
+    model = getattr(vae, "first_stage_model", vae)
+    state = model.state_dict() if hasattr(model, "state_dict") else {}
+    return fingerprint({
+        "model": model,
+        "decoder": getattr(model, "decoder", None),
+        "dtype": str(getattr(vae, "vae_dtype", None)),
+        "config": {k: getattr(model, k, None) for k in (
+            "noncausal", "tile_size", "tile_overlap_min", "tokens_chunk_size",
+            "token_overlap", "latents_mean", "latents_std", "pixel_mean",
+            "pixel_std")},
+        "weights": {k: v for k, v in state.items()
+                    if not k.startswith(("encoder.", "quant_conv."))},
+    }, head=256)
+
+
 # ===========================================================================
 # clip state
 # ===========================================================================

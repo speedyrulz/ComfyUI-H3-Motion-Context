@@ -18,10 +18,13 @@ carries it, so opening someone else's workflow cannot make Nexus run a
 program or call an address.
 
 Writes go to a temporary file first and then replace the real one, so a
-crash halfway through a save cannot leave a half-written file behind.
+crash halfway through a save cannot leave a half-written file behind. A file
+that can't be read right now is never saved over, and a damaged one is kept
+beside the new one (presets.json.damaged-20270131-175959).
 """
 
 import json
+import logging
 import os
 import tempfile
 import time
@@ -29,6 +32,8 @@ import uuid
 from datetime import datetime
 
 from . import nexus_online as online
+
+log = logging.getLogger("h3_motion_context")
 
 PRESETS_FILE = "presets.json"
 PREFS_FILE = "prefs.json"
@@ -84,11 +89,49 @@ SESSION_KEYS = frozenset({
 })
 
 
+def _load(path, default, tries=5):
+    """What is saved, or default when there is no file yet. Raises ValueError
+    for a damaged file, and OSError for one that can't be read, after trying
+    a busy one (see _replace) again for a moment. utf-8-sig: Notepad and
+    PowerShell can put a mark at the start of a file they save."""
+    for i in range(tries):
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            break
+        except FileNotFoundError:
+            return default
+        except RecursionError:
+            raise ValueError("%s is damaged." % os.path.basename(path))
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
+    if not isinstance(data, type(default)):
+        raise ValueError("%s is damaged." % os.path.basename(path))
+    return data
+
+
 def _read(path, default):
+    """_load to show or use it: default when it can't be read."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        return _load(path, default)
+    except (OSError, ValueError) as e:
+        log.warning("[Nexus] Could not read %s: %s", os.path.basename(path), e)
+        return default
+
+
+def _read_to_save(path, default):
+    """_load to change it and save it again. One that can't be read raises,
+    because saving would wipe it. A damaged one is put aside first."""
+    try:
+        return _load(path, default)
+    except ValueError:
+        kept = "%s.damaged-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        _replace(path, kept)
+        log.warning("[Nexus] %s was damaged and starts new. The old one is "
+                    "kept as %s.", os.path.basename(path),
+                    os.path.basename(kept))
         return default
 
 
@@ -136,12 +179,15 @@ def strip_session(config):
 # Presets
 # ---------------------------------------------------------------------------
 
-def list_presets(folder):
-    data = _read(os.path.join(folder, PRESETS_FILE), [])
-    if not isinstance(data, list):
-        return []
+def list_presets(folder, read=_read):
+    data = read(os.path.join(folder, PRESETS_FILE), [])
     return [p for p in data
             if isinstance(p, dict) and p.get("id") and p.get("name")]
+
+
+def _to_change(folder):
+    """The presets, to change and save again."""
+    return list_presets(folder, _read_to_save)
 
 
 def _save_all(folder, presets):
@@ -152,7 +198,7 @@ def save_preset(folder, name, config):
     """Save under a name. The same name replaces the old one in place, so
     the list cannot fill up with copies. Returns the saved entry."""
     name = clean_name(name)
-    presets = list_presets(folder)
+    presets = _to_change(folder)
     idx = next((i for i, p in enumerate(presets) if p["name"] == name), None)
     entry = {
         "id": presets[idx]["id"] if idx is not None else uuid.uuid4().hex,
@@ -172,7 +218,7 @@ def rename_preset(folder, preset_id, name):
     """Rename. Refused when another preset already has that name, because
     the second one would then be impossible to tell apart."""
     name = clean_name(name)
-    presets = list_presets(folder)
+    presets = _to_change(folder)
     target = next((p for p in presets if p["id"] == preset_id), None)
     if target is None:
         raise KeyError("No preset with that id.")
@@ -184,7 +230,7 @@ def rename_preset(folder, preset_id, name):
 
 
 def delete_preset(folder, preset_id):
-    presets = list_presets(folder)
+    presets = _to_change(folder)
     kept = [p for p in presets if p["id"] != preset_id]
     if len(kept) != len(presets):
         _save_all(folder, kept)
@@ -194,7 +240,7 @@ def delete_preset(folder, preset_id):
 def reorder_presets(folder, ids):
     """Put presets in the given order. Any the list leaves out keep their
     order at the end, so a stale list from the browser loses nothing."""
-    presets = list_presets(folder)
+    presets = _to_change(folder)
     by_id = {p["id"]: p for p in presets}
     seen, out = set(), []
     for i in ids or []:
@@ -357,11 +403,9 @@ def _server(url):
         return None
 
 
-def _keys(folder):
+def _keys(folder, read=_read):
     """{server: key} of what is saved."""
-    kept = _read(_key_path(folder), {})
-    if not isinstance(kept, dict):
-        return {}
+    kept = read(_key_path(folder), {})
     if kept.get("server"):              # one key, as saved before 1.2.0
         return {str(kept["server"]): str(kept.get("key") or "")}
     kept = kept.get("keys")
@@ -380,7 +424,8 @@ def save_key(folder, url, key, others=()):
     if key.lower().startswith("bearer "):
         key = key[7:].strip()
     keep = {_server(u) for u in others}
-    keys = {k: v for k, v in _keys(folder).items() if k in keep and k != _server(url)}
+    keys = {k: v for k, v in _keys(folder, _read_to_save).items()
+            if k in keep and k != _server(url)}
     if not key:
         if keys:
             _write(_key_path(folder), {"keys": keys})
@@ -429,15 +474,15 @@ def _tell_key(folder, prefs):
     return prefs
 
 
-def load_prefs(folder):
-    return _tell_key(folder, clean_prefs(_read(os.path.join(folder, PREFS_FILE), {})))
+def load_prefs(folder, read=_read):
+    return _tell_key(folder, clean_prefs(read(os.path.join(folder, PREFS_FILE), {})))
 
 
 def save_prefs(folder, data):
     """Save what changed over what is saved. The LLM setup is merged one
     setting at a time, so changing one never clears the others."""
     data = dict(data) if isinstance(data, dict) else {}
-    old = load_prefs(folder)
+    old = load_prefs(folder, _read_to_save)
     key = None
     if isinstance(data.get("llm"), dict):
         key = data["llm"].get("api_key")

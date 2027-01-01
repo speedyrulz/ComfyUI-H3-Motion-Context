@@ -40,7 +40,7 @@ def main():
                 sound="chain audio", codec="H.264", crf=14,
                 encoder_speed="slow", audio_kbps="320", keep_frames=False,
                 gpu_encode=False, make_movie=False, run_upscale=True,
-                token_budget=70000, tile_overlap=64, min_tile_size=256,
+                token_budget=70000, tile_overlap=64, min_tile_size=64,
                 blend_curve="smooth", sampler_name="euler", start_noise=63.0,
                 upscale_steps=4, model="m", conditioning=[["c", {}]],
                 audio_vae="avae", unique_id="7")

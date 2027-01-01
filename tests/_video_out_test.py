@@ -12,6 +12,8 @@ import re
 import sys
 import tempfile
 import types
+from fractions import Fraction
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -284,6 +286,132 @@ def reordered_at(p, fps):
     return shown != sorted(shown)
 
 
+class FullDisk:
+    """A container on a disk that fills up: after `room` packets every write
+    fails, and so does closing, which writes too."""
+
+    def __init__(self, real, room):
+        self.real, self.room = real, room
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def mux(self, packets):
+        self.room -= 1
+        if self.room < 0:
+            raise OSError(28, "No space left on device")
+        self.real.mux(packets)
+
+    def close(self):
+        self.real.close()
+        raise OSError(28, "No space left on device")
+
+
+def full_disk(d, paths, wave):
+    clip = os.path.join(d, "fd_clip.mp4")
+    vo.write_video(paths, wave, RATE, clip, "libx264", 18, "veryfast",
+                   keyframes=[22, 29])
+    out = os.path.join(d, "fd.mp4")
+    real = av.open
+
+    def write():
+        vo.write_video(paths, wave, RATE, out, "libx264", 18, "veryfast")
+
+    def join():
+        vo.join_copies([(clip, 0, None), (clip, 0, None)], wave, RATE, out)
+    for work in (write, join):
+        for room in (35, 10 ** 6):      # partway, and only at the very end
+            def opened(file, mode=None, **kw):
+                c = real(file, mode=mode, **kw)
+                return FullDisk(c, room) if mode == "w" else c
+            with patch.object(av, "open", opened):
+                try:
+                    work()
+                except OSError as e:
+                    assert e.errno == 28, e
+                else:
+                    raise AssertionError("a full disk went unnoticed")
+            left = [n for n in os.listdir(d) if n.startswith("fd.")]
+            assert not left, (work.__name__, room, left)
+    print("full disk: an error, and no unfinished file is left behind")
+
+
+def foreign(p, count, rate, w=W, h=H, codec="libx264", sound=0, pix="yuv420p",
+            tags=(), shade=None):
+    """A video another program made."""
+    with av.open(p, "w") as c:
+        s = c.add_stream(codec, rate=rate)
+        cc = s.codec_context
+        cc.width, cc.height, cc.pix_fmt = w, h, pix
+        if codec == "libx264":
+            cc.options = {"preset": "ultrafast"}
+        for k, v in dict(tags).items():
+            setattr(cc, k, v)
+        a = c.add_stream("pcm_s16le", rate=sound, layout="stereo") \
+            if sound else None
+        for i in range(count):
+            f = av.VideoFrame.from_ndarray(np.full(
+                (h, w, 3), shade or i % 250, np.uint8), format="rgb24")
+            f = f.reformat(format=pix, dst_colorspace=dict(tags).get(
+                "colorspace"))
+            c.mux(s.encode(f))
+        c.mux(s.encode(None))
+        if a:
+            f = av.AudioFrame.from_ndarray(
+                np.zeros((1, sound), np.int16), format="s16", layout="stereo")
+            f.sample_rate = sound
+            c.mux(a.encode(f))
+            c.mux(a.encode(None))
+
+
+def previews(d):
+    src, dst = os.path.join(d, "pv.mp4"), os.path.join(d, "pv_out.mp4")
+    for rate in (Fraction(24000, 1001), Fraction(30000, 1001)):
+        foreign(src, 560, rate)
+        vo._reencode(src, dst, None)
+        with av.open(dst) as c:
+            v = c.streams.video[0]
+            times = [float(f.pts * f.time_base) for f in c.decode(v)]
+        assert len(times) == 560 and abs(
+            times[-1] - times[0] - 559 / rate) < 1e-3, (rate, len(times))
+    print("preview copy: 560 frames at 23.976 and 29.97 fps, at their own "
+          "rate")
+
+    src = os.path.join(d, "pv.mkv")
+    foreign(src, 5, 24, 65, 49, "ffv1", 192000)
+    assert vo._reencode(src, dst, None) == 5
+    p = probe(dst)
+    assert p["size"] == (66, 50) and p["audio"] == "aac", p
+    print("preview copy: an odd size and 192 kHz sound work")
+
+    red, src = (200, 40, 30), os.path.join(d, "pv_red.mp4")
+
+    def colors(p):
+        """A file's color label, and the YUV values of its frames."""
+        with av.open(p) as c:
+            cc = c.streams.video[0].codec_context
+            yuv = next(c.decode(video=0)).to_ndarray()
+            return ((cc.colorspace, cc.color_primaries, cc.color_trc,
+                     cc.color_range), yuv.astype(int))
+    for name, tag in (("BT.709", 1), ("BT.601", 6)):
+        foreign(src, 3, 24, tags={"colorspace": tag, "color_primaries": tag,
+                                  "color_trc": tag, "color_range": 1},
+                shade=red)
+        vo._reencode(src, dst, None)
+        was, got = colors(src), colors(dst)
+        assert got[0] == was[0] == (tag, tag, tag, 1), (name, got[0])
+        assert abs(got[1] - was[1]).max() <= 3, name
+    print("preview copy: keeps the source's color label, so the colors stay")
+    # RGB video is turned into YUV, which its own label doesn't fit
+    src = os.path.join(d, "pv_rgb.mkv")
+    foreign(src, 3, 24, codec="ffv1", pix="bgr0", tags={"colorspace": 0},
+            shade=red)
+    vo._reencode(src, dst, None)
+    with av.open(dst) as c:
+        assert c.streams.video[0].codec_context.colorspace == 2
+    print("preview copy: RGB video is not labelled as RGB once it is YUV")
+
+
 def main():
     wave = (np.sin(np.arange(int(N / 24.0 * RATE)) / 20.0)[None]
             .repeat(2, 0) * 0.3).astype(np.float32)
@@ -392,6 +520,8 @@ def main():
             assert abs(int(np.asarray(im.convert("L")).mean()) - 232) <= 6
         print("frame grab: frame 20 is frame 20; past the end is the last")
 
+        full_disk(d, paths, wave)
+        previews(d)
         copy_join(d, wave)
         bframe_join(d)
         rate_48(d, np.concatenate([wave] * 3, axis=1)[

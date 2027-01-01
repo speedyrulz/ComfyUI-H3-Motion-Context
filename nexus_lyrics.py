@@ -7,7 +7,8 @@ as one piece, in order, and a word it missed is placed from the words around
 it. With no lyrics typed, what it heard comes back as a draft to correct.
 
 The model is only downloaded when the user asks for it, into
-models/h3_lyrics, and it leaves the memory again after every song.
+models/h3_lyrics, unless H3 Music Video already has it, and it leaves the
+memory again after every song.
 
 A line is {"text", "was", "words", "times", "sure", "row"}: its words as
 story_engine.pieces cuts them, the (start, end) of each, and how many of them
@@ -28,6 +29,7 @@ from . import story_engine as eng
 log = logging.getLogger("h3_motion_context")
 
 REPO = "HeartMuLa/HeartTranscriptor-oss"
+REVISION = "938790159503acdc0d13f040fa38df84bb7d0d91"     # the one mv_models.py checks
 NAME = "HeartTranscriptor"
 SIZE_GB = 3
 RATE = 16000                  # what Whisper models listen at
@@ -407,14 +409,19 @@ def _lacks(at):
 
 def found():
     """The folder that holds the model, or "". Files copied over by hand may
-    sit deeper, in the folders Hugging Face makes for them."""
+    sit deeper, in the folders Hugging Face makes for them. It is the same
+    model as H3 Music Video's, so a whole copy of that one does too."""
     top = os.path.dirname(folder())
     if not _lacks(folder()):
         return folder()
     for at, _, names in os.walk(top):
         if "config.json" in names and not _lacks(at):
             return at
-    return ""
+    from . import mv_models
+    try:
+        return mv_models.path("lyrics")
+    except FileNotFoundError:
+        return ""
 
 
 def ready():
@@ -466,7 +473,7 @@ def start_download():
             from huggingface_hub import snapshot_download
             os.makedirs(folder(), exist_ok=True)
             log.info("[Nexus] Downloading %s to %s", REPO, folder())
-            snapshot_download(REPO, local_dir=folder(),
+            snapshot_download(REPO, revision=REVISION, local_dir=folder(),
                               allow_patterns=["*.json", "*.txt", "*.safetensors"])
             if not ready():
                 raise RuntimeError("some of the model's files are missing")
@@ -484,6 +491,7 @@ def load_sound(path):
     """The track as one channel at the model's rate."""
     import av
     import numpy as np
+    from .nexus_song import decode_frames
     from .safe_paths import open_media
     parts = []
     with open_media(path) as box:
@@ -491,7 +499,7 @@ def load_sound(path):
         if stream is None:
             raise ValueError("%s has no sound in it." % os.path.basename(path))
         rs = av.AudioResampler(format="flt", layout="mono", rate=RATE)
-        for frame in box.decode(stream):
+        for frame in decode_frames(box, stream):
             parts += [f.to_ndarray().reshape(-1) for f in rs.resample(frame) or []]
         parts += [f.to_ndarray().reshape(-1) for f in rs.resample(None) or []]
     if not parts:

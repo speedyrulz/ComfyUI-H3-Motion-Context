@@ -293,13 +293,9 @@ def jpeg(img):
 
 def input_jpeg(name):
     """An input-folder picture as JPEG bytes, or None when it's not there."""
-    import folder_paths
     from PIL import ImageOps
-    try:
-        path = folder_paths.get_annotated_filepath(name)
-    except Exception:
-        return None
-    if not path or not os.path.isfile(path):
+    path = _media_path(name, links=True)
+    if not path:
         return None
     with open_picture(path) as im:
         return jpeg(ImageOps.exif_transpose(im))
@@ -319,18 +315,19 @@ def file_stamp(name):
         return ""
 
 
-def _media_path(name):
-    """A video named in the workflow, when it's inside ComfyUI's input,
-    output or temp folder."""
+def _media_path(name, links=False):
+    """A picture or video named in the workflow, when it's inside ComfyUI's input,
+    output or temp folder. links: also through a link the user put in there."""
     import folder_paths
     if is_network(name):
         return None
+    real = os.path.abspath if links else os.path.realpath
     try:
-        path = os.path.realpath(folder_paths.get_annotated_filepath(name))
+        path = real(folder_paths.get_annotated_filepath(name))
     except Exception:
         return None
     roots = [folder_paths.get_input_directory()] + _media_dirs()
-    inside = any(path.startswith(os.path.realpath(r) + os.sep) for r in roots)
+    inside = any(path.startswith(real(r).rstrip(os.sep) + os.sep) for r in roots)
     return path if inside and os.path.isfile(path) else None
 
 
@@ -546,7 +543,7 @@ def _from_folders(graph):
         for root in _media_dirs():
             top = os.path.realpath(os.path.join(root, *fixed))
             if top != os.path.realpath(root) and \
-                    not top.startswith(os.path.realpath(root) + os.sep):
+                    not top.startswith(os.path.realpath(root).rstrip(os.sep) + os.sep):
                 continue
             if not os.path.isdir(top):
                 continue
@@ -597,13 +594,13 @@ def video_ending(path, drop=0):
         keep = collections.deque(maxlen=int(END_SPAN * fps) + int(drop) + 2)
         total = 0
         for frame in box.decode(stream):
-            keep.append(frame.to_image())
+            keep.append(frame)          # made a picture only when it's one of the few shown
             total += 1
     if not total:
         raise RuntimeError("%s has no frames." % path)
     picks = eng.pick_indices(total, END_COUNT, int(END_SPAN * fps), drop)
     first = total - len(keep)
-    pics = [jpeg(keep[max(0, p - first)]) for p in picks]
+    pics = [jpeg(keep[max(0, p - first)].to_image()) for p in picks]
     return {"jpgs": pics, "notes": eng.frame_notes(picks, fps),
             "from": "%s:%d" % (os.path.basename(path), os.stat(path).st_mtime_ns)}
 

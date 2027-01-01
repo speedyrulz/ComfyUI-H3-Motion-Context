@@ -16,7 +16,9 @@ about FSR's sharpness 1.5. 0 changes nothing.
 
 Numpy only, no torch, so it can be tested on its own
 (tests/_sharpen_test.py). A frame is worked on in horizontal bands, one per
-CPU core up to BANDS, which gives exactly the same picture as one pass.
+CPU core at a time up to BANDS, which gives exactly the same picture as one
+pass. A large frame gets more and lower bands, so the working arrays of one
+fit in the CPU's cache.
 
 The method is AMD's, published under the MIT licence in ffx_fsr1.h
 (FsrRcasF); this is a fresh numpy version of it.
@@ -35,6 +37,7 @@ LIMIT = 0.25 - 1.0 / 16.0
 _EPS = 1e-6
 BANDS = 8
 MIN_BAND_ROWS = 64
+BAND_PIXELS = 100000        # about what fits; a small frame gets one band per core
 
 
 def clean_amount(amount):
@@ -149,7 +152,9 @@ def rcas(image, amount):
     if a <= 0:
         return img
     rows = img.shape[0]
-    n = max(1, min(BANDS, os.cpu_count() or 1, rows // MIN_BAND_ROWS))
+    n = max(1, min(BANDS, os.cpu_count() or 1))
+    n = max(1, min(max(n, rows * img.shape[1] // BAND_PIXELS),
+                   rows // MIN_BAND_ROWS))
     if n == 1:
         return _rcas(img, a)
     # each band carries one row above and below, so its edge pixels see

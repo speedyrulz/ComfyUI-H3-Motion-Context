@@ -5,8 +5,10 @@ numpy and PyAV (ComfyUI has both); no torch.
     python tests/_nexus_view_test.py
 """
 
+import io
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -570,8 +572,248 @@ def safety_checks(V, out):
     check("a path out of the output folder is refused",
           V.output_file("..", "etc") is None
           and V.output_file("", "../x.mp4") is None)
+    root = os.path.splitdrive(os.path.abspath(out))[0] + os.sep
+    probe = os.path.join(out, "at_root.mp4")
+    write(probe, b"x")
+    with patch.object(V, "output_dir", lambda: root):
+        got = V.output_file(os.path.relpath(out, root), "at_root.mp4")
+    check("an output folder that is a whole drive works",
+          got == os.path.realpath(probe), str(got))
+    os.remove(probe)
     check("an absolute path is refused",
           V.output_file("", os.path.abspath(__file__)) is None)
+
+
+def on_its_side(path):
+    """Note in an MP4 that its picture is to be turned a quarter clockwise,
+    the way a phone held upright saves what it films."""
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    at = data.index(b"tkhd") + 44
+    one = 1 << 16
+    data[at:at + 36] = struct.pack(">9i", 0, one, 0, -one, 0, 0, 0, 0, 1 << 30)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def foreign(V, path, count, rate, w=96, h=64, pic=None, sound=None, at=0.0,
+            codec="libx264", audio="aac", hz=RATE, shown=0):
+    """A video another program made. sound: (2, samples) at hz, heard from
+    `at` seconds on. shown: frames it waits before the first picture."""
+    import av
+    import numpy as np
+    from fractions import Fraction
+    with av.open(path, "w") as c:
+        s = c.add_stream(codec, rate=rate)
+        cc = s.codec_context
+        cc.width, cc.height, cc.pix_fmt = w, h, "yuv420p"
+        if codec == "libx264":
+            cc.options = {"preset": "ultrafast"}
+        a = c.add_stream(audio, rate=hz, layout="stereo") \
+            if sound is not None else None
+        for i in range(count):
+            f = av.VideoFrame.from_ndarray(
+                np.full((h, w, 3), i % 250, np.uint8) if pic is None else pic,
+                format="rgb24")
+            if shown:
+                f.pts, f.time_base = i + shown, Fraction(1, rate)
+            c.mux(s.encode(f))
+        c.mux(s.encode(None))
+        if a:
+            V._encode_audio(c, a, sound, int(round(at * hz)))
+            c.mux(a.encode(None))
+
+
+def foreign_checks(V, out):
+    """Clip, Create Movie and the browser copy on other programs' videos."""
+    import av
+    import numpy as np
+    from fractions import Fraction
+    from PIL import Image
+    src = os.path.join(out, "foreign.mp4")
+    for rate in (Fraction(24000, 1001), Fraction(30000, 1001),
+                 Fraction(25, 2)):
+        foreign(V, src, 560, rate)
+        for what in ("Clip", "movie"):
+            try:
+                if what == "Clip":
+                    got = V.cut_video(src, 0, 560 / rate, gpu=False)
+                else:
+                    probes = V._probe_inputs([src, src])[0]
+                    got = {"path": os.path.join(out, "foreign_m.mp4")}
+                    V._encode_concat(probes, got["path"], False, None, False)
+                with av.open(got["path"]) as c:
+                    v = c.streams.video[0]
+                    t = [float(f.pts * f.time_base) for f in c.decode(v)]
+                n = 560 if what == "Clip" else 1120
+                ok = len(t) == n and abs(t[-1] - t[0] - (n - 1) / rate) < 1e-3
+                got = (len(t), t[-1] - t[0])
+            except Exception as e:
+                ok, got = False, repr(e)
+            check("%s: a long video at %.3f fps, every frame in time"
+                  % (what, rate), ok, str(got))
+
+    src = os.path.join(out, "foreign.mkv")
+    foreign(V, src, 6, 24, 65, 49, codec="ffv1", audio="pcm_s16le", hz=192000,
+            sound=np.zeros((2, 48000), np.float32))
+    try:
+        p = V.probe(V.cut_video(src, 0, 1, gpu=False)["path"])
+        ok = (p["width"], p["height"], p["frames"]) == (66, 50, 6) \
+            and p["has_audio"]
+    except Exception as e:
+        ok, p = False, repr(e)
+    check("Clip: an odd size and 192 kHz sound work", ok, str(p))
+    foreign(V, src, 6, 24, audio="pcm_s16le", hz=192000,
+            sound=np.zeros((2, 48000), np.float32))
+    try:
+        p = V.create_movie([src, src], gpu=False)
+        ok = V.probe(p["path"])["has_audio"] and p["frames"] == 12
+    except Exception as e:
+        ok, p = False, repr(e)
+    check("movie: 192 kHz sound works", ok, str(p))
+
+    # the pack's own clips say BT.709, and so must what is made from them
+    clip = V.clip_video("film", 1)
+
+    def label(path):
+        with av.open(path) as c:
+            cc = c.streams.video[0].codec_context
+            return (cc.color_primaries, cc.color_trc, cc.colorspace)
+    cut = V.cut_video(clip, 0, 0.5, gpu=False)["path"]
+    movie = V.create_movie([clip, cut], gpu=False)
+    check("a cut, and a movie with one in it, keep the clip's color label",
+          label(clip) == label(cut) == label(movie["path"]) == (1, 1, 1)
+          and movie["how"] == "encoded", str((label(cut), movie)))
+
+    # a phone's video: only the top left of the upright picture is bright
+    src = os.path.join(out, "phone.mp4")
+    pic = np.zeros((64, 96, 3), np.uint8)
+    pic[32:, :48] = 255
+    foreign(V, src, 12, 24, pic=pic)
+    on_its_side(src)
+
+    def corners(im):
+        im, (w, h) = im.convert("L"), im.size
+        return (w, h) + tuple(im.getpixel(xy) > 128 for xy in (
+            (w // 4, h // 4), (w * 3 // 4, h // 4), (w // 4, h * 3 // 4),
+            (w * 3 // 4, h * 3 // 4)))
+    want = (64, 96, True, False, False, False)
+    got = corners(Image.open(io.BytesIO(V.frame_png(src, 3))))
+    check("a frame of a phone's video comes out upright", got == want, str(got))
+    made = V.preview_copy(src, gpu=False)
+    for what, path in (
+            ("a cut", V.cut_video(src, 0.1, 0.4, gpu=False)["path"]),
+            ("the browser copy", os.path.join(
+                sys.modules["folder_paths"].get_temp_directory(),
+                made["subfolder"], made["filename"]))):
+        with av.open(path) as c:
+            f = next(c.decode(video=0))
+            got = corners(f.to_image())
+            turn = getattr(f, "rotation", 0)
+        check("%s of a phone's video is upright" % what,
+              got == want and not turn, str((got, turn)))
+
+    # a click at 1 s has to stay where it was against the picture
+    click = np.zeros((2, 2 * RATE), np.float32)
+    click[:, RATE:RATE + 24] = 0.9
+    src = os.path.join(out, "click.mov")
+    foreign(V, src, 48, 24, sound=click)
+    late = os.path.join(out, "late.mov")
+    foreign(V, late, 48, 24, sound=click[:, RATE // 2:], at=0.5)
+    for name, path, first in (("", src, 11), ("", src, 14), ("", src, 17),
+                              (", sound that starts late", late, 5)):
+        cut = V.cut_video(path, first / 24, 1.5, gpu=False)
+        snd = V._decode_audio(cut["path"], "stereo", RATE)[0]
+        off = int(np.abs(snd).argmax()) / RATE - (1 - first / 24)
+        check("Clip at frame %d%s: sound and picture stay together"
+              % (first, name), abs(off) < 0.002, "%.4f s off" % off)
+    # picture and sound both start at 1 s: the cut starts with the picture
+    both = os.path.join(out, "both_late.mkv")
+    foreign(V, both, 48, 24, sound=click, at=1.0, shown=24)
+    cut = V.cut_video(both, 0, 3, gpu=False)
+    snd = V._decode_audio(cut["path"], "stereo", RATE)[0]
+    off = int(np.abs(snd).argmax()) / RATE - 1
+    check("Clip of a video that starts late: sound and picture stay together",
+          abs(off) < 0.002, "%.4f s off" % off)
+
+
+def same_moment_checks(V, vo, out):
+    """Two panels asking at the same moment each get a file of their own."""
+    clip = V.clip_video("film", 1)
+    real, gate = os.listdir, threading.Barrier(2)
+
+    def listdir(*a):
+        got = real(*a)
+        try:
+            gate.wait(5)        # both have looked before either has written
+        except threading.BrokenBarrierError:
+            pass
+        return got
+    for what, work in (
+            ("Clip", lambda k: V.cut_video(clip, 0, (k + 1) / 4, gpu=False)),
+            ("Create Movie", lambda k: V.create_movie([clip] * (k + 2),
+                                                      gpu=False))):
+        got = [None, None]
+
+        def one(k):
+            try:
+                got[k] = work(k)
+            except Exception as e:
+                got[k] = {"path": repr(e), "frames": 0}
+        with patch.object(V.os, "listdir", listdir):
+            threads = [threading.Thread(target=one, args=(k,)) for k in (0, 1)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        check("%s twice at once: two files, each its own" % what,
+              got[0]["path"] != got[1]["path"] and all(
+                  os.path.isfile(g["path"])
+                  and V.probe(g["path"])["frames"] == g["frames"]
+                  for g in got), str(got))
+
+    row = {"filename": "clip_00001.mp4", "subfolder": "Nexus/film/video"}
+    other = {"filename": "clip_00002.mp4", "subfolder": "Nexus/film/video"}
+    both, copy, told = [], shutil.copy2, []
+
+    def slow_copy(src, dst):
+        if not both:            # another panel saves before this copy lands
+            both.append(1)
+            told.append(V.save_copies([other])["saved"][0]["filename"])
+        return copy(src, dst)
+    with patch.object(V.shutil, "copy2", slow_copy):
+        told.append(V.save_copies([row])["saved"][0]["filename"])
+    check("Save twice at once: two files", len(set(told)) == 2, str(told))
+
+    made = os.path.join(out, *V.CUTS_SUB.split("/"))
+    before = sorted(os.listdir(made))
+    try:
+        V.cut_video(clip, 500, 501, gpu=False)
+    except ValueError:
+        pass
+    check("a cut that fails gives its name back",
+          sorted(os.listdir(made)) == before, str(os.listdir(made)))
+    name = os.path.join(made, "cut_09999.mp4")
+    open(name, "w").close()
+    check("the + loader leaves out a file that is only begun",
+          "cut_09999.mp4" not in [v["filename"]
+                                  for v in V.list_output_videos()])
+    os.remove(name)
+
+
+def unreadable_index_checks(V, out):
+    folder = V.takes_dir("torn", 1)
+    write(os.path.join(folder, "take_001.mp4"), b"video")
+    write(os.path.join(folder, "take_001.safetensors"), b"latent")
+    write(os.path.join(folder, V.INDEX), b'{"picked": 1, ')
+    try:
+        V.delete_take("torn", 1, 1)
+        ok = False
+    except ValueError:
+        ok = True
+    check("no take is deleted while takes.json can't be read",
+          ok and len(os.listdir(folder)) == 3, str(os.listdir(folder)))
+    shutil.rmtree(V.chain_video_dir("torn"))
 
 
 def sound_format_checks(V, out):
@@ -732,6 +974,9 @@ def main():
         transaction_checks(V, out, temp)
         snapshot_checks(V, temp)
         movie_checks(V, vo, out, temp)
+        foreign_checks(V, out)
+        same_moment_checks(V, vo, out)
+        unreadable_index_checks(V, out)
         safety_checks(V, out)
         sound_format_checks(V, out)
         clear_checks(V)

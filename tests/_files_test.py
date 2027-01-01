@@ -89,6 +89,32 @@ with tempfile.TemporaryDirectory() as d:
         except OSError:
             print("SKIP links: this account may not make them")
 
+        # a Windows folder junction is a link too, though not a symlink to
+        # Python: what is behind it could not be picked. A stand-in, so it
+        # is checked on every system.
+        put(inp, "joined/b.png")
+        put(inp, "faces/c.png")
+
+        class Junction:
+            def __init__(self, entry):
+                self.entry = entry
+
+            def __getattr__(self, name):
+                return getattr(self.entry, name)
+
+            def stat(self, follow_symlinks=True):
+                st = self.entry.stat(follow_symlinks=follow_symlinks)
+                return types.SimpleNamespace(st_size=st.st_size, st_mtime=st.st_mtime,
+                                             st_reparse_tag=0xA0000003)
+        real, tag = os.scandir, getattr(nf, "_JUNCTION", None)
+        os.scandir = lambda p: [Junction(e) if e.name == "joined" else e for e in real(p)]
+        nf._JUNCTION = 0xA0000003
+        try:
+            seen = names("input", "image")
+        finally:
+            os.scandir, nf._JUNCTION = real, tag
+        check("folder junctions are not followed", "joined/b.png" not in seen and "faces/c.png" in seen, seen)
+
         a = nf.bring("Nexus/a/video/clip_00001.mp4")
         b = nf.bring("Nexus/b/video/clip_00001.mp4")
         check("a copy is named after where it came from", a == "from_output/Nexus_a_video_clip_00001.mp4", a)
@@ -102,9 +128,18 @@ with tempfile.TemporaryDirectory() as d:
         put(out, "x/chain.json")
         check("only pictures, videos and sounds are copied", raises(nf.bring, "x/chain.json"))
         check("and only from output", raises(nf.bring, "../secret.png") and raises(nf.bring, None))
+        all_of = nf.listing("input", "image")["files"]
         nf.CAP = 1
         got = nf.listing("input", "image")
-        check("a full folder says so", len(got["files"]) == 1 and got["more"] == 1, json.dumps(got))
+        check("a full folder says so", len(got["files"]) == 1 and got["more"] == len(all_of) - 1, json.dumps(got))
+        check("the newest stay, named as ever", got["files"] == all_of[:1], json.dumps(got))
+        worked, relpath = [], os.path.relpath
+        os.path.relpath = lambda *a: worked.append(a) or relpath(*a)
+        try:
+            nf.listing("input", "image")
+        finally:
+            os.path.relpath = relpath
+        check("only the names sent are worked out", len(worked) == 1, len(worked))
     finally:
         if old is None:
             sys.modules.pop("folder_paths")

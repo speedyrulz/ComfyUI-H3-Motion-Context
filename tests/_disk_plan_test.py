@@ -200,6 +200,32 @@ def test_reference_grid():
     assert plan.solve_reference_grid(*full, 100, 256) is None
 
 
+def refusal(*args):
+    try:
+        plan.refine_grid(*args)
+    except ValueError as error:
+        return str(error)
+    raise AssertionError("not refused: %s" % (args,))
+
+
+def test_refine_tiles_or_why_not():
+    size, low = (60, 108), (30, 54)
+    assert plan.refine_grid(size, 37, 0, 64, 52224, 256) == (
+        plan.solve_grid(1728, 960, 37, 64, 52224, 256),
+        plan.tokens_per_forward(864 + 32, 960, 37))
+    # the same with the low-res clip as a reference, height and width apart
+    assert plan.refine_grid(size, 37, 0, 64, 80000, 256, low) == \
+        plan.solve_reference_grid((1728, 960), (864, 480), 37, 64, 80000, 256)
+    # pinned steps count: they can be what does not fit
+    whole = plan.tokens_per_forward(1728, 960, 37)
+    assert plan.refine_grid(size, 37, 0, 64, whole, 960)[0][:2] == (1, 1)
+    assert "(7 pinned)" in refusal(size, 37, 7, 64, whole, 960)
+    assert "no grid up to 9x9" in refusal(size, 37, 0, 64, 100, 256)
+    assert "no grid up to 9x9" in refusal(size, 37, 0, 64, 100, 256, low)
+    assert "multiples of 32" in refusal(size, 37, 0, 48, 52224, 256)
+    assert "multiples of 32" in refusal(size, 37, 0, 64, 52224, 250)
+
+
 def test_audio_fit():
     assert plan.fit_audio_samples(66240, 22, 102, 32000) == (29333, 136000)
 

@@ -215,6 +215,12 @@ def test_vocals_and_edges():
     out = mv_audio.analyse(stereo(x), RATE, None, words)
     check("no stem: the word times say where the voice is",
           out["vocal"] == [[1.0, 2.0]], out["vocal"])
+    for stem, told in ((stereo(x), []), (stereo(x), words), (None, [])):
+        got = mv_audio.vocal_spans(stereo(x), RATE, stem, told)
+        want = mv_audio.analyse(stereo(x), RATE, stem, told)["vocal"]
+        check("the singing alone is what the whole analysis says (stem: %s, "
+              "%d words)" % (stem is not None, len(told)),
+              got == want and len(got) == (0 if stem is None else 2), got)
     out = mv_audio.analyse(np.zeros((2, RATE * 3), np.float32), RATE)
     check("silence analyses to nothing", out["beats"] == [] and
           out["tempo"] == 0.0 and len(out["sections"]) == 1 and

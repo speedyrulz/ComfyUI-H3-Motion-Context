@@ -71,6 +71,60 @@ def _av():
             "or install its requirements." % PREFIX) from error
 
 
+COLOR_TAGS = ("color_primaries", "color_trc", "colorspace", "color_range")
+
+
+def color_tags(stream):
+    """How a video says its colors are to be read, for the copy made from it.
+    Empty for RGB video, whose tags don't fit the YUV it is turned into."""
+    cc = stream.codec_context
+    if cc.format is None or cc.format.is_rgb:
+        return {}
+    return {k: getattr(cc, k) for k in COLOR_TAGS}
+
+
+def set_color_tags(stream, tags):
+    """Label a re-encode like its source. Re-encoding keeps the pixels' YUV
+    values as they are, and without the label small video is read as BT.601
+    and its colors shift. Set after the pixel format."""
+    cc = stream.codec_context
+    if not cc.format.is_rgb:
+        for k, v in tags.items():
+            setattr(cc, k, v)
+
+
+def quarter_turns(frame):
+    """How many quarter turns, counterclockwise, put a frame upright: phones
+    film sideways and note which way is up."""
+    return int(round((getattr(frame, "rotation", 0) or 0) / 90.0)) % 4
+
+
+def first_turn(path):
+    """quarter_turns of a file's first frame. Read from a handle of its own:
+    an encoder needs the size before its first frame."""
+    from .nexus_song import decode_frames
+    with open_media(path) as container:
+        for frame in decode_frames(container, container.streams.video[0]):
+            return quarter_turns(frame)
+    return 0
+
+
+def turned(frame, turn):
+    """A yuv420p frame of even size, turned upright plane by plane."""
+    if not turn:
+        return frame
+    av, _ = _av()
+    w, h = frame.width, frame.height
+    flat = frame.to_ndarray().reshape(-1)
+    n = w * h
+    planes = (flat[:n].reshape(h, w),
+              flat[n:n + n // 4].reshape(h // 2, w // 2),
+              flat[n + n // 4:].reshape(h // 2, w // 2))
+    flat = np.concatenate([np.rot90(p, turn).reshape(-1) for p in planes])
+    return av.VideoFrame.from_ndarray(
+        flat.reshape(-1, h if turn % 2 else w), format="yuv420p")
+
+
 def _frame_threads(stream):
     """Let x264 and x265 thread across frames, not inside each frame.
 
@@ -114,7 +168,8 @@ def _gpu_works(name):
         buf = io.BytesIO()
         with av.open(buf, mode="w", format="mp4") as out:
             stream = out.add_stream(name, rate=FPS)
-            stream.width, stream.height, stream.pix_fmt = 256, 256, "yuv420p"
+            cc = stream.codec_context
+            cc.width, cc.height, cc.pix_fmt = 256, 256, "yuv420p"
             frame = av.VideoFrame.from_ndarray(
                 np.zeros((256, 256, 3), np.uint8), format="rgb24").reformat(
                     format="yuv420p")
@@ -244,11 +299,12 @@ def _write(frame_paths, waveform, sample_rate, path, codec, crf, preset,
     written = 0
     try:
         stream = container.add_stream(gpu_name or codec, rate=Fraction(fps, 1))
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = pixel_format
+        cc = stream.codec_context
+        cc.width = width
+        cc.height = height
+        cc.pix_fmt = pixel_format
         if prores:
-            stream.options = {"profile": "3"}          # 422 HQ
+            cc.options = {"profile": "3"}          # 422 HQ
         elif gpu_name:
             if int(crf) <= 0:
                 # NVENC reads cq 0 as "no target, pick one", not lossless,
@@ -261,12 +317,12 @@ def _write(frame_paths, waveform, sample_rate, path, codec, crf, preset,
                 # spent fewer bits than x264 at a lower setting.
                 options = {"preset": "p5", "tune": "hq", "rc": "constqp",
                            "qp": str(int(crf)), "forced-idr": "1"}
-            stream.options = dict(options, **GPU_COLOR_TAGS)
+            cc.options = dict(options, **GPU_COLOR_TAGS)
             if keyframes:
                 # no B-frames, so a copy can cut at any keyframe cleanly.
                 # Not yet tested with them on, as the CPU encoders are.
-                stream.options = dict(stream.options, bf="0")
-            stream.bit_rate = 0
+                cc.options = dict(cc.options, bf="0")
+            cc.bit_rate = 0
         else:
             options = {"crf": str(int(crf)), "preset": preset,
                        "forced-idr": "1"}
@@ -281,11 +337,11 @@ def _write(frame_paths, waveform, sample_rate, path, codec, crf, preset,
                 # unless told, so it is told, on every file, so clips with
                 # and without cuts still match and can be joined.
                 options[key] += ":open-gop=0"
-            stream.options = options
+            cc.options = options
             _frame_threads(stream)
         if codec == "libx265" or gpu_name == "hevc_nvenc":
             # hvc1 is the tag Apple players and browsers look for
-            stream.codec_tag = "hvc1"
+            cc.codec_tag = "hvc1"
         audio_stream = None
         if waveform is not None:
             audio_stream = _add_sound_stream(container, sample_rate,
@@ -318,16 +374,25 @@ def _write(frame_paths, waveform, sample_rate, path, codec, crf, preset,
         if audio_stream is not None:
             _write_sound(av, container, audio_stream, waveform, sample_rate,
                          prores)
-    except BaseException:
         container.close()
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
+    except BaseException:
+        _drop_partial(container, temp_path)
         raise
-    container.close()
     os.replace(temp_path, path)
     return written
+
+
+def _drop_partial(container, temp_path):
+    """Let go of a file that couldn't be finished and delete it. On a full
+    disk closing it fails too, and the file must still go."""
+    try:
+        container.close()
+    except Exception:
+        pass
+    try:
+        os.remove(temp_path)
+    except OSError:
+        pass
 
 
 def _picture_i(av):
@@ -343,7 +408,7 @@ def _add_sound_stream(container, sample_rate, audio_bitrate, pcm):
         return container.add_stream("pcm_s16le", rate=sample_rate,
                                     layout="stereo")
     stream = container.add_stream("aac", rate=sample_rate, layout="stereo")
-    stream.bit_rate = int(audio_bitrate) * 1000
+    stream.codec_context.bit_rate = int(audio_bitrate) * 1000
     return stream
 
 
@@ -489,7 +554,7 @@ def join_copies(parts, waveform, sample_rate, path, audio_bitrate=192,
         ov.time_base = scans[0][1][5]
         if hevc:
             # hvc1 is the tag Apple players and browsers look for
-            ov.codec_tag = "hvc1"
+            ov.codec_context.codec_tag = "hvc1"
         audio_stream = None
         if waveform is not None:
             audio_stream = _add_sound_stream(out, sample_rate,
@@ -514,14 +579,10 @@ def join_copies(parts, waveform, sample_rate, path, audio_bitrate=192,
             total += end - first
         if audio_stream is not None:
             _write_sound(av, out, audio_stream, waveform, sample_rate, pcm)
-    except BaseException:
         out.close()
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
+    except BaseException:
+        _drop_partial(out, temp_path)
         raise
-    out.close()
     os.replace(temp_path, path)
     return total
 
@@ -579,6 +640,7 @@ def _reencode(src, dst, gpu_name):
     the encoder's own (Video Oasis Viewer found that stamping 0, 1, 2 on
     frames still in the source time base collapses them onto one instant).
     """
+    from .nexus_song import AAC_RATES
     av, _ = _av()
     with open_media(src) as inn:
         v_in = next((s for s in inn.streams if s.type == "video"), None)
@@ -587,22 +649,31 @@ def _reencode(src, dst, gpu_name):
             raise ValueError("%s: %s has no video." % (PREFIX, src))
         rate = v_in.average_rate or v_in.base_rate or FPS
         fps = Fraction(rate).limit_denominator(1001)
-        tb = Fraction(1, int(round(float(fps))) or FPS)
-        width = int(v_in.codec_context.width)
-        height = int(v_in.codec_context.height)
+        # the exact rate: in ticks of a rounded one, two frames of a long
+        # 29.97 fps video land on the same instant and the file is refused
+        tb = 1 / fps
+        # H.264 in yuv420p has no odd sizes
+        width = int(v_in.codec_context.width + 1) // 2 * 2
+        height = int(v_in.codec_context.height + 1) // 2 * 2
+        turn = first_turn(src)
         with av.open(dst, mode="w") as out:
             v_out = out.add_stream(gpu_name or "libx264", rate=fps)
-            v_out.width, v_out.height, v_out.pix_fmt = width, height, \
-                "yuv420p"
+            cc = v_out.codec_context
+            cc.width, cc.height = (height, width) if turn % 2 \
+                else (width, height)
+            cc.pix_fmt = "yuv420p"
+            set_color_tags(v_out, color_tags(v_in))
             v_out.time_base = tb
             if gpu_name:
-                v_out.options = {"preset": "p4", "rc": "vbr", "cq": "23"}
+                cc.options = {"preset": "p4", "rc": "vbr", "cq": "23"}
             else:
-                v_out.options = {"crf": "23", "preset": "veryfast"}
+                cc.options = {"crf": "23", "preset": "veryfast"}
                 _frame_threads(v_out)
             a_out = resampler = None
             if a_in is not None:
                 a_rate = int(a_in.codec_context.sample_rate or 48000)
+                if a_rate not in AAC_RATES:
+                    a_rate = 48000
                 a_out = out.add_stream("aac", rate=a_rate, layout="stereo")
                 resampler = av.AudioResampler(format="fltp", layout="stereo",
                                               rate=a_rate)
@@ -613,6 +684,7 @@ def _reencode(src, dst, gpu_name):
                     if packet.stream.type == "video":
                         f = frame.reformat(width=width, height=height,
                                            format="yuv420p")
+                        f = turned(f, turn)
                         f.pts, f.time_base = frames, tb
                         frames += 1
                         for pkt in v_out.encode(f):
@@ -661,5 +733,8 @@ def grab_frame(path, index):
         if best is None:
             raise ValueError("%s: no frames in %s." % (PREFIX, path))
         buf = io.BytesIO()
-        best.to_image().save(buf, format="PNG")
+        image, turn = best.to_image(), quarter_turns(best)
+        if turn:
+            image = image.rotate(90 * turn, expand=True)
+        image.save(buf, format="PNG")
         return buf.getvalue()

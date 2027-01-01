@@ -77,7 +77,9 @@ def under(base, *parts):
     parts = [str(p).replace("\\", "/").strip("/") for p in parts if p]
     resolved = os.path.realpath(os.path.join(base, *parts))
     root = os.path.realpath(base)
-    if resolved != root and not resolved.startswith(root + os.sep):
+    # a drive's root already ends in one
+    if resolved != root and not resolved.startswith(
+            root.rstrip(os.sep) + os.sep):
         return None
     return resolved
 
@@ -547,7 +549,8 @@ def delete_take(chain, clip, take):
     off the scene bar."""
     with _LOCK:
         folder = takes_dir(chain, clip)
-        idx = _index(folder)
+        # unreadable, it can't say which take is in use: then none is deleted
+        idx = _index(folder, writing=True)
         if idx["picked"] == int(take):
             raise ValueError("Take %d is the one clip %d uses, so it stays. "
                              "Use another take first." % (int(take), int(clip)))
@@ -773,6 +776,8 @@ def list_output_videos():
                 st = e.stat()
             except OSError:
                 continue
+            if not st.st_size:
+                continue            # a name taken by a cut being made
             rel = os.path.relpath(here, root)
             found.append({"filename": name,
                           "subfolder": "" if rel == "." else
@@ -829,9 +834,13 @@ def save_copies(videos, prefix=KEEP_PREFIX):
             out_name = "%s_%05d_.%s" % (name, counter, ext)
             dest = os.path.join(folder, out_name)
             counter += 1
-            if not os.path.exists(dest):
+            if _claim(dest):
                 break
-        shutil.copy2(src, dest)
+        try:
+            shutil.copy2(src, dest)
+        except BaseException:
+            _remove(dest)
+            raise
         saved.append({"source": str(item.get("filename")),
                       "filename": out_name, "subfolder": sub,
                       "type": "output", "size_kb": round(
@@ -841,7 +850,19 @@ def save_copies(videos, prefix=KEEP_PREFIX):
     return {"saved": saved, "skipped": skipped}
 
 
+def _claim(path):
+    """Take a new file's name by making it, empty. False when it is taken:
+    two panels can ask for the next number at the same moment."""
+    try:
+        open(path, "x").close()
+    except FileExistsError:
+        return False
+    return True
+
+
 def _next_path(sub, prefix, ext):
+    """The next free number, claimed. Whoever asks writes the file, or
+    removes it again."""
     folder = os.path.join(output_dir(), *sub.split("/"))
     os.makedirs(folder, exist_ok=True)
     used = set()
@@ -851,9 +872,11 @@ def _next_path(sub, prefix, ext):
         if m:
             used.add(int(m.group(1)))
     n = 1
-    while n in used:
+    while True:
+        path = os.path.join(folder, "%s%05d.%s" % (prefix, n, ext))
+        if n not in used and _claim(path):
+            return path
         n += 1
-    return os.path.join(folder, "%s%05d.%s" % (prefix, n, ext))
 
 
 # ---------------------------------------------------------------------------
@@ -975,21 +998,48 @@ def cut_video(src, start_s, end_s, gpu=True):
     dst = _next_path(CUTS_SUB, "cut_", "mp4")
 
     def work(on_gpu):
-        _remove(dst)
-        try:
-            return _cut_once(src, dst, start_s, end_s, on_gpu)
-        except Exception:
-            _remove(dst)
-            raise
+        return _cut_once(src, dst, start_s, end_s, on_gpu)
 
-    info = _with_gpu_fallback(work, gpu and bool(_gpu_name("h264")), "Clip")
+    try:
+        info = _with_gpu_fallback(work, gpu and bool(_gpu_name("h264")),
+                                  "Clip")
+    except BaseException:
+        _remove(dst)
+        raise
     info["path"] = dst
     return info
+
+
+def _layout(audio_cc):
+    """A sound's channel layout as encoders take it. PCM in an MKV or WAV only
+    says "2 channels", which AAC refuses."""
+    name = audio_cc.layout.name if audio_cc.layout else "stereo"
+    if name.endswith(" channels"):
+        return "mono" if name == "1 channels" else "stereo"
+    return name
+
+
+def _skip_sound(frame, skip):
+    """A planar float sound frame without its first `skip` samples, None
+    when that is all of it. Below 0: with that much silence before it."""
+    import av
+    import numpy as np
+    arr = frame.to_ndarray()
+    arr = arr[:, skip:] if skip > 0 else np.concatenate(
+        [np.zeros((arr.shape[0], -skip), arr.dtype), arr], axis=1)
+    if not arr.shape[1]:
+        return None
+    out = av.AudioFrame.from_ndarray(np.ascontiguousarray(arr), format="fltp",
+                                     layout=frame.layout.name)
+    out.sample_rate = frame.sample_rate
+    return out
 
 
 def _cut_once(src, dst, start_s, end_s, gpu):
     import av
     from fractions import Fraction
+    from .nexus_song import AAC_RATES
+    from .video_out import color_tags, first_turn, set_color_tags, turned
     with open_media(src) as inn:
         v_in = next((s for s in inn.streams if s.type == "video"), None)
         a_in = next((s for s in inn.streams if s.type == "audio"), None)
@@ -998,22 +1048,31 @@ def _cut_once(src, dst, start_s, end_s, gpu):
         rate = v_in.average_rate or v_in.base_rate or 24
         fps = Fraction(rate).limit_denominator(1001)
         src_fps = float(fps)
-        tb = Fraction(1, int(round(src_fps)) or 24)
-        width = int(v_in.codec_context.width or 0)
-        height = int(v_in.codec_context.height or 0)
+        # the exact rate: in ticks of a rounded one, two frames of a long
+        # 29.97 fps cut land on the same instant and the file is refused
+        tb = 1 / fps
+        # H.264 in yuv420p has no odd sizes
+        width = (int(v_in.codec_context.width or 0) + 1) // 2 * 2
+        height = (int(v_in.codec_context.height or 0) + 1) // 2 * 2
+        turn = first_turn(src)
         encoder, pix, opts, bit_rate = _profile("h264", gpu)
         with av.open(dst, mode="w") as out:
             v_out = out.add_stream(encoder, rate=fps)
-            v_out.width, v_out.height, v_out.pix_fmt = width, height, pix
+            cc = v_out.codec_context
+            cc.width, cc.height = (height, width) if turn % 2 \
+                else (width, height)
+            cc.pix_fmt = pix
+            set_color_tags(v_out, color_tags(v_in))
             v_out.time_base = tb
-            v_out.options = dict(opts)
+            cc.options = dict(opts)
             if bit_rate is not None:
-                v_out.bit_rate = bit_rate
+                cc.bit_rate = bit_rate
             a_out = resampler = None
             if a_in is not None:
                 a_rate = int(a_in.codec_context.sample_rate or 48000)
-                layout = (a_in.codec_context.layout.name
-                          if a_in.codec_context.layout else "stereo")
+                if a_rate not in AAC_RATES:
+                    a_rate = 48000
+                layout = _layout(a_in.codec_context)
                 a_out = out.add_stream("aac", rate=a_rate, layout=layout)
                 resampler = av.AudioResampler(format="fltp", layout=layout,
                                               rate=a_rate)
@@ -1022,6 +1081,28 @@ def _cut_once(src, dst, start_s, end_s, gpu):
             except Exception:
                 pass
             frames = a_pts = 0
+            first = skip = None     # when the first kept picture is shown,
+            early = []              # samples of sound still to leave out,
+                                    # and sound read before that picture
+
+            def sound(frame, t):
+                nonlocal a_pts, skip
+                if skip is None:
+                    # sound comes in blocks: the first one starts before
+                    # the cut does
+                    skip = int(round((first - t) * a_rate))
+                for f in (resampler.resample(frame) or []):
+                    if skip:
+                        n = f.samples
+                        f = _skip_sound(f, skip)
+                        skip = max(0, skip - n)
+                        if f is None:
+                            continue
+                    f.pts = a_pts
+                    a_pts += f.samples
+                    for pkt in a_out.encode(f):
+                        out.mux(pkt)
+
             video_done, audio_done = False, a_in is None
             streams = [v_in] + ([a_in] if a_in is not None else [])
             for packet in inn.demux(*streams):
@@ -1041,8 +1122,11 @@ def _cut_once(src, dst, start_s, end_s, gpu):
                         if t >= end_s - 1e-6:
                             video_done = True
                             continue
+                        if first is None:
+                            first = t
                         f = frame.reformat(width=width, height=height,
                                            format=pix)
+                        f = turned(f, turn)
                         f.pts, f.time_base = frames, tb
                         frames += 1
                         for pkt in v_out.encode(f):
@@ -1051,16 +1135,17 @@ def _cut_once(src, dst, start_s, end_s, gpu):
                         if audio_done:
                             continue
                         t = _frame_time(frame, a_in)
-                        if t is None or t < start_s - 1e-6:
+                        if t is None or t + frame.samples / float(
+                                frame.sample_rate) <= start_s + 1e-6:
                             continue
                         if t >= end_s - 1e-6:
                             audio_done = True
                             continue
-                        for f in (resampler.resample(frame) or []):
-                            f.pts = a_pts
-                            a_pts += f.samples
-                            for pkt in a_out.encode(f):
-                                out.mux(pkt)
+                        early.append((frame, t))
+                if first is not None:
+                    for held in early:
+                        sound(*held)
+                    early.clear()
                 if video_done and audio_done:
                     break
             for pkt in v_out.encode(None):
@@ -1087,13 +1172,14 @@ def _decode_audio(path, layout, rate):
     """A clip's whole sound as float32 (channels, samples), or None."""
     import av
     import numpy as np
+    from .nexus_song import decode_frames
     chunks = []
     with open_media(path) as container:
         a_in = next((s for s in container.streams if s.type == "audio"), None)
         if a_in is None:
             return None
         resampler = av.AudioResampler(format="fltp", layout=layout, rate=rate)
-        for frame in container.decode(a_in):
+        for frame in decode_frames(container, a_in):
             for f in (resampler.resample(frame) or []):
                 chunks.append(f.to_ndarray())
         try:
@@ -1239,6 +1325,7 @@ def _clip_sound(probe, frames, stream, layout, rate):
 def _probe_inputs(paths):
     import av
     from fractions import Fraction
+    from .video_out import color_tags
     if len(paths) < 2:
         raise ValueError("A movie needs at least two clips.")
     probes, ref = [], None
@@ -1259,7 +1346,8 @@ def _probe_inputs(paths):
                       0, int(round(duration * float(frac)))),
                   "has_audio": a is not None,
                   "audio_rate": a.codec_context.sample_rate if a else 0,
-                  "audio_layout": a.codec_context.layout.name if a else "",
+                  "audio_layout": _layout(a.codec_context) if a else "",
+                  "colors": color_tags(v),
                   "extradata": bytes(v.codec_context.extradata or b"")}
         if ref is None:
             ref = pr
@@ -1297,6 +1385,10 @@ def _add_audio(out, path, params, codec):
     ext = os.path.splitext(path)[1].lstrip(".").lower()
     name, fixed = _audio_codec(codec, ext)
     rate = fixed or int(params["rate"])
+    if name == "aac":
+        from .nexus_song import AAC_RATES
+        if rate not in AAC_RATES:
+            rate = 48000
     return out.add_stream(name, rate=rate, layout=params["layout"]), rate
 
 
@@ -1309,7 +1401,7 @@ def _song_stream(out, path, sound, codec):
                          % (codec, int(sound[1])))
     if a_out.codec_context.name == "aac":
         from .nexus_song import KBPS
-        a_out.bit_rate = KBPS * 1000
+        a_out.codec_context.bit_rate = KBPS * 1000
     return a_out
 
 
@@ -1337,7 +1429,7 @@ def _copy_concat(probes, path, use_audio, join, sound=None):
                 v_out = out.add_stream(template=tmpl)
             if _canonical(probes[0]["codec"]) == "hevc":
                 try:
-                    v_out.codec_tag = "hvc1"
+                    v_out.codec_context.codec_tag = "hvc1"
                 except Exception:
                     pass
             seam = None
@@ -1390,26 +1482,27 @@ def _encode_concat(probes, path, use_audio, join, gpu, sound=None):
     """Joined by decoding every clip and encoding again in the first
     clip's codec: for clips encoded differently (a cut among them)."""
     import av
-    from fractions import Fraction
+    from .video_out import set_color_tags
     ref = probes[0]
     fps = ref["fps_frac"]
-    tb = Fraction(1, int(round(ref["fps"])) or 24)
+    tb = 1 / fps            # the exact rate, as in _cut_once
     params = None if sound else _audio_params(probes, use_audio)
     encoder, pix, opts, bit_rate = _profile(ref["codec"], gpu)
     counts = []
     with av.open(path, mode="w") as out:
         v_out = out.add_stream(encoder, rate=fps)
-        v_out.width, v_out.height, v_out.pix_fmt = (ref["width"],
-                                                    ref["height"], pix)
+        cc = v_out.codec_context
+        cc.width, cc.height, cc.pix_fmt = ref["width"], ref["height"], pix
+        set_color_tags(v_out, ref["colors"])
         v_out.time_base = tb
         if opts:
-            v_out.options = dict(opts)
+            cc.options = dict(opts)
         if bit_rate is not None:
-            v_out.bit_rate = bit_rate
+            cc.bit_rate = bit_rate
         if _canonical(ref["codec"]) == "hevc" \
                 and path.lower().endswith((".mp4", ".mov")):
             try:
-                v_out.codec_tag = "hvc1"
+                cc.codec_tag = "hvc1"
             except Exception:
                 pass
         seam = None
@@ -1493,8 +1586,13 @@ def create_movie(paths, use_audio=True, gpu=True):
     probed = _probe_inputs(paths)
     ext = _movie_container(probed[1]["codec"], probed[1]["path"])
     dst = _next_path(MOVIES_SUB, "movie_", ext)
-    return _build_movie(paths, dst, use_audio, gpu,
-                        lambda a, b, k, rate: repair_seam(a, b, rate), probed)
+    try:
+        return _build_movie(paths, dst, use_audio, gpu,
+                            lambda a, b, k, rate: repair_seam(a, b, rate),
+                            probed)
+    except BaseException:
+        _remove(dst)
+        raise
 
 
 def chain_clip_videos(chain):

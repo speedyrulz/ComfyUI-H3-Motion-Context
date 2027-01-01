@@ -106,16 +106,44 @@ REFINE_MODE, REFERENCE_MODE = "refine", "reference"
 # folders and files
 # ===========================================================================
 
+def _rel_out(path):
+    """path from ComfyUI's output folder. Chain ids and folder names are made
+    from it, so it stays as it always was wherever that works."""
+    out = folder_paths.get_output_directory()
+    try:
+        return os.path.relpath(path, out)
+    except ValueError:          # output is a link to another Windows drive
+        return os.path.relpath(path, os.path.realpath(out))
+
+
+def _shown_rel(path):
+    """The same with forward slashes, for an address or a setting: never
+    starting with ../ when output is a link and path was followed through
+    it."""
+    rel = _rel_out(path)
+    if rel.split(os.sep)[0] == os.pardir:
+        rel = os.path.relpath(path, os.path.realpath(
+            folder_paths.get_output_directory()))
+    return rel.replace(os.sep, "/")
+
+
 def _chain_id(low):
     """The chain's folder under output/, the same however it was typed."""
-    rel = os.path.relpath(low, folder_paths.get_output_directory())
+    rel = _rel_out(low)
     return os.path.normcase(rel).replace("\\", "/")
+
+
+def _owner(root):
+    """The chain an upscale folder holds, or None."""
+    return plan.read_json(os.path.join(root, "chain.json")).get("chain")
 
 
 def _chain_paths(chain_folder, output_folder=""):
     """(low-res chain folder, upscale folder), both absolute.
 
-    output_folder empty: output/h3_chain_upscale/<chain folder name>.
+    output_folder empty: output/h3_chain_upscale/<chain folder name>, with
+    a short id after it when another chain already has that name (every
+    letter outside A-Z becomes _, so two names can come out the same).
     Otherwise that folder, under output/. Either way the folder records
     which chain it holds, and a different chain is refused rather than
     mixed into it.
@@ -140,8 +168,15 @@ def _chain_paths(chain_folder, output_folder=""):
                 % (PREFIX, wanted))
     else:
         root = os.path.join(out, ROOT, plan.upscale_folder_name(
-            os.path.relpath(low, out)))
-    owner = plan.read_json(os.path.join(root, "chain.json")).get("chain")
+            _rel_out(low)))
+        # once a chain has the folder with the id it keeps it, also when the
+        # other chain's upscale is deleted later
+        own = "%s_%s" % (root, hashlib.sha1(
+            _chain_id(low).encode("utf-8")).hexdigest()[:8])
+        if _owner(own) == _chain_id(low) \
+                or _owner(root) not in (None, _chain_id(low)):
+            root = own
+    owner = _owner(root)
     if owner and owner != _chain_id(low):
         raise ValueError(
             "%s: %s already holds the upscale of the chain in %s. Pick "
@@ -709,8 +744,7 @@ def chain_status(chain_folder, mp4_key=None, output_folder="", video=True,
         key.pop("geiru_drop_last", None)
         if drop:
             key["geiru_drop_last"] = drop
-    out_rel = os.path.relpath(root, folder_paths.get_output_directory()
-                              ).replace(os.sep, "/")
+    out_rel = _shown_rel(root)
     # Fingerprints are remembered for this one panel refresh only. Nothing
     # is deleted on the strength of them: _drop_old_take checks again.
     lookup = functools.lru_cache(maxsize=None)(_weight_stamp)
@@ -850,11 +884,21 @@ def _keep_name(low, which):
                       else "clip%02d" % int(which))
 
 
+# held while a copy is numbered, made and recorded, so two at once get two
+# numbers and the same video is copied only once
+_KEEP_LOCK = threading.Lock()
+
+
 def keep_copy(low, root, which):
     """Copy a clip's video (which: clip number) or the movie (which
     "movie") to output/video, as <chain>_clip03_00001.mp4 and on.
     Returns (path, fresh): a video that was already saved, unchanged, is
     not copied again, and fresh is False."""
+    with _KEEP_LOCK:
+        return _keep_copy(low, root, which)
+
+
+def _keep_copy(low, root, which):
     if which == "movie":
         path = _movie_path(root)
         record_path = os.path.join(root, "chain.json")
@@ -884,8 +928,16 @@ def keep_copy(low, root, which):
                      or [0])
     dest = os.path.join(folder, "%s_%05d%s" % (stem, number, ext))
     partial = dest + ".partial"
-    shutil.copyfile(path, partial)
-    os.replace(partial, dest)
+    try:
+        shutil.copyfile(path, partial)
+        os.replace(partial, dest)
+    except BaseException:
+        # a full disk: don't leave it fuller
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise
     record = plan.read_json(record_path)
     record["movie_saved" if which == "movie" else "saved"] = {
         "v": stamp,
@@ -1718,6 +1770,41 @@ def drop_head_keyframes(conditioning, overlap_steps):
     return out
 
 
+# the settings that decide the refine's tiles: with all of them as they were,
+# the saved upscale is the proof that they fit
+TILED_BY = ("scale", "refine", "mode", "token_budget", "tile_overlap",
+            "min_tile_size", "conditioning", "pin_length")
+
+
+def _check_first(source, prev_latent, index, scale, tiles):
+    """Raise what would stop this clip's upscale partway, before its old one
+    is thrown away for it. prev_latent is the upscale of the clip before it,
+    or None. tiles is the refine's (conditioning, tile_overlap,
+    token_budget, min_tile_size, by_reference), or None when there is nothing
+    to check."""
+    steps, h, w = plan.latent_video_shape(source)
+    if scale == plan.SAME_SIZE:
+        size = h, w
+    else:
+        from .disk_upscale import _upscaler_module
+        _upscaler_module()
+        size = tile_plan.target_size(h, scale), tile_plan.target_size(w, scale)
+    if prev_latent:
+        was = plan.latent_video_shape(prev_latent)[1:]
+        if was != size:
+            raise ValueError(
+                "%s: clip %d is upscaled to %dx%d and clip %d would be %dx%d. "
+                "Every clip of a chain needs the same scale: upscale clip %d "
+                "again first." % (PREFIX, index - 1, was[1] * 16, was[0] * 16,
+                                  index, size[1] * 16, size[0] * 16,
+                                  index - 1))
+    if tiles:
+        cond, overlap, budget, smallest, by_reference = tiles
+        tile_plan.refine_grid(size, steps, tile_plan.keyframe_steps(cond),
+                              overlap, budget, smallest,
+                              (h, w) if by_reference else None)
+
+
 def followed_clip(latent_path):
     """(chain folder under output/, clip number) from the file Save Latent
     just wrote. Only a numbered chain slot is part of a chain."""
@@ -1734,9 +1821,7 @@ def followed_clip(latent_path):
             "its files by run, not by clip, so they are not part of a "
             "chain; give Save Latent a clip_index of 1 or more."
             % (PREFIX, os.path.basename(path)))
-    folder = os.path.relpath(os.path.dirname(path),
-                             folder_paths.get_output_directory())
-    return folder.replace(os.sep, "/"), int(m.group(1))
+    return _shown_rel(os.path.dirname(path)), int(m.group(1))
 
 
 def _audio_id(soundtrack):
@@ -2318,6 +2403,19 @@ class MiniMaxH3ChainUpscale:
                 else settings, source, previous) \
                 and os.path.isfile(latent_path)
             if not reuse:
+                if manifest.get("latent_done"):
+                    tiles = None
+                    was = manifest.get("settings") or {}
+                    if refine and (manifest.get("source") != source or any(
+                            was.get(k) != settings.get(k)
+                            for k in TILED_BY)):
+                        tiles = (drop_head_keyframes(
+                            conditioning, overlap_steps)
+                            if previous else conditioning, tile_overlap,
+                            token_budget, min_tile_size, by_reference)
+                    _check_first(found[index],
+                                 prev_latent if previous else None,
+                                 index, scale_f, tiles)
                 os.makedirs(plan.clip_dir(root, index), exist_ok=True)
                 _remove_tree(frames_dir, "clearing obsolete frames")
                 for stale in (plan.clip_video(root, index), mp4_path,
@@ -2424,9 +2522,13 @@ class MiniMaxH3ChainUpscale:
                     "result": (latent_path, None)}
 
         cold = joined and manifest.get("decode") not in DECODE_OK
-        if cold:
+        if cold and manifest.get("frames_decode") != DECODE_METHOD:
             # frames decoded before the lead-in are brighter at the start
             _remove_tree(frames_dir, "clearing cold-start frames")
+            # the ones made from here on are not, so a decode that stops
+            # partway carries on from them
+            manifest["frames_decode"] = DECODE_METHOD
+            plan.write_json(manifest_path, manifest)
         if cold or not plan.mp4_valid(manifest, mp4_key, mp4_path):
             report("decoding to disk")
             # everything out of VRAM and RAM before the decode: with the
@@ -2435,6 +2537,21 @@ class MiniMaxH3ChainUpscale:
             # next clip costs seconds
             from .vram import clear_for
             clear_for("the decode")
+            total = sum(FRAME_PER_TOKEN[k % 5]
+                        for k in range(int(video.shape[2])))
+            if _saved_frames(frames_dir, total) < total:
+                # one clip's frames all come from one video VAE: two would
+                # show as a jump in color or sharpness
+                vae_id = plan.video_vae_id(vae)
+                if manifest.get("frames_vae") not in (None, vae_id) \
+                        and _remove_tree(frames_dir,
+                                         "clearing another VAE's frames"):
+                    _LOG.info("%s: clip %d: another video VAE than the "
+                              "stopped decode's, starting it again", PREFIX,
+                              index)
+                if manifest.get("frames_vae") != vae_id:
+                    manifest["frames_vae"] = vae_id
+                    plan.write_json(manifest_path, manifest)
             os.makedirs(frames_dir, exist_ok=True)
             t_decode = time.perf_counter()
             frames, led = _decode_clip(
@@ -2519,6 +2636,9 @@ class MiniMaxH3ChainUpscale:
             if os.path.normcase(old) != os.path.normcase(mp4_path) \
                     and os.path.isfile(old):
                 os.remove(old)      # the same clip in its old container
+            # notes for a stopped decode only
+            manifest.pop("frames_decode", None)
+            manifest.pop("frames_vae", None)
             manifest.update({"mp4_done": True, "mp4_key": mp4_key,
                              "frames": int(frames),
                              "file": os.path.basename(mp4_path),

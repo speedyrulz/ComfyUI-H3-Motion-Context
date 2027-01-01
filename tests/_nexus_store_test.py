@@ -4,12 +4,14 @@ nexus_registry.py). Plain Python, no ComfyUI, no torch.
     python tests/_nexus_store_test.py
 """
 
+import asyncio
 import json
 import os
 import shutil
 import sys
 import tempfile
 import types
+from unittest.mock import patch
 
 _PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 pkg = types.ModuleType("nxstore_pkg")
@@ -196,12 +198,128 @@ def prefs(folder):
     check("unknown llm keys dropped", "evil" not in store.save_prefs(folder, {"llm": {"evil": 1}})["llm"])
 
 
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def busy(tries=99):
+    """A virus scanner holds every file: opening one to read fails, the first
+    `tries` times."""
+    left = [tries]
+
+    def fake(path, mode="r", **kw):
+        if mode == "r" and left[0] > 0:
+            left[0] -= 1
+            raise PermissionError(13, "Permission denied", path)
+        return open(path, mode, **kw)
+    return patch.object(store, "open", fake, create=True)
+
+
+def asks(fn, *a):
+    try:
+        return fn(*a)
+    except Exception as e:
+        return e
+
+
+def unreadable(folder):
+    """A file that can't be read is never saved over."""
+    url = "http://127.0.0.1:8080"
+    store.save_preset(folder, "A", {"steps": 8})
+    store.save_prefs(folder, {"look": "mint", "llm": {"model": "q.gguf", "url": url, "api_key": "k1"}})
+    files = [os.path.join(folder, n) for n in (store.PRESETS_FILE, store.PREFS_FILE, store.KEY_FILE)]
+    with patch.object(store.time, "sleep"):
+        before = [read(p) for p in files]
+        pid = store.list_presets(folder)[0]["id"]
+        with busy():
+            check("a busy file lists as empty", store.list_presets(folder) == []
+                  and store.load_prefs(folder)["llm"]["model"] == "" and store.load_key(folder, url) == "")
+            got = [asks(store.save_preset, folder, "B", {}), asks(store.rename_preset, folder, pid, "C"),
+                   asks(store.delete_preset, folder, pid), asks(store.reorder_presets, folder, [pid]),
+                   asks(store.save_prefs, folder, {"font_px": 14}), asks(store.save_key, folder, "http://other", "k2")]
+        check("a busy file refuses every save", all(isinstance(g, OSError) for g in got), got)
+        check("and stays as it was", [read(p) for p in files] == before)
+        with busy(2):
+            got = asks(store.save_preset, folder, "B", {})
+        check("busy for a moment only: saved, nothing lost",
+              [p["name"] for p in store.list_presets(folder)] == ["B", "A"], got)
+
+    # Notepad and PowerShell can put a byte order mark in front
+    for p in files:
+        data = read(p)
+        with open(p, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + data)
+    store.save_preset(folder, "C", {})
+    p = store.save_prefs(folder, {"font_px": 15})
+    check("files saved by Notepad are read, and a save keeps what is in them",
+          [x["name"] for x in store.list_presets(folder)] == ["C", "B", "A"]
+          and p["look"] == "mint" and p["llm"]["model"] == "q.gguf" and store.load_key(folder, url) == "k1", p)
+
+    def aside(path):
+        name = os.path.basename(path) + ".damaged-"
+        return [read(os.path.join(folder, n)) for n in os.listdir(folder) if n.startswith(name)]
+    for p, bad in zip(files, (b'[{"id": "x", "name": "Half a fi', b"\xff\xfe\x00", b"[1]")):
+        with open(p, "wb") as f:
+            f.write(bad)
+    check("damaged files list as empty and are left alone", store.list_presets(folder) == []
+          and store.load_prefs(folder)["look"] == "obsidian" and not any(map(aside, files)))
+    store.save_preset(folder, "New", {})
+    store.save_prefs(folder, {"llm": {"url": url, "api_key": "k3"}})
+    check("saving over a damaged file keeps it under another name",
+          [aside(p) for p in files] == [[b'[{"id": "x", "name": "Half a fi'], [b"\xff\xfe\x00"], [b"[1]"]],
+          os.listdir(folder))
+    check("and the save itself works", [x["name"] for x in store.list_presets(folder)] == ["New"]
+          and store.load_key(folder, url) == "k3")
+
+
+def routes(root):
+    """The panel gets a readable answer when its files can't be read."""
+    try:
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+    except ImportError:
+        print("SKIP preset routes: aiohttp missing")
+        return
+    fp = types.ModuleType("folder_paths")
+    fp.get_user_directory = lambda: root
+    fp.models_dir = fp.base_path = root
+    server = types.ModuleType("server")
+    server.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=web.RouteTableDef()))
+
+    async def run():
+        import nxstore_pkg.routes_nexus as rn
+        rn.register_nexus_routes()
+        app = web.Application()
+        app.add_routes(server.PromptServer.instance.routes)
+        pid = store.save_preset(rn.user_dir(), "A", {})["id"]
+        async with TestClient(TestServer(app)) as c:
+            head = {"Origin": "http://%s:%d" % (c.host, c.port)}
+            with busy(), patch.object(store.time, "sleep"):
+                r = await c.get(rn.PREFIX + "/presets")
+                check("the preset list still loads", r.status == 200 and await r.json() == [], r.status)
+                for what, body in (("save", {"name": "B"}), ("rename", {"id": pid, "name": "B"}),
+                                   ("delete", {"id": pid}), ("reorder", {"ids": [pid]})):
+                    r = await c.post(rn.PREFIX + "/presets/" + what, json=body, headers=head)
+                    try:
+                        said = (await r.json())["error"]
+                    except Exception:
+                        said = await r.text()
+                    check("presets/%s says why it didn't work" % what, r.status == 500
+                          and said.startswith("Could not save the preset") and "Permission denied" in said, said)
+            check("and nothing is lost", [p["name"] for p in store.list_presets(rn.user_dir())] == ["A"])
+    with patch.dict(sys.modules, {"folder_paths": fp, "server": server}):
+        asyncio.run(run())
+
+
 def main():
     registry()
     folder = tempfile.mkdtemp(prefix="nexus_store_")
     try:
         presets(os.path.join(folder, "presets"))
         prefs(os.path.join(folder, "prefs"))
+        unreadable(os.path.join(folder, "unreadable"))
+        routes(os.path.join(folder, "user"))
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print()

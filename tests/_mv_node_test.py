@@ -185,6 +185,11 @@ def _analyse(mix, rate, stem, words):
             "sections": [], "vocal": list(VOCAL)}
 
 
+def _vocal_spans(mix, rate, stem=None, words=None):
+    CALLS.append(("vocal_spans", stem is not None))
+    return list(VOCAL)
+
+
 def _words(text):
     return [{"w": w, "start": i * 0.5, "end": i * 0.5 + 0.4, "score": 1.0}
             for i, w in enumerate(text.split())]
@@ -229,7 +234,7 @@ def _write_all(plan, only=None):
     return plan
 
 
-module("mvnode_pkg.mv_audio", analyse=_analyse,
+module("mvnode_pkg.mv_audio", analyse=_analyse, vocal_spans=_vocal_spans,
        shift_downbeat=lambda a, by: dict(a, shifted=by))
 module("mvnode_pkg.mv_vocals", separate=_separate)
 module("mvnode_pkg.mv_lyrics", transcribe=_transcribe, apply_text=_apply_text,
@@ -375,8 +380,11 @@ def node_checks():
                            "rate": 44100}, plan["stem"])
     check("lyrics are written down with the singing found first",
           of("transcribe") == [("transcribe", "en", [[0.2, 1.0]])]
-          and [c[2] for c in of("analyse")] == [0, 3]
-          and plan["lyrics"]["text"] == "la di da", (of("analyse"), plan["lyrics"]))
+          and len(of("vocal_spans")) == 1
+          and plan["lyrics"]["text"] == "la di da",
+          [of("transcribe"), plan["lyrics"]])
+    check("the beats and sections are looked for once, with the words",
+          [c[2] for c in of("analyse")] == [3], of("analyse"))
     check("then shots, ideas and prompts, saved from the revision it loaded",
           [c[0] for c in CALLS if c[0] in ("build", "fill_ideas", "write_all",
                                            "save")]
@@ -406,6 +414,20 @@ def node_checks():
           and of("apply_text")[0][1] == "my own words"
           and of("apply_text")[0][2] > 0,
           (of("transcribe"), of("apply_text")))
+
+    # a project somebody else made: the song's hash is part of a file name
+    real = P.file_hash(os.path.join(INPUT, "song.wav"))
+    for k, bad in enumerate(("../../custom/x", "..\\..\\x", "AB" * 32, 7)):
+        P.add("p-00002%d" % k, song={"name": "song.wav", "hash": bad,
+                                     "duration": 4.0},
+              stem={"name": "", "source": "none"})
+        run("analyse", project="p-00002%d" % k)
+        check("a hash that is none names no file (%r)" % (bad,),
+              P.plans["p-00002%d" % k]["stem"]["name"]
+              == "h3_music_video/%s_vocals.wav" % real[:16]
+              and not os.path.exists(os.path.join(
+                  os.path.dirname(INPUT), "custom")),
+              P.plans["p-00002%d" % k]["stem"])
 
     HAVE["lyrics"] = False
     P.plans["p-000001"]["lyrics"] = {"language": "en", "text": "my own words",

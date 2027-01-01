@@ -246,3 +246,54 @@ def solve_reference_grid(frame, low, video_steps, overlap_px, budget,
             # the next smaller tiles, until the reference fits too
             room = own - 1
     return None
+
+
+# ===========================================================================
+# a refine's tiles, asked before an old upscale is thrown away for a new one
+# and by the refine itself
+# ===========================================================================
+
+def keyframe_steps(cond):
+    """Latent steps the conditioning's pinned keyframes add to every
+    forward: each one's own time length."""
+    most = 0
+    for _, d in cond:
+        total = 0
+        for kf in d.get("minimax_keyframes") or []:
+            lt = kf.get("latent")
+            if lt is not None and getattr(lt, "ndim", 0) == 5:
+                total += int(lt.shape[2])
+        most = max(most, total)
+    return most
+
+
+def refine_grid(size, video_steps, pinned_steps, overlap_px, budget,
+                min_tile_px, low_size=None):
+    """(grid, tokens per forward) for a clip of size (height, width) in
+    latent cells, pinned keyframe steps counted in the budget. low_size is
+    the low-res clip's size when it rides along as a reference video. A
+    ValueError says why the clip cannot be tiled."""
+    prefix = "h3_motion_context: chain upscale"
+    overlap_px, budget = int(overlap_px), int(budget)
+    min_tile_px = int(min_tile_px)
+    if overlap_px % 32 or min_tile_px % 32:
+        raise ValueError("%s: tile_overlap and min_tile_size must be "
+                         "multiples of 32" % prefix)
+    h, w = size
+    steps = video_steps + pinned_steps
+    if low_size is not None:
+        solved = solve_reference_grid(
+            (w * 16, h * 16), (int(low_size[1]) * 16, int(low_size[0]) * 16),
+            steps, overlap_px, budget, min_tile_px)
+        got, tokens = solved or (None, 0)
+    else:
+        got = solve_grid(w * 16, h * 16, steps, overlap_px, budget,
+                         min_tile_px)
+        tokens = tokens_per_forward(got[2], got[3], steps) if got else 0
+    if got is None:
+        raise ValueError(
+            "%s: no grid up to 9x9 fits %d tokens on a %dx%dpx clip of %d "
+            "latent steps (%d pinned). Raise token_budget or lower "
+            "min_tile_size." % (prefix, budget, w * 16, h * 16, steps,
+                                pinned_steps))
+    return got, tokens

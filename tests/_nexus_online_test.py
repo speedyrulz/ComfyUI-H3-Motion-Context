@@ -174,6 +174,35 @@ def adapting():
     _, sent = ask("claude", short, fresh=False, max_tokens=500)
     check("a shorter answer stays shorter", [b["max_tokens"] for b in sent] == [500])
 
+    # the question and the answer share a model's context
+    used = [1000]
+
+    def shared(wording):
+        def answer(body):
+            n = body["max_tokens"]
+            return said() if n + used[0] <= 8192 else refuse(wording % {"all": n + used[0], "used": used[0], "asked": n})
+        return answer
+    for who, wording in (
+            ("vLLM", "This model's maximum context length is 8192 tokens. However, you requested %(all)d tokens "
+                     "(%(used)d in the messages, %(asked)d in the completion). Please reduce the length of the messages."),
+            ("newer vLLM", "'max_tokens' or 'max_completion_tokens' is too large: %(asked)d. This model's maximum context "
+                           "length is 8192 tokens and your request has %(used)d input tokens (%(asked)d > 8192 - %(used)d)."),
+            ("OpenRouter", "This endpoint's maximum context length is 8,192 tokens. However, you requested about %(all)d "
+                           "tokens (%(used)d of text input, %(asked)d in the output). Please reduce the length of either one."),
+            ("SGLang", "Requested token count exceeds the model's maximum context length of 8192 tokens. You requested a total "
+                       "of %(all)d tokens: %(used)d tokens from the input messages and %(asked)d tokens for the completion.")):
+        used[0] = 1000
+        _, sent = ask("other", shared(wording))
+        check(who + ": a full context leaves what the question doesn't take", [b["max_tokens"] for b in sent] == [16384, 7192],
+              [b["max_tokens"] for b in sent])
+        used[0] = 200
+        _, sent = ask("other", shared(wording), fresh=False, max_tokens=7900)
+        check(who + ": and the next request isn't held to it", [b["max_tokens"] for b in sent] == [7900],
+              [b["max_tokens"] for b in sent])
+        used[0] = 8100
+        got = raises(ask, "other", shared(wording))
+        check(who + ": a question with no room left is said", "context length" in got and len(HEARD) == 1, (got, len(HEARD)))
+
     check("a refusal about something else isn't tried again",
           "bad thing" in raises(ask, "openai", refuse("bad thing")) and len(HEARD) == 1)
     wrong = raises(ask, "openai", refuse("reasoning_effort max_tokens 9000 8000 7000 6000 5000 4000"))

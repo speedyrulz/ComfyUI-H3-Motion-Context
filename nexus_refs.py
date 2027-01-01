@@ -43,7 +43,8 @@ def input_path(name):
         return None
     root = os.path.realpath(folder_paths.get_input_directory())
     p = os.path.realpath(os.path.join(root, fn))
-    if p != root and not p.startswith(root + os.sep):
+    # a drive's root already ends in one
+    if p != root and not p.startswith(root.rstrip(os.sep) + os.sep):
         return None
     return p if os.path.isfile(p) else None
 
@@ -94,10 +95,12 @@ def read_frames(container, vs, target):
     """Up to `target` frames at 24 fps, as one uint8 array [N, H, W, 3]
     filled in place (no list of frames, no stacked copy). Frames are picked
     by their time stamps (slots_reached); a frame of another size is
-    scaled to the first frame's."""
+    scaled to the first frame's. A phone's video comes out upright."""
     import numpy as np
+    from .nexus_song import decode_frames
+    from .video_out import quarter_turns
     out, i, tb, start = None, 0, vs.time_base, None
-    for frame in container.decode(vs):
+    for frame in decode_frames(container, vs):
         if i >= target:
             break
         t = float(frame.pts * tb) if (frame.pts is not None and tb) \
@@ -108,10 +111,13 @@ def read_frames(container, vs, target):
         if reach <= i:
             continue
         if out is None:
-            out = np.empty((target, frame.height, frame.width, 3), np.uint8)
-        if (frame.height, frame.width) != out.shape[1:3]:
-            frame = frame.reformat(width=out.shape[2], height=out.shape[1])
-        out[i:reach] = frame.to_ndarray(format="rgb24")
+            size, turn = (frame.width, frame.height), quarter_turns(frame)
+        if (frame.width, frame.height) != size:
+            frame = frame.reformat(width=size[0], height=size[1])
+        picture = np.rot90(frame.to_ndarray(format="rgb24"), turn)
+        if out is None:
+            out = np.empty((target,) + picture.shape, np.uint8)
+        out[i:reach] = picture
         i = reach
     if out is None:
         return np.empty((0, 1, 1, 3), np.uint8)
@@ -140,7 +146,9 @@ def decode_video(name, cap_frames, want_audio=True):
             seconds = float(container.duration) / 1_000_000.0
         elif vs.frames and src_fps:
             seconds = vs.frames / src_fps
-        est = int(seconds * REF_FPS) if seconds else int(
+        # rounded: a file's length is kept to the microsecond, so 107 frames
+        # come out as 106.99999. One too many is put right below.
+        est = int(seconds * REF_FPS + 0.5) if seconds else int(
             (vs.frames or 0) * REF_FPS / (src_fps or REF_FPS))
         target = legal_ref_length(max(est, MIN_REF_FRAMES), cap_frames)
         if target < MIN_REF_FRAMES:
@@ -169,6 +177,7 @@ def decode_audio(name, seconds=None):
     import av
     import numpy as np
     import torch
+    from .nexus_song import decode_frames
 
     path = input_path(name)
     if not path:
@@ -185,7 +194,7 @@ def decode_audio(name, seconds=None):
                                       rate=rate)
         chunks, got = [], 0
         want = int(seconds * rate) if seconds else None
-        for frame in container.decode(a):
+        for frame in decode_frames(container, a):
             for out in (resampler.resample(frame) or []):
                 arr = out.to_ndarray()
                 chunks.append(arr)

@@ -11,6 +11,7 @@ Standard library only.
 import filecmp
 import os
 import shutil
+import stat
 import threading
 import uuid
 
@@ -28,6 +29,8 @@ KINDS = {
 CAP = 5000                  # newest files listed
 COPIES = "from_output"
 _LOCK = threading.Lock()
+# what a folder junction (mklink /J) is tagged with; only Windows has them
+_JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
 def _root(where):
@@ -45,6 +48,13 @@ def find(where, name):
     if where == "input":
         return input_path(name)
     return view.output_file("", name)
+
+
+def _is_junction(entry):
+    """A junction is a link to another folder, but not a symlink to Python.
+    DirEntry.is_junction() needs Python 3.12."""
+    return _JUNCTION is not None and getattr(
+        entry.stat(follow_symlinks=False), "st_reparse_tag", 0) == _JUNCTION
 
 
 def listing(where, kind):
@@ -72,6 +82,8 @@ def listing(where, kind):
                             e.name == view.TAKES_SUB
                             or (e.name == "frames" and "manifest.json" in names)):
                         continue
+                    if _is_junction(e):
+                        continue
                     todo.append(e.path)
                     continue
                 if not e.name.lower().endswith(exts) or ".part." in e.name \
@@ -80,10 +92,13 @@ def listing(where, kind):
                 st = e.stat()
             except OSError:
                 continue
-            found.append({"name": os.path.relpath(e.path, root).replace(os.sep, "/"),
+            found.append({"name": e.path,
                           "size": int(st.st_size), "time": float(st.st_mtime)})
     found.sort(key=lambda f: f["time"], reverse=True)
-    return {"files": found[:CAP], "more": max(0, len(found) - CAP)}
+    files = found[:CAP]
+    for f in files:     # only the ones sent: relpath is slow on a full folder
+        f["name"] = os.path.relpath(f["name"], root).replace(os.sep, "/")
+    return {"files": files, "more": max(0, len(found) - CAP)}
 
 
 def bring(name):

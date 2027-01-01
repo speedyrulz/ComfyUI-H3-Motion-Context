@@ -350,8 +350,9 @@ def enhance(st, user_root, refmods=None, on_wait=None, watch=None):
 
 def picture_bytes(path, edge=CAPTION_EDGE):
     """A picture file as PNG bytes, its longest side at most `edge`."""
+    from PIL import ImageOps
     with open_picture(path) as im:
-        im = im.convert("RGB")
+        im = ImageOps.exif_transpose(im).convert("RGB")     # upright, as Load Image gives it
         im.thumbnail((edge, edge))
         buf = io.BytesIO()
         im.save(buf, format="PNG")

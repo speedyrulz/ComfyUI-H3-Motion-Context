@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import random
+import re
 
 log = logging.getLogger("h3_motion_context")
 
@@ -194,8 +195,11 @@ def make_stem(plan, wave, rate, report):
         return None, {"name": "", "source": "none", "chosen": True,
                       "samples": samples, "rate": rate}
     song = plan["song"]
-    digest = song.get("hash") or mv_project.file_hash(input_path(song["name"]))
-    digest = str(digest)[:16]
+    digest = str(song.get("hash") or "")
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        # a shared project may say anything here, and it becomes a file name
+        digest = mv_project.file_hash(input_path(song["name"]))
+    digest = digest[:16]
 
     def made(name, kind):
         got, _ = nexus_song.decode(name)
@@ -348,7 +352,7 @@ def analyse(pid, job, report):
     typed = bool(text) and not heard and text != lyrics.get("auto")
     if not heard:
         report(0.35, "Finding the singing")
-        vocal = mv_audio.analyse(mix, rate, stem, []).get("vocal") or []
+        vocal = mv_audio.vocal_spans(mix, rate, stem)
         check()
         got = _transcribe(plan, mix, rate, stem, vocal, report, notes, typed)
         if got:

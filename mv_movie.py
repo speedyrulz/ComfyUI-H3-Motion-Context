@@ -198,7 +198,7 @@ def read_frames(path, first, count):
     got = 0
     with av.open(path) as container:
         stream = next(s for s in container.streams if s.type == "video")
-        stream.thread_type = "AUTO"
+        stream.codec_context.thread_type = "AUTO"
         for k, frame in enumerate(container.decode(stream)):
             if k < first:
                 continue

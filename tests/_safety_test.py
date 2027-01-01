@@ -5,7 +5,9 @@
 - point My own server at anything but a plain server address, follow a
   redirect, reach a cloud provider's internal services, or be shown what an
   address that is no LLM server answered
+- have a proxy meant for the internet read what goes to the user's own server
 - make Windows contact another computer with a \\\\server\\share path
+- have Story read a picture outside ComfyUI's folders
 - read this computer's folders out of a message
 - open a playlist dressed up as a video, or a picture that makes Pillow start
   another program
@@ -19,6 +21,7 @@ Needs PyAV and Pillow. Everything runs on this computer.
 import json
 import os
 import sys
+import socket
 import tempfile
 import threading
 import types
@@ -139,6 +142,90 @@ def addresses():
         srv.server_close()
 
 
+def proxies():
+    """HTTP_PROXY is set for the internet on many computers, often without an
+    exception for this one."""
+    heard = {"server": [], "proxy": []}
+
+    def listen(who, code):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _any(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                heard[who].append(self.path)
+                body = json.dumps({"choices": [{"message": {"content": "hello"}}]}).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST = _any
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+    own, proxy = listen("server", 200), listen("proxy", 502)
+    was = {k: os.environ.pop(k) for k in list(os.environ) if k.lower().endswith("_proxy")}
+    os.environ["http_proxy"] = "http://127.0.0.1:%d" % proxy.server_address[1]
+    try:
+        for host in ("127.0.0.1", "localhost"):
+            try:
+                said = llm.chat("http://%s:%d" % (host, own.server_address[1]), "s", "u", api_key="KEY")
+            except RuntimeError as e:
+                said = str(e)
+            check("a server on %s is asked directly" % host, said == "hello" and not heard["proxy"], (said, heard))
+        raises(llm.chat, "http://llm.example", "s", "u")
+        check("one on the internet still through the proxy", heard["proxy"] == ["http://llm.example/v1/chat/completions"], heard)
+    finally:
+        del os.environ["http_proxy"]
+        os.environ.update(was)
+        for s in (own, proxy):
+            s.shutdown()
+            s.server_close()
+    for host, near in (("192.168.1.20:1234", True), ("10.0.0.5", True), ("[::1]:8080", True), ("[fd12::5]:80", True),
+                       ("100.101.102.103:11434", True), ("my-pc:8080", True), ("nas.local", True),
+                       ("8.8.8.8", False), ("[2606:4700::1111]:443", False), ("openrouter.ai", False), ("api.openai.com:443", False)):
+        check("near: %s %s" % (host, near), getattr(llm, "_near", lambda h: None)(host) is near)
+
+
+def not_http():
+    """My own server typed with the port of something else."""
+    import safe_pkg.nexus_online as online
+    s = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            c.recv(65536)
+            c.sendall(b"SSH-2.0-SECRET\r\n")
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    url = "http://127.0.0.1:%d" % s.getsockname()[1]
+    cfg = llm.config({"own_server": True, "url": url})
+    try:
+        for name, fn in (("a render goes on", lambda: llm.free_own_server(cfg)), ("so does a write", lambda: llm.needs_room(cfg)),
+                         ("it isn't Ollama", lambda: llm.is_ollama(url))):
+            try:
+                got = fn()
+            except Exception as e:
+                got = repr(e)
+            check("something that isn't http: " + name, got is False, got)
+        for name, fn, words in (("asked", lambda: llm.chat(url, "s", "u", service=llm.OWN), "LLM server's address"),
+                                ("listed", lambda: online.models("other", url + "/v1"), "could not read")):
+            try:
+                got = fn()
+            except RuntimeError as e:
+                got = str(e)
+            except Exception as e:
+                got = repr(e)
+            check("something that isn't http, %s: said in plain words" % name, words in str(got) and "SECRET" not in str(got), got)
+    finally:
+        s.close()
+
+
 def paths():
     out = r"C:\ComfyUI\output"
     nas = r"\\truenas\media\comfy"
@@ -218,6 +305,57 @@ def pictures():
     check("nor does a tile's small copy", bool(raises(thumbs.make, eps)))
 
 
+def story_pictures():
+    """A picture a shared workflow names, as Story reads it for the LLM."""
+    from PIL import Image
+    import safe_pkg.story_sources as src
+    root = tempfile.mkdtemp(prefix="safe_")
+    fp = types.ModuleType("folder_paths")
+    for name in ("output", "input", "temp"):
+        os.makedirs(os.path.join(root, name))
+        setattr(fp, "get_%s_directory" % name, lambda n=name: os.path.join(root, n))
+
+    def annotated(name):        # older ComfyUI versions join it and no more
+        for kind in ("output", "input", "temp"):
+            if name.endswith("[%s]" % kind):
+                return os.path.join(root, kind, name[:-len(kind) - 2].strip())
+        return os.path.join(root, "input", name)
+    fp.get_annotated_filepath = annotated
+    for rel in ("private.png", "input/ok.png", "output/made.png"):
+        Image.new("RGB", (8, 8), "red").save(os.path.join(root, *rel.split("/")))
+    looked, real = [], {n: getattr(os.path, n) for n in ("isfile", "realpath")}
+    was, sys.modules["folder_paths"] = sys.modules.get("folder_paths"), fp
+    for n in real:
+        setattr(os.path, n, lambda p, *a, _n=n, **k: looked.append(str(p)) or real[_n](p, *a, **k))
+    try:
+        for name in ("ok.png", "made.png [output]"):
+            check("Story reads " + name, (src.input_jpeg(name) or b"")[:2] == b"\xff\xd8")
+        for name in ("../private.png", os.path.join(root, "private.png"), "gone.png", ""):
+            check("Story doesn't read %r" % os.path.basename(name), src.input_jpeg(name) is None)
+        try:
+            os.symlink(os.path.join(root, "private.png"), os.path.join(root, "input", "link.png"))
+        except OSError:
+            print("  skip  links: Windows gives them to administrators only")
+        else:
+            check("Story reads a link the user put in input", src.input_jpeg("link.png") is not None)
+            check("but not for a video", src._media_path("link.png") is None)
+        looked.clear()
+        for name in ("//evil/share/x.png", r"\\evil\share\x.png", "//evil/share/x.png [output]"):
+            check("nor " + name, src.input_jpeg(name) is None and not looked, looked)
+        drive = os.path.splitdrive(root)[0] + os.sep
+        fp.get_input_directory = lambda: drive
+        fp.get_annotated_filepath = lambda name: os.path.join(drive, name)
+        rel = os.path.relpath(os.path.join(root, "private.png"), drive)
+        check("an input folder that is a whole drive works", src.input_jpeg(rel) is not None)
+    finally:
+        for n, fn in real.items():
+            setattr(os.path, n, fn)
+        if was is None:
+            del sys.modules["folder_paths"]
+        else:
+            sys.modules["folder_paths"] = was
+
+
 def previews():
     from safe_pkg.nexus_node import send as tell
     sent = []
@@ -242,9 +380,12 @@ def previews():
 
 flags()
 addresses()
+proxies()
+not_http()
 paths()
 media()
 pictures()
+story_pictures()
 previews()
 print("\n%d failed: %s" % (len(FAILS), ", ".join(FAILS)) if FAILS else "\nall passed")
 sys.exit(bool(FAILS))
