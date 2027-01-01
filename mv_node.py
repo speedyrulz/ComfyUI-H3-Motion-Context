@@ -139,7 +139,7 @@ def _set_error(project, pid, text):
     if text is None:
         value = None
     else:
-        value = {"shot": None, "text": str(text)[:2000]}
+        value = {"shot": None, "text": text[:2000]}
     _quietly("save the error", project.set_error, pid, value)
 
 
@@ -517,10 +517,11 @@ class MiniMaxH3MusicVideo:
             report(stage=kind, state="stopped", final=True, note="Stopped.")
             raise
         except Exception as e:
+            text = str(e) or type(e).__name__   # some have no words
             # a render that stopped on a shot has already said which
             if project is not None and not _has_error(project, pid):
-                _set_error(project, pid, e)
-            report(stage=kind, state="error", final=True, error=str(e))
+                _set_error(project, pid, text)
+            report(stage=kind, state="error", final=True, error=text)
             raise
         finally:
             if project is not None:
