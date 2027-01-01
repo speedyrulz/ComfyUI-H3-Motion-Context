@@ -2177,7 +2177,8 @@ def rule_checks(m):
           "the job never waits for it", f._over() and f.error is None
           and f.shots[0].state == "failed" and f.bad == 1)
     f, every = farm(("idle", "idle"))
-    every[1].strikes = 1        # from a shot before this one
+    before = F._Shot({"id": "s1"})
+    every[1].strikes.add(before)
     for g in every[1:]:
         this = F._Try(f.shots[0], g, 1, "")
         f.running = [this]
@@ -2185,13 +2186,35 @@ def rule_checks(m):
             f._strike(this, RuntimeError("x"), "x")
         if g is every[1]:
             check("two failures in a row still put a worker out", g.out)
-    f.shots[0].failed, every[1].strikes = [every[1]], 0     # it made another
+    f.shots[0].failed = [every[1]]
+    every[1].strikes.clear()    # it made another
     with f.lock:
         f.running = [this]
         f._strike(this, RuntimeError("x"), "x")
-    check("a shot that fails on a second GPU is no strike for either, and "
-          "none goes below zero", [g.strikes for g in every] == [0, 0, 0]
+    check("a shot that fails on a second GPU is no strike for either",
+          [g.strikes for g in every] == [set()] * 3
           and not every[2].out, [g.strikes for g in every])
+    for ours in (True, False):
+        # A failed the shot before this one; B failed this one first
+        f, every = farm(("idle", "idle"), failed=(2,))
+        every[1].strikes.add(before)
+        this = F._Try(f.shots[0], every[1], 1, "")
+        f.running = [this]
+        with f.lock:
+            f._strike(this, RuntimeError("x"), "x", ours=ours)
+        check("its strike for another shot stays (%s)" % (
+            "this PC's own trouble" if ours else "its own"),
+            every[1].strikes == {before} and not every[1].out,
+            every[1].strikes)
+    # A failed this one, made another, and failed a third
+    f, every = farm(("idle", "idle"), failed=(1,))
+    every[1].strikes.add(before)
+    this = F._Try(f.shots[0], every[2], 1, "")
+    f.running = [this]
+    with f.lock:
+        f._strike(this, RuntimeError("x"), "x")
+    check("a strike that is gone already is not taken back from another shot",
+          every[1].strikes == {before}, every[1].strikes)
     Job.model_before = lambda self, row: 1 / 0
     check("a record that cannot be read counts as the project's model",
           takers(*farm(("idle", "idle"), before=own)) == [1, 0, 1])

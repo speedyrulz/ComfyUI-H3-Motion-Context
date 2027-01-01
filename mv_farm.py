@@ -703,7 +703,7 @@ class _Gpu:
         self.ready = kind == "master"   # a worker says so itself first
         self.busy = False
         self.ask_at = 0.0       # not before this time
-        self.strikes = 0        # errors in a row
+        self.strikes = set()    # the shots that failed here in a row
         self.made = 0
         self.preview = False
         self.length = None      # the song's, once it was found the same there
@@ -1101,7 +1101,8 @@ class Farm:
 
     def _finish(self, this, result):
         this.gpu.made += 1
-        this.gpu.strikes = self.bad = 0
+        this.gpu.strikes.clear()
+        self.bad = 0
         self._end(this, "done")
         if self.job.kind == "upscale":      # a render's is gone with save_made
             from . import mv_render as R
@@ -1167,11 +1168,12 @@ class Farm:
                     self.job.label(shot.row), gpu.name, text)
         shot.failed.append(gpu)
         shot.why = error
-        gpu.strikes += not ours
+        if not ours:
+            gpu.strikes.add(shot)
         if len(shot.failed) > 1:    # then it is the shot, not the GPUs
             for g in shot.failed:
-                g.strikes = max(0, g.strikes - 1)
-        if gpu.strikes >= 2 and gpu is not self.master:
+                g.strikes.discard(shot)
+        if len(gpu.strikes) >= 2 and gpu is not self.master:
             self._leave_out(gpu, "two shots in a row failed there: %s"
                             % text[:300])
         if len(shot.failed) > 1 or not self._others(shot):
