@@ -294,31 +294,36 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     got, tokens = refine_grid(
         (h, w), t, pinned_steps, tile_overlap, token_budget, min_tile_size,
         None if reference is None else tuple(reference.shape[3:]))
-    gr, gc, tw_px, th_px, ow_px, oh_px = got
-    rows, trows, rovl = axis_tiles(h, th_px // 16, oh_px // 16)
-    cols, tcols, covl = axis_tiles(w, tw_px // 16, ow_px // 16)
-    odd = [x * 16 for x in tcols + trows if x % 2]
-    if odd:
-        raise ValueError("%s: tile side %s is not a multiple of 32px"
-                         % (prefix, ", ".join("%dpx" % v for v in odd)))
-
     dev = video.device
-    nr, nc = len(rows), len(cols)
-    tiles = []
-    for i in range(nr):
-        for j in range(nc):
-            r0, c0, tr, tc = rows[i], cols[j], trows[i], tcols[j]
-            m = feather(tr, tc, rovl[i] or oh_px // 16, covl[j] or ow_px // 16,
-                        top=i > 0, left=j > 0, bottom=i < nr - 1,
-                        right=j < nc - 1, device=dev)
-            tile_cond = crop_keyframes(cond, h, w, r0, c0, tr, tc)
-            if reference is not None:
-                tile_cond = add_reference(tile_cond, reference, h, w, r0, c0,
-                                          tr, tc)
-            tiles.append({"r0": r0, "c0": c0, "tr": tr, "tc": tc,
-                          "cond": tile_cond,
-                          "mask": m[None, None, None]})
 
+    def build(got):
+        """The tiles of a grid, always cut from the whole conditioning."""
+        gr, gc, tw_px, th_px, ow_px, oh_px = got
+        rows, trows, rovl = axis_tiles(h, th_px // 16, oh_px // 16)
+        cols, tcols, covl = axis_tiles(w, tw_px // 16, ow_px // 16)
+        odd = [x * 16 for x in tcols + trows if x % 2]
+        if odd:
+            raise ValueError("%s: tile side %s is not a multiple of 32px"
+                             % (prefix, ", ".join("%dpx" % v for v in odd)))
+        nr, nc = len(rows), len(cols)
+        tiles = []
+        for i in range(nr):
+            for j in range(nc):
+                r0, c0, tr, tc = rows[i], cols[j], trows[i], tcols[j]
+                m = feather(tr, tc, rovl[i] or oh_px // 16,
+                            covl[j] or ow_px // 16, top=i > 0, left=j > 0,
+                            bottom=i < nr - 1, right=j < nc - 1, device=dev)
+                tile_cond = crop_keyframes(cond, h, w, r0, c0, tr, tc)
+                if reference is not None:
+                    tile_cond = add_reference(tile_cond, reference, h, w, r0,
+                                              c0, tr, tc)
+                tiles.append({"r0": r0, "c0": c0, "tr": tr, "tc": tc,
+                              "cond": tile_cond,
+                              "mask": m[None, None, None]})
+        return tiles
+
+    tiles = build(got)
+    gr, gc, tw_px, th_px, ow_px, oh_px = got
     chain = ChainNoise(chain_seed, clip_index, timeline_start, overlap_steps)
     nv_full = chain._video(video)
     na_full = chain._audio(audio)
@@ -354,7 +359,9 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     frozen = torch.zeros((1, 32, 2, int(audio.shape[-1])),
                          device=audio.device, dtype=audio.dtype)
     zero = _NoNoise(chain.seed)
-    for step in range(len(sigmas) - 1):
+
+    def one_step(step, x, tiles):
+        """x after one step: every tile sampled, then merged."""
         pair = sigmas[step:step + 2]
         acc = torch.zeros_like(x, dtype=torch.float32)
         wsum = torch.zeros((1, 1, 1, h, w), device=dev, dtype=torch.float32)
@@ -390,11 +397,15 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
             ot = out.tensors[0].to(device=dev, dtype=torch.float32)
             acc[:, :, :, r0:r0 + tr, c0:c0 + tc] += ot * td["mask"]
             wsum[:, :, :, r0:r0 + tr, c0:c0 + tc] += td["mask"][:, :, 0]
-        x = (acc / wsum.clamp(min=1e-8)).to(dtype=video.dtype)
+        done = (acc / wsum.clamp(min=1e-8)).to(dtype=video.dtype)
         if k_held:
             # back to clean, so the next step and the output see the real
             # frames, not whatever noise the step left on them
-            x[:, :, :k_held] = shown
+            done[:, :, :k_held] = shown
+        return done
+
+    for step in range(len(sigmas) - 1):
+        x = one_step(step, x, tiles)
 
     # H3MC-HOOK: the real held steps go back into the output, so nothing
     # the protection showed the model is left in the saved clip.
