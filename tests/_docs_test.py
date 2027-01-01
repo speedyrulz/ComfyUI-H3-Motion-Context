@@ -1,11 +1,12 @@
 """The README and the example workflows: links, expandable boxes, the list of
-files, and the settings saved for this pack's own nodes.
+files, the wiring, and the settings saved for this pack's own nodes.
 
 Needs numpy and torch. No ComfyUI.
 
     python tests/_docs_test.py
 """
 
+import copy
 import fnmatch
 import glob
 import importlib.util
@@ -248,6 +249,120 @@ def graphs(workflow):
     return [workflow] + workflow.get("definitions", {}).get("subgraphs", [])
 
 
+# a link's fields, in the order the main canvas saves them as a list. A
+# subgraph saves them by name.
+LINK = ("id", "origin_id", "origin_slot", "target_id", "target_slot", "type")
+
+
+def joins(a, b):
+    """Can a link of type a end at type b? "*" takes anything, and a slot can
+    name several types."""
+    a, b = (set(str(x).upper().split(",")) for x in (a, b))
+    return "*" in a | b or bool(a & b)
+
+
+def link_faults(graph):
+    """Each link has two ends that list it and take its type, and no slot
+    lists a link that isn't there or goes elsewhere."""
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    links, seen = [], set()
+    # (node, "inputs" or "outputs", slot number) -> the links it lists
+    listed = {(n["id"], side, k): (slot.get("links") or []) if side ==
+              "outputs" else [x for x in [slot.get("link")] if x is not None]
+              for n in graph["nodes"] for side in ("inputs", "outputs")
+              for k, slot in enumerate(n.get(side) or [])}
+    edges = {}
+    # a subgraph's own inputs and outputs are on its edge, under a negative id.
+    # Seen from inside, its inputs are where links start.
+    for edge, side, own in (("inputNode", "outputs", "inputs"),
+                            ("outputNode", "inputs", "outputs")):
+        if edge in graph:
+            edges[graph[edge]["id"]] = graph[own]
+            for k, slot in enumerate(graph[own]):
+                listed[graph[edge]["id"], side, k] = slot["linkIds"]
+    for link in graph["links"]:
+        link = link if isinstance(link, dict) else dict(zip(LINK, link))
+        links.append(link)
+        if link["id"] in seen:
+            yield "link %s is there twice" % link["id"]
+        seen.add(link["id"])
+        for end, side in (("origin", "outputs"), ("target", "inputs")):
+            node, k = link[end + "_id"], link[end + "_slot"]
+            where = "link %s, %s %s slot %s: " % (link["id"], end, node, k)
+            if (node, side, k) not in listed:
+                yield where + "not there"
+                continue
+            slot = edges[node][k] if node in edges else nodes[node][side][k]
+            if link["id"] not in listed[node, side, k]:
+                yield where + "doesn't list it"
+            if not joins(link["type"], slot["type"]):
+                yield where + "%s into %s" % (link["type"], slot["type"])
+    ends = {(link[end + "_id"], side, link[end + "_slot"], link["id"])
+            for link in links
+            for end, side in (("origin", "outputs"), ("target", "inputs"))}
+    for (node, side, k), ids in listed.items():
+        for x in ids:
+            if (node, side, k, x) not in ends:
+                yield "node %s, %s %s lists link %s, which isn't there" % (
+                    node, side, k, x)
+
+
+def model_names(flow):
+    return {x for g in graphs(flow) for n in g["nodes"]
+            for x in n.get("widgets_values") or []
+            if str(x).endswith(MODEL_FILES)}
+
+
+def starter_faults(flow, known_models):
+    """What keeps the starter a starter: it opens without another pack, one
+    prompt box drives it, and its first run makes clip 1."""
+    def of(kind):
+        return [n for n in flow["nodes"] if n["type"] == kind]
+
+    def first(kind, name):
+        k = [w[0] for w in widgets(NODES[kind])].index(name)
+        return [n["widgets_values"][k] for n in of(kind)]
+
+    for n in flow["nodes"]:
+        if n["type"] not in NODES and n["type"] != "MarkdownNote" \
+                and n["properties"].get("cnr_id") != "comfy-core":
+            yield "%s is from another pack" % n["type"]
+    if flow.get("definitions", {}).get("subgraphs"):
+        yield "has a subgraph"
+    if of("MiniMaxH3MotionContextStory"):
+        yield "has a Story node, which needs an LLM"
+    boxes = of("PrimitiveStringMultiline")
+    if len(boxes) != 1:
+        yield "%d prompt boxes" % len(boxes)
+    for kind in ("MiniMaxH3ImageToVideo", "MiniMaxH3MotionContextSaveLatent"):
+        wired = [i["link"] for n in of(kind) for i in n["inputs"]
+                 if i["name"] == "prompt"]
+        if len(wired) != 1 or wired[0] not in [
+                x for n in boxes for x in n["outputs"][0]["links"] or []]:
+            yield "the prompt box doesn't reach %s" % kind
+    # a fixed seed gives the same clip again on Run/Re-roll
+    if [n["widgets_values"][1] for n in of("RandomNoise")] != ["randomize"]:
+        yield "the seed isn't on randomize"
+    if first("MiniMaxH3MotionContextLoadLatent", "clip_index") != [0]:
+        yield "Load isn't at 0"
+    if first("MiniMaxH3MotionContextSaveLatent", "clip_index") != [1]:
+        yield "Save isn't at 1"
+    names = model_names(flow)
+    if len(names) != 4:
+        yield "%d models" % len(names)
+    for x in sorted(names - known_models):
+        yield "%s isn't a model of the fl2va file" % x
+
+
+def broken(faults, flow, breaks):
+    """The breaks a check misses: each is done to a copy of a good file."""
+    for name, damage in breaks.items():
+        bad = copy.deepcopy(flow)
+        damage(bad)
+        if not list(faults(bad)):
+            yield name
+
+
 TMP = tempfile.TemporaryDirectory()
 NODES = load_pack()
 workflows = sorted(glob.glob(os.path.join(HERE, "example_workflows", "*.json")))
@@ -258,6 +373,8 @@ for path in workflows:
         flow = json.load(f)
     nodes = [n for g in graphs(flow) for n in g["nodes"]]
     check(short + ": in the README", [] if short in in_view() else [short])
+    check(short + ": every link has both its ends",
+          [x for g in graphs(flow) for x in link_faults(g)])
     check(short + ": this pack's nodes exist",
           [n["type"] for n in nodes
            if n["type"].startswith(("MiniMaxH3MotionContext", "MiniMaxH3Chain",
@@ -301,6 +418,82 @@ for path in workflows:
     story = any(n["type"] == "MiniMaxH3MotionContextStory" for n in nodes)
     check(short + ": its note says where the prompt goes",
           ["no note"] if story and "Where the prompt goes" not in notes else [])
+
+
+def example(name):
+    with open(os.path.join(HERE, "example_workflows", name),
+              encoding="utf-8") as f:
+        return json.load(f)
+
+
+def node(flow, kind):
+    return next(n for n in flow["nodes"] if n["type"] == kind)
+
+
+starter = example("H3 Starter v1.0.json")
+full = example("H3-Motion-Context v1.0 fl2va.json")
+MODELS = model_names(full)
+
+
+def starter_check(flow):
+    return starter_faults(flow, MODELS)
+
+
+check("the starter needs nothing else and starts at clip 1",
+      starter_check(starter))
+
+# the checks themselves: each has to see its own kind of damage
+SAVE = "MiniMaxH3MotionContextSaveLatent"
+LOAD = "MiniMaxH3MotionContextLoadLatent"
+BOX = "PrimitiveStringMultiline"
+check("the link check sees a broken canvas", broken(link_faults, starter, {
+    "a node is gone": lambda f: f["nodes"].remove(node(f, "VAEDecode")),
+    "a slot number is wrong": lambda f: f["links"][0].__setitem__(4, 99),
+    "the output doesn't list it": lambda f: node(
+        f, BOX)["outputs"][0]["links"].pop(),
+    "the input doesn't list it": lambda f: node(
+        f, "VAEDecode")["inputs"][0].update(link=None),
+    "the types differ": lambda f: f["links"][0].__setitem__(5, "AUDIO"),
+    "a link is gone": lambda f: f["links"].pop(),
+    "a link is there twice": lambda f: f["links"].append(f["links"][0]),
+    "an edge id on the main canvas": lambda f: f["links"][0].__setitem__(
+        1, -10)}))
+check("the link check sees a broken subgraph", broken(
+    link_faults, full["definitions"]["subgraphs"][0], {
+        "a slot of the edge is gone": lambda g: g["inputs"].pop(),
+        "the edge doesn't list it": lambda g: g["outputs"][0].update(
+            linkIds=[]),
+        "the edge lists one too many": lambda g: g["inputs"][0][
+            "linkIds"].append(9999),
+        "the types differ": lambda g: g["links"][0].update(type="AUDIO"),
+        "a node is gone": lambda g: g["nodes"].pop()}))
+check("the starter check sees a file that isn't a starter", broken(
+    starter_check, starter, {
+        "another pack's node": lambda f: node(
+            f, "VAEDecode")["properties"].update(cnr_id="comfyui-kjnodes"),
+        "a node of no known pack": lambda f: node(
+            f, "VAEDecode").update(properties={}),
+        "two prompt boxes": lambda f: f["nodes"].append(node(f, BOX)),
+        "the prompt misses Image to Video": lambda f: next(
+            i for i in node(f, "MiniMaxH3ImageToVideo")["inputs"]
+            if i["name"] == "prompt").update(link=None),
+        "the prompt misses Save Latent": lambda f: next(
+            i for i in node(f, SAVE)["inputs"]
+            if i["name"] == "prompt").update(link=None),
+        "a Story node": lambda f: f["nodes"].append(
+            {"type": "MiniMaxH3MotionContextStory", "properties": {}}),
+        "a subgraph": lambda f: f.update(definitions=full["definitions"]),
+        "a fixed seed": lambda f: node(
+            f, "RandomNoise").update(widgets_values=[42, "fixed"]),
+        "Load at 1": lambda f: node(
+            f, LOAD)["widgets_values"].__setitem__(1, 1),
+        "Save at 2": lambda f: node(
+            f, SAVE)["widgets_values"].__setitem__(1, 2),
+        "another model": lambda f: node(
+            f, "UNETLoader")["widgets_values"].__setitem__(
+                0, "mine.safetensors"),
+        "a model is missing": lambda f: f["nodes"].remove(
+            node(f, "VAELoader"))}))
 TMP.cleanup()
 
 if FAILS:
