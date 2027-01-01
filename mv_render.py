@@ -482,13 +482,19 @@ def recut(old, new, progress):
 
 
 def _record_picks(plan_id, progress, now):
-    """Writes down the takes in use that were picked since the last job."""
+    """Writes down the takes in use that were picked since the last job, and
+    forgets a failed render of a shot that is finished all the same, because
+    what was changed for it was put back."""
     from . import mv_project
     saved = progress.setdefault("shots", {})
     for shot_id, (_, made) in now.items():
         if made is not None and saved.get(shot_id) != made:
             mv_project.save_made(plan_id, shot_id, made)
             saved[shot_id] = made
+    done = [k for k in progress.get("failed") or ()
+            if k in now and now[k][0] == DONE]
+    if done:
+        mv_project.clear_failed(plan_id, "render", done)
 
 
 # ---------------------------------------------------------------------------

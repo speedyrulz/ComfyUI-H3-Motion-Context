@@ -863,6 +863,27 @@ def carry_on_checks(m, a, b):
     check("an error without words is named by its kind", p["failed"]["s1"][
         "text"] == p["last_error"]["text"] == "MemoryError", p["failed"])
 
+    # what was changed for a failed try is put back
+    m.project(CUTS[:2])
+    bad.clear()
+    m.job()
+
+    def words(text):
+        m.change(lambda p: p["shots"][1].update(prompt=text,
+                                                prompt_edited=True))
+    kept = m.J.load(m.id)["shots"][1]["prompt"]
+    for again in (lambda: m.job(shots="changed"),
+                  lambda: m.job(kind="upscale")):
+        words("another prompt")
+        bad[("render", "another prompt")] = 1
+        m.job(shots="changed", error=True)
+        failed = listed()
+        words(kept)
+        again()
+        check("a finished shot is not listed as failed any more",
+              failed == {"s2": "render"} and listed() == {}
+              and m.status()["s2"] == "done", (failed, listed(), m.status()))
+
     # Stop keeps what is written down
     m.project(single)
     failing("render", "s1")
