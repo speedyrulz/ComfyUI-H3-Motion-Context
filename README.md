@@ -10,10 +10,10 @@ sounds similar. Repeat as long as you like.
 There are three ways to use the pack:
 
 - **H3 Motion Context Nexus** is the whole job in one node: models, prompt,
-  clips, chaining, upscale, movie and players. See "Nexus, the all-in-one
-  node" below.
+  clips, chaining, upscale, movie and players. See [Nexus, the all-in-one
+  node](#nexus-the-all-in-one-node).
 - **H3 Music Video** turns a whole song into a lip synced music video. See
-  "H3 Music Video" below.
+  [H3 Music Video](#h3-music-video-a-whole-song-lip-synced).
 - **The separate nodes** go into your own workflow. The rest of this README
   is about those, and how chaining works is the same in both.
 
@@ -25,6 +25,27 @@ what moved. A loud failure beats a bad render you don't notice.
 Requires ComfyUI 0.34.0 or newer, which is where H3 gained arbitrary
 keyframe anchors. Version 0.3.1 runs on that and on everything older;
 see [CHANGELOG.md](CHANGELOG.md).
+
+## Contents
+
+- [中文 · 日本語 · 한국어](#中文--日本語--한국어): a short start in each language
+- [Why this exists](#why-this-exists)
+- [Install](#install), and the [example workflows](#example-workflows)
+- [Nexus](#nexus-the-all-in-one-node), the whole job in one node
+- [Story](#story-an-llm-writes-the-whole-chain): an LLM writes the chain, and
+  [which LLM to use](#which-llm)
+- [H3 Music Video](#h3-music-video-a-whole-song-lip-synced), also on
+  [several GPUs](#several-gpus-at-once)
+- The separate nodes: [Wiring](#wiring), [Settings](#settings),
+  [Low-res refine](#low-res-refine), [Sparse attention](#sparse-attention),
+  [Upscaling a chain](#upscaling-a-chain) and [H3 Disk Decode](#h3-disk-decode)
+- [Writing prompts for a chain](#writing-prompts-for-a-chain)
+- [Limitations](#limitations) and the
+  [recommended starting point](#recommended-starting-point)
+- [Testing](#testing), [Upgrading](#upgrading), [Credits](#credits) and
+  [Files](#files)
+
+Click a line with a small triangle to open the details under it.
 
 ## 中文 · 日本語 · 한국어
 
@@ -39,7 +60,7 @@ their names are kept as they are.
 **安装**
 
 1. 需要 ComfyUI 0.34.0 或更新版本。
-2. 把本节点包的文件夹放进 `ComfyUI/custom_nodes/`，然后重启 ComfyUI。
+2. 在 `ComfyUI/custom_nodes/` 中运行 `git clone https://github.com/speedyrulz/ComfyUI-H3-Motion-Context.git`（或下载 ZIP 并解压到那里），然后重启 ComfyUI。
 3. Nexus 是为 ComfyUI 的经典节点界面设计的，请关闭 Nodes 2.0。
 
 **快速开始**
@@ -67,7 +88,7 @@ their names are kept as they are.
 **インストール**
 
 1. ComfyUI 0.34.0 以降が必要です。
-2. このパックのフォルダを `ComfyUI/custom_nodes/` に入れて、ComfyUI を再起動します。
+2. `ComfyUI/custom_nodes/` で `git clone https://github.com/speedyrulz/ComfyUI-H3-Motion-Context.git` を実行し（または ZIP をダウンロードしてそこに展開し）、ComfyUI を再起動します。
 3. Nexus は ComfyUI の従来のノード表示向けに作られています。Nodes 2.0 はオフにしてください。
 
 **はじめかた**
@@ -95,7 +116,7 @@ their names are kept as they are.
 **설치**
 
 1. ComfyUI 0.34.0 이상이 필요합니다.
-2. 이 팩의 폴더를 `ComfyUI/custom_nodes/`에 넣고 ComfyUI를 다시 시작합니다.
+2. `ComfyUI/custom_nodes/`에서 `git clone https://github.com/speedyrulz/ComfyUI-H3-Motion-Context.git`을 실행하고(또는 ZIP을 내려받아 그곳에 풀고) ComfyUI를 다시 시작합니다.
 3. Nexus는 ComfyUI의 기존 노드 화면에 맞춰 만들어졌습니다. Nodes 2.0은 꺼 주세요.
 
 **시작하기**
@@ -124,6 +145,11 @@ need, use it. You do not need this pack for it.
 Chaining is a different problem, and two parts of it are still unsolved
 by anything else.
 
+This pack carries the previous clip's picture over without going through
+pixels, and continues its sound instead of starting a new take.
+
+<details><summary>The two problems, and which node does what</summary>
+
 **The picture goes out to pixels and back at every link.** Add Guide takes
 images and encodes them. Chain through it and every join costs a decode, a
 resize and a re-encode. That round trip is where the color drift and the
@@ -138,21 +164,44 @@ into the sound that already played. That is the difference between the
 model continuing your track and the model writing something that sounds
 like it, and on anything with a beat you hear it immediately.
 
-Everything else here follows from those two: the Trim node that removes
-the carried head from the delivery, the Save/Load Latent pair that carries
-a clip across without touching pixels, the Seam Probe that measures
-whether a join is a real continuation or a convincing imitation, and
-Chain Upscale, which takes a finished chain to a higher resolution
-without reopening the joins.
+Everything else here follows from those two:
 
-Audio was the harder half, and it's the more useful half, since H3
-generates picture and sound together. See "Why the audio needed work"
-below if you care how.
+- the Trim node that removes the carried head from the delivery,
+- the Save/Load Latent pair that carries a clip across without touching pixels,
+- the Seam Probe that measures whether a join is a real continuation or a
+  convincing imitation,
+- and Chain Upscale, which takes a finished chain to a higher resolution
+  without reopening the joins.
+
+Audio was the harder half, and it's the more useful half, since H3 generates
+picture and sound together. See [Why the audio needed
+work](#why-the-audio-needed-work) below if you care how.
+
+</details>
 
 ## Install
 
-Drop the folder in `ComfyUI/custom_nodes/` and restart. At startup you'll
-just see:
+1. Open a command window in `ComfyUI/custom_nodes/` and run
+   `git clone https://github.com/speedyrulz/ComfyUI-H3-Motion-Context.git`,
+   or download the ZIP from GitHub and unpack it there.
+2. Restart ComfyUI and refresh the page.
+
+To update, run `git pull` in the pack's folder, then do step 2 again.
+
+**This is a fork** of
+[NikoDemon80/ComfyUI-H3-Motion-Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context)
+that adds H3 Music Video and workers. ComfyUI Manager installs the original,
+which has neither, so do not use it for this, and never keep both.
+
+Upscaling needs one more pack and a model file; see
+[Requirements](#requirements) under [Upscaling a chain](#upscaling-a-chain).
+
+If you had the separate ComfyUI-H3-Disk-Upscale pack installed, remove
+it. This pack replaces it.
+
+<details><summary>What you'll see in the console</summary>
+
+At startup you'll just see:
 
 ```
 h3_motion_context: nodes registered. ComfyUI is not modified; the layout
@@ -174,11 +223,37 @@ On ComfyUI 0.33.4 or older the node says so and points you at version
 rather than a version number, so a nightly or a fork gets the right
 answer.
 
-Upscaling needs one more pack and a model file; see "Requirements" under
-"Upscaling a chain".
+</details>
 
-If you had the separate ComfyUI-H3-Disk-Upscale pack installed, remove
-it. This pack replaces it.
+### Example workflows
+
+They are in `example_workflows/`. In ComfyUI, open Workflow, Browse Templates
+and pick this pack's name.
+
+| Workflow | What it makes |
+|---|---|
+| `H3-Motion-Context v1.0 Ref2va.json` | A chain from reference pictures. |
+| `H3-Motion-Context v1.0 fl2va.json` | A chain from a first frame, a last frame or both. |
+| `H3 Music Video v1.1.json` | A music video. It needs no other pack to open. |
+
+In the first two files, the prompt comes from the **H3 Motion Context Story** node,
+which needs an LLM that can see pictures: [which one](#which-llm). To write the
+prompts yourself, follow "Where the prompt goes" in the workflow's Quick Start
+note.
+
+Those two also use nodes from other packs:
+
+| Pack | For | Without it |
+|---|---|---|
+| ComfyUI-Easy-Use | the numbers in the Control Panel | needed |
+| ComfyUI-KJNodes | Chunk FeedForward | delete the node and wire the model past it |
+| Roycho's Geiru Context Suite | the Geiru Motion Context Adapter | delete the node and wire the model and latent past it |
+| CRT-Nodes | the timer | delete the node |
+| Video Oasis preview | playing the low-res clip | put a Save Video node in its place |
+
+ComfyUI Manager can install the first two and CRT-Nodes. The upscale needs its own
+pack and model: see [Requirements](#requirements). Both files were saved with
+ComfyUI 0.48.0, so an older one can lack some of their nodes.
 
 ## Nexus, the all-in-one node
 
@@ -195,33 +270,40 @@ Add **H3 Motion Context Nexus** to an empty canvas. Nothing needs wiring.
 Every section has hover tips, and the **Help** section covers each part.
 Ctrl K searches settings and help together.
 
+Nexus is built for ComfyUI's classic node look. Parts of it, scrolling
+among them, do not work under Nodes 2.0, and a bar at the top says so while
+it is on.
+
+Some options need another pack:
+
+| For | Install |
+|---|---|
+| Upscaling | [Comfyui-MMH3-UltimateUpscale](https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale) and its model, see [Requirements](#requirements) |
+| Spectrum | [ComfyUI-Spectrum-MiniMax-H3](https://github.com/xmarre/ComfyUI-Spectrum-MiniMax-H3) |
+| GGUF models | ComfyUI-GGUF |
+| Sage Attention, Chunk FeedForward | KJNodes (Sage also needs a recent `sageattention`) |
+| RefMods | ComfyUI-MiniMaxH3Mod |
+| Spark in Sparse Attention | ComfyUI 0.48.0 or newer |
+| Geiru protection | Roycho's Geiru Context Suite |
+
+<details><summary>Clips: modes, references, takes and sampling</summary>
+
 - **Modes:** Text, First / Last (start picture, end picture or both) and
   Reference (pictures, video, sound and RefMods).
-- **Reference size:** Match sizes reference pictures to the clip, Max keeps
-  up to 2048 on the short side, and Size lets you pick anything from 256 to
-  2048. Bigger keeps more detail but makes every step slower, so Size is
-  there to find the balance. Pictures are never enlarged, and your files
-  aren't changed.
+- **Reference size:** Match sizes reference pictures to the clip, Max keeps up
+  to 2048 on the short side, and Size lets you pick anything from 256 to 2048.
+  - Bigger keeps more detail but makes every step slower, so Size is there to
+    find the balance.
+  - Pictures are never enlarged, and your files aren't changed.
 - **Adding files:** references, first and last frames and audio tracks are
-  picked in a menu inside Nexus, so it stays in full screen. It shows
-  ComfyUI's input and output folders, newest first. A file picked in output
-  is copied into `input/from_output`. To have a folder of your own there,
-  put it in `ComfyUI/input`. **Browse PC** opens your computer's own file
-  window, which leaves full screen. Dropping and pasting work too.
+  picked in a menu inside Nexus, so it stays in full screen.
+  - It shows ComfyUI's input and output folders, newest first.
+  - A file picked in output is copied into `input/from_output`. To have a
+    folder of your own there, put it in `ComfyUI/input`.
+  - **Browse PC** opens your computer's own file window, which leaves full
+    screen. Dropping and pasting work too.
 - **Takes:** every run of a clip is kept. Switch between them at any time;
   each keeps its own upscale.
-- **Audio track:** one song, voice or other sound under the whole chain.
-  Pick where clip 1 starts and every later clip finds its own part, held
-  frames and Geiru drop included. Finished clips and movies carry the
-  original sound, not the model's copy of it. The waveform under the
-  players zooms, scrubs, loops and plays each join, and Start and End
-  drag into place.
-- **Making room:** drag the bar above the audio track up for a taller waveform
-  and lyrics, down for taller players, and double-click it to put it back.
-  **Hide buttons**, at the bar's right end, leaves only the waveform and the
-  lyrics. Click **Scene bar** or **Clips** under a player to fold the clips
-  away. Drag between the columns for their widths. Full screen remembers its
-  own sizes.
 - **Custom sigmas** (Clip, More settings): type the main pass's noise levels
   yourself, for models made for an exact list. It replaces Steps and
   Scheduler, and **Fill from scheduler** gives you their numbers to start
@@ -236,36 +318,65 @@ Ctrl K searches settings and help together.
   upscale, which work from the saved latent.
 - **Live preview:** the switch above the low-res player. See
   [Live preview](#live-preview).
-- **Refine, upscale, 48 fps and sharpen** are built in, with the same code
-  as the separate nodes.
+
+</details>
+
+<details><summary>Audio track, players and room on the screen</summary>
+
+- **Audio track:** one song, voice or other sound under the whole chain. Pick
+  where clip 1 starts and every later clip finds its own part, held frames and
+  Geiru drop included.
+  - Finished clips and movies carry the original sound, not the model's copy of
+    it.
+  - The waveform under the players zooms, scrubs, loops and plays each join,
+    and Start and End drag into place.
+- **Players:** low-res and upscaled, side by side or one at a time. **Link
+  players** makes them play, pause and seek together, and the magnifier shows
+  the pixels up close.
+- **Making room:** drag the bar above the audio track up for a taller waveform
+  and lyrics, down for taller players, and double-click it to put it back.
+  - **Hide buttons**, at the bar's right end, leaves only the waveform and the
+    lyrics.
+  - Click **Scene bar** or **Clips** under a player to fold the clips away.
+  - Drag between the columns for their widths.
+  - Full screen remembers its own sizes.
+
+</details>
+
+<details><summary>Prompts: Story, Time lyrics and the enhancer</summary>
+
 - **Story:** switch the Prompt tab from Single clip to Story and an LLM writes
   the whole chain from one idea. See [Story in Nexus](#story-in-nexus).
 - **Time lyrics:** finds when each line and word of your song is sung, so
   every clip of a music video gets its own words. See
   [Timing the lyrics](#timing-the-lyrics).
-- **Enhancer:** rewrites your prompt and describes your pictures with an
-  LLM on your own machine (llama.cpp, or any server that speaks the OpenAI
-  chat API) or at an [online service](#online-services). **Extra flags** under the enhancer's settings adds your own
-  llama-server flags to its start line (see Story, Which LLM).
-- **Speed and memory:** Sage, ComfyUI's attention backends and Sparse
-  Attention (Sol-Attn, Spark or SLA). The join is kept at full attention
-  without any setup. **Memory** plans for an 8, 16, 24 or 32 GB card.
+- **Enhancer:** rewrites your prompt and describes your pictures with an LLM on
+  your own machine (llama.cpp, or any server that speaks the OpenAI chat API)
+  or at an [online service](#online-services).
+  - **Extra flags** under the enhancer's settings adds your own llama-server
+    flags to its start line (see [Which LLM](#which-llm)).
+
+</details>
+
+<details><summary>Upscale, speed, presets and files</summary>
+
+- **Refine, upscale, 48 fps and sharpen** are built in, with the same code
+  as the separate nodes.
+- **Auto upscale** (Upscale): Off, On Approve (each clip is upscaled when you
+  approve it) or Every take.
+- **Upscale mode** (Upscale refine): Refine or Reference. See
+  [Two upscale modes](#two-upscale-modes).
+- **Speed and memory:** Sage, ComfyUI's attention backends and Sparse Attention
+  (Sol-Attn, Spark or SLA), and [Spectrum](#faster-renders-with-spectrum). The
+  join is kept at full attention without any setup. **Memory** plans for an 8,
+  16, 24 or 32 GB card.
+- **Presets** keep your models and settings, not your prompt or pictures.
 - **Files** go in `output/Nexus/<chain folder>`.
+  - Copies you save from a player go in `output/Nexus/kept`.
+  - Pieces you cut with **Clip** go in `output/Nexus/cuts`.
+  - Movies made from the scene bar go in `output/Nexus/movies`.
 
-Nexus is built for ComfyUI's classic node look. Parts of it, scrolling
-among them, do not work under Nodes 2.0, and a bar at the top says so while
-it is on.
-
-Some options need another pack:
-
-| For | Install |
-|---|---|
-| Upscaling | [Comfyui-MMH3-UltimateUpscale](https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale) and its model, see "Requirements" below |
-| GGUF models | ComfyUI-GGUF |
-| Sage Attention, Chunk FeedForward | KJNodes (Sage also needs a recent `sageattention`) |
-| RefMods | ComfyUI-MiniMaxH3Mod |
-| Spark in Sparse Attention | ComfyUI 0.48.0 or newer |
-| Geiru protection | Roycho's Geiru Context Suite |
+</details>
 
 ### Live preview
 
@@ -275,23 +386,33 @@ far, looping at its real speed, through the main pass and the low-res refine.
 The finished clip then takes its place. The x hides it for that run. The
 switch stays as you set it, for every workflow and preset.
 
+It works without any setup. For a sharp picture instead of a rough one, add one
+small file.
+
+<details><summary>Rough, sharp, and the file for sharp</summary>
+
 - **Rough** is what you get by default: small and blurry, but enough to see
   the motion and stop a bad clip early. It is worked out on the CPU and
   costs next to nothing.
 - **Sharp** needs `taeh3.safetensors` (about 23 MB), madebyollin's tiny H3
-  decoder, in `ComfyUI/models/vae_approx`. Get it from
-  [madebyollin/taehv](https://github.com/madebyollin/taehv/tree/main/safetensors).
-  Kijai's older 2D file has the same name and does not work here. Sharp
-  shows up to 12 frames, and fewer when making them takes more than a tenth
-  of a step. On an 8 GB card it added about half a second a step to a 192
-  frame, 0.41 MP clip (about 4%). If the graphics card runs out of memory
-  for it, the rest of that clip's preview is rough.
+  decoder, in `ComfyUI/models/vae_approx`.
+  - Get it from
+    [madebyollin/taehv](https://github.com/madebyollin/taehv/tree/main/safetensors).
+  - Kijai's older 2D file has the same name and does not work here.
+  - Sharp shows up to 12 frames, and fewer when making them takes more than a
+    tenth of a step.
+  - On an 8 GB card it added about half a second a step to a 192 frame, 0.41 MP
+    clip (about 4%).
+  - If the graphics card runs out of memory for it, the rest of that clip's
+    preview is rough.
 - H3 Music Video's preview uses Kijai's file. To have both sharp, keep
   Kijai's as `taeh3.safetensors` and save madebyollin's beside it under a
   longer name that starts with `taeh3`, such as `taeh3_video.safetensors`.
 - The first steps are mostly noise. That is what the clip looks like then.
 - It never changes the clip: the same seed gives the same result with it on
   or off, and an error in the preview never stops a run.
+
+</details>
 
 ### Text encoder and VAEs on a second graphics card
 
@@ -300,7 +421,23 @@ so can both VAEs (video and audio). Open **Model** in Nexus, or **Settings** in
 Music Video, and use **Text encoder on** and **VAEs on**. Left alone, everything
 is on the main card, as before. The Story node is not affected.
 
-**What it gets you**
+**ComfyUI has to see both cards**
+
+On Windows, ComfyUI uses only one card unless you say otherwise.
+
+- Start it with `--default-device N`, where `N` is the number of your main card,
+  and **without** `--cuda-device`.
+- Or start it with `--cuda-device N,M`, the main card first.
+- `--cuda-device N` alone hides the other card.
+
+With only one card to see, the panel shows a line saying so instead of the two
+choices. A chosen card that is not there any more shows as **not found**, and the
+main card is used.
+
+- The text encoder `qwen3vl_32b` nvfp4 is 15.7 GB, so it nearly fills a 16 GB
+  card. The two VAEs together are about 2.6 GB.
+
+<details><summary>What it gets you</summary>
 
 - The text encoder and VAEs are no longer loaded onto the main card and off it
   again. They load on the second card and stay out of the diffusion model's way.
@@ -310,7 +447,9 @@ is on the main card, as before. The Story node is not affected.
 - If all the models together do not fit in your PC's RAM, the text encoder is
   still let go after each new prompt and loaded again for the next one.
 
-**Keep the diffusion model on the main card**
+</details>
+
+<details><summary>Keep the diffusion model on the main card</summary>
 
 Turn off **Clear the main card between steps**, under the two card choices. The
 pack then does not unload the diffusion model after sampling, before the decode,
@@ -326,23 +465,10 @@ or before 48 fps, and the next clip or shot starts with it in place.
   the LLM, and for the vocals and lyrics models, is not affected.
 - Changing it never makes a finished clip, shot or upscale count as changed.
 
-**ComfyUI has to see both cards**
+</details>
 
-On Windows, ComfyUI uses only one card unless you say otherwise.
+<details><summary>Good to know</summary>
 
-- Start it with `--default-device N`, where `N` is the number of your main card,
-  and **without** `--cuda-device`.
-- Or start it with `--cuda-device N,M`, the main card first.
-- `--cuda-device N` alone hides the other card.
-
-With only one card to see, the panel shows a line saying so instead of the two
-choices. A chosen card that is not there any more shows as **not found**, and the
-main card is used.
-
-**Good to know**
-
-- The text encoder `qwen3vl_32b` nvfp4 is 15.7 GB, so it nearly fills a 16 GB
-  card. The two VAEs together are about 2.6 GB.
 - A GGUF text encoder stays on the main card.
 - With [several GPUs at once](#several-gpus-at-once), a card does one job or the
   other. A worker that renders on the card holding your text encoder or VAEs is
@@ -353,6 +479,36 @@ main card is used.
   may use both. To keep it on the main card, add `--device CUDA0` under **Extra
   flags** in the enhancer's settings.
 
+</details>
+
+### Two upscale modes
+
+With the refine on, **Upscale mode** in Nexus and H3 Music Video picks how the
+enlarged clip is redrawn:
+
+- **Refine** adds some noise to the enlarged clip and cleans it up. This is the
+  default: 63% noise, 4 steps.
+- **Reference** starts from the enlarged clip too, but with much more noise, and
+  gives H3 the low-res clip as a reference video at every step. It has its own
+  noise and steps: 83.5% and 4.
+
+The separate H3 Chain Upscale node always uses Refine.
+
+Every clip of a chain should use the same mode, or the picture can change where
+one clip continues another.
+
+<details><summary>Good to know about Reference</summary>
+
+- It is slower. At 2x the reference adds about a quarter more work to each step,
+  and it counts toward the **Tile budget**, so a clip may need more tiles.
+- It redraws more, so faces and small details can change. Lower the noise to stay
+  closer to the enlarged clip. The picture can come out slightly darker.
+- It uses the prompt and references saved with the clip, so the text encoder is
+  not loaded. The sound is not remade.
+- Switching the mode redoes the upscales. Finished ones stay until you do.
+
+</details>
+
 ### Plugins
 
 A plugin is a node from another pack that Nexus runs on every clip, right
@@ -360,6 +516,8 @@ before sampling. Install the pack and the plugin gets its own section after
 Speed and memory, with an on/off switch. Do not put its node in the
 workflow: Nexus runs it, and stops if it finds the node there too. Roycho's
 Geiru protection is the first.
+
+<details><summary>For pack authors: the plugin spec</summary>
 
 For pack authors, this is plugin spec version 1. The node needs:
 
@@ -385,9 +543,11 @@ For pack authors, this is plugin spec version 1. The node needs:
 
 Plugins run in name order, after the hold and Sparse Hold. A plugin cannot
 change the prompt: it is already encoded by then. One that also guards the
-upscale keeps the `h3mc_upscale_guard` classmethod (see "Protection from
-other packs") and lists `upscale_head` in `touches`. Only one of those can
-be on at a time.
+upscale keeps the `h3mc_upscale_guard` classmethod (see [Protection from other
+packs](#protection-from-other-packs)) and lists `upscale_head` in `touches`.
+Only one of those can be on at a time.
+
+</details>
 
 ## Wiring
 
@@ -429,13 +589,8 @@ Two things have to be wired:
 
 ### Geiru drop
 
-H3's last frames come out a little degraded, and the motion at the end of
-a clip winds down, the way the model was trained to finish a clip. Carried
-into the next clip, that slows down or stiffens the motion after the join.
-Geiru drop drops the previous clip's last 17 frames so they are made
-again: the previous clip is treated as ending 17 frames early, and the
-frames just before those are carried over instead. 17 frames is one
-whole latent cycle, so the arithmetic stays exact.
+Geiru drop drops each clip's last 17 frames, so the next clip makes them again.
+H3's last frames are its weakest, and the motion winds down in them.
 
 It is one switch, `geiru_drop` on Motion Context. Its `geiru_drop`
 output carries the setting to the two nodes that need to know:
@@ -451,23 +606,48 @@ Turn it on or off in one place and the rest follows. From Roycho's Geiru
 Context.
 
 **Keep it the same for every clip of a chain, the last one included.**
-The switch on a clip decides where that clip carries on from in the clip
-before it. Turning it off for the last clip makes that clip carry on from
-the previous clip's very end, past the frames the rest of the chain
-skips, so that join no longer lines up. Chain Upscale refuses a chain
-that mixes the two, naming the clips to remake. The upscaled movie keeps
-the last clip's ending anyway, and so does Nexus's low-res chain movie:
-Nexus keeps each clip's cut ending beside it and plays the last clip's at
-the end. For a low-res movie made with Trim, turn
-on Trim's `last_clip` for the last clip only: its final 17 frames are
-then kept, picture and sound. Trim cannot tell which clip is last on its
-own. `last_clip` changes nothing but that clip's ending, so leave Geiru
-drop on in Motion Context.
+Chain Upscale refuses a chain that mixes the two.
+
+<details><summary>Why the last frames are dropped</summary>
+
+H3's last frames come out a little degraded, and the motion at the end of a
+clip winds down, the way the model was trained to finish a clip. Carried into
+the next clip, that slows down or stiffens the motion after the join.
+
+Geiru drop drops the previous clip's last 17 frames so they are made again: the
+previous clip is treated as ending 17 frames early, and the frames just before
+those are carried over instead. 17 frames is one whole latent cycle, so the
+arithmetic stays exact.
+
+</details>
+
+<details><summary>Why every clip has to match, and how the movie ends</summary>
+
+The switch on a clip decides where that clip carries on from in the clip before
+it. Turning it off for the last clip makes that clip carry on from the previous
+clip's very end, past the frames the rest of the chain skips, so that join no
+longer lines up. Chain Upscale refuses a chain that mixes the two, naming the
+clips to remake.
+
+The upscaled movie keeps the last clip's ending anyway, and so does Nexus's
+low-res chain movie: Nexus keeps each clip's cut ending beside it and plays the
+last clip's at the end.
+
+For a low-res movie made with Trim, turn on Trim's `last_clip` for the last
+clip only: its final 17 frames are then kept, picture and sound. Trim cannot
+tell which clip is last on its own. `last_clip` changes nothing but that clip's
+ending, so leave Geiru drop on in Motion Context.
+
+</details>
+
+<details><summary>How the carried sound hands over</summary>
 
 `sound_release` (with Geiru drop on) sets how gently the carried
 sound hands over to the new sound. It stops pops on noisy sound like
 water or wind. 12 is the default, 0 switches at once. With Geiru drop off
 there is no room for a handover, so the sound switches at once.
+
+</details>
 
 ### Carrying the previous clip across
 
@@ -497,29 +677,45 @@ a separate graph edit, so two widgets incrementing will queue two runs and
 skip slots. Use **H3 Motion Context Chain** instead of ComfyUI's Run
 button.
 
-The Chain node needs to know which Load and Save it drives. With one of
-each in the workflow it finds them by itself, inside subgraphs too. With
-more than one, put the Chain node, its Load and its Save in one **canvas
-group** (one of those colored boxes you draw around nodes), with exactly
-one Load and one Save in it. Until it has a pair, the node says so and its
-buttons do nothing. Keep `clip_index` on Load and Save as a number box, not
-a wire.
+The Chain node needs to know which Load and Save it drives. With one of each in
+the workflow it finds them by itself, inside subgraphs too.
+
+With more than one, put the Chain node, its Load and its Save in one **canvas
+group** (one of those colored boxes you draw around nodes), with exactly one
+Load and one Save in it. Until it has a pair, the node says so and its buttons
+do nothing.
+
+Keep `clip_index` on Load and Save as a number box, not a wire.
+
+| Button | What it does |
+|---|---|
+| **Run/Re-roll** | Makes the current clip, or makes it again. |
+| **Approve** | Keeps the clip and makes the next one. |
+| **Chain** | Approve on a loop, for as many clips as **segments** says. |
+| **Reset** | Back to clip 1. Deletes nothing. |
+| **Clear latents** | Deletes the chain's saved clips, after you confirm. |
+
+Resolution has to match between clips, since a latent can't be resized; if it
+doesn't, the node refuses and names both resolutions.
+
+<details><summary>The buttons in detail</summary>
 
 - **Run/Re-roll** is the Run button for this graph. It queues at the
   current Load/Save indices and does not advance them. First clip: leave
   Load 0 / Save 1 and click it. Hate the result? Click it again; the
   retry overwrites that slot.
 - **Approve** advances both indices, then queues the next clip once.
-- **Chain** is Approve on a loop. After a finished clip it bumps
-  Load/Save and keeps going, so a 0/1 clip you already made becomes 1/2
-  rather than a re-roll. The exception is Load 0 / Save 1 with no clip 1
-  on disk: it generates that first clip, then auto-approves. **segments**
-  is how many clips that loop runs: 5 means five clips then stop, 0 means
-  keep going until you click **Stop** or reach clip 9999. Stop lets a
-  submitted clip finish. Only this controller's own successful prompt
-  advances the chain. An error in some other part of the workflow does not
-  stop it; the node says so while it renders. An error in something Save
-  Latent needs does.
+- **Chain** is Approve on a loop. After a finished clip it bumps Load/Save and
+  keeps going, so a 0/1 clip you already made becomes 1/2 rather than a
+  re-roll.
+  - The exception is Load 0 / Save 1 with no clip 1 on disk: it generates that
+    first clip, then auto-approves.
+  - **segments** is how many clips that loop runs: 5 means five clips then
+    stop, 0 means keep going until you click **Stop** or reach clip 9999.
+  - Stop lets a submitted clip finish.
+  - Only this controller's own successful prompt advances the chain.
+  - An error in some other part of the workflow does not stop it; the node says
+    so while it renders. An error in something Save Latent needs does.
 - **Reset** sets Load 0 / Save 1. It does not queue and does not delete
   files.
 - **Clear latents** shows the Load folder first. Click **Confirm Clear**
@@ -527,6 +723,10 @@ a wire.
   (`clip_00001.safetensors` and so on) in that folder. The queue must
   be idle. Select a folder under output, not a single file, the output
   root or an input file. Non-slot names and the indices stay put.
+
+</details>
+
+<details><summary>File names, loading one file, and decoding it</summary>
 
 Files are named the obvious way, `clip_00002.safetensors` is clip 2.
 
@@ -544,15 +744,19 @@ it into a decode node. Turn on `stock_format` if you want a standard H3
 latent that stock nodes accept instead. Stock Save/Load Latent won't work
 here, it can't handle H3's paired video/audio latent.
 
+</details>
+
+<details><summary>Why it carries the latent and not the video</summary>
+
 The latent carries both streams, so with it wired you don't need to load
 the previous clip's video at all. The carried frames are sliced straight
 out of it rather than decoded to pixels and encoded again, so they're
 exactly what the model made instead of a reconstruction. Nothing shifts
 the color or the contrast, so there's no seam to see, and it's faster.
 
-Nothing to set for any of that. Resolution has to match between clips,
-since a latent can't be resized; if it doesn't, the node refuses and names
-both resolutions.
+Nothing to set for any of that.
+
+</details>
 
 #### What Save Latent records
 
@@ -569,20 +773,27 @@ setting anything:
   reference images, so Chain Upscale needs no text encoder, no H3 Chain
   Prompt and no reference images.
 
-Save Latent also records the LoRAs on the model that made the clip, with
-their strengths, in the order they were applied. Nothing to wire: they
-are read from the workflow being run, following the sampler's model back
-through its LoRA loaders. ComfyUI's stock LoRA loaders and the ones that
-keep a list of LoRAs with a strength and an on/off switch are read. Behind
-ComfyUI's If/Else Switch, only the side that is on counts. If a
-loader cannot be read, the clip is still saved, with a warning, and
-Chain Upscale can still use LoRAs from its own wire.
-
-Save Latent also records another pack's upscale protection for the clip,
-when a node from that pack put one on the latent (see "Protection from
-other packs" under "Upscaling a chain"). Nothing to wire.
-
 Wire all four if you might upscale the chain later.
+
+<details><summary>LoRAs, protection, and the check after saving</summary>
+
+Save Latent also records the LoRAs on the model that made the clip, with their
+strengths, in the order they were applied.
+
+Nothing to wire: they are read from the workflow being run, following the
+sampler's model back through its LoRA loaders. ComfyUI's stock LoRA loaders and
+the ones that keep a list of LoRAs with a strength and an on/off switch are
+read.
+
+Behind ComfyUI's If/Else Switch, only the side that is on counts.
+
+If a loader cannot be read, the clip is still saved, with a warning, and Chain
+Upscale can still use LoRAs from its own wire.
+
+Save Latent also records another pack's upscale protection for the clip, when a
+node from that pack put one on the latent (see [Protection from other
+packs](#protection-from-other-packs) under [Upscaling a
+chain](#upscaling-a-chain)). Nothing to wire.
 
 If the conditioning holds something that cannot be stored, Save Latent
 stops before writing and says where. After saving, it reads the
@@ -590,7 +801,14 @@ conditioning back from the file and checks it is the same; if not, the
 clip is saved without it and the run stops, rather than carry a
 conditioning that is not its own.
 
+</details>
+
 #### Portable latents
+
+For tools that drive ComfyUI over its HTTP API: they can fetch the clips Save
+Latent writes and send clips for Load Latent to read.
+
+<details><summary>Save and Load over the API</summary>
 
 The latent file can also travel through ComfyUI's HTTP API, for tools
 that drive ComfyUI remotely and keep their own copy of every clip.
@@ -606,6 +824,8 @@ that drive ComfyUI remotely and keep their own copy of every clip.
 
 Workflows saved before `folder` existed load unchanged and keep reading
 from output.
+
+</details>
 
 ### Reference mode
 
@@ -636,24 +856,42 @@ those frames, and a second picture at the same instant would fight it.
 
 ## Settings
 
-**context_length** - frames of the previous clip's picture to carry over.
-5, 22, 39 or 56. Those are the lengths that are a whole number of latent
-steps, which is why the others aren't offered. 5 is just barely fluid, 22
-is nearly seamless. Longer windows carry more motion but they come off
-the front of the delivered clip, so 56 spends 2.3 seconds of every render
-on frames you throw away. **Use 22.**
+| Setting | Use | What it sets |
+|---|---|---|
+| `context_length` | 22 | Frames of the previous clip's picture to carry over. |
+| `audio_context_length` | 18, or 120 and up with several voices | How much of its sound the model hears. |
+| `geiru_drop` | the same for every clip | See [Geiru drop](#geiru-drop). |
+| `sound_release` | 12 | How gently the carried sound hands over, with Geiru drop on. |
+| `match_tail` (Trim) | on | Keeps each clip's sound as long as its picture. |
+| `last_clip` (Trim) | on for the last clip only | Keeps that clip's ending. |
+
+<details><summary>Each setting in detail</summary>
+
+**context_length** - frames of the previous clip's picture to carry over. 5,
+22, 39 or 56. Those are the lengths that are a whole number of latent steps,
+which is why the others aren't offered.
+
+5 is just barely fluid, 22 is nearly seamless.
+
+Longer windows carry more motion but they come off the front of the delivered
+clip, so 56 spends 2.3 seconds of every render on frames you throw away. **Use
+22.**
 
 **audio_context_length** - how much of the previous clip's sound the model
-hears, in frames, counted back from its end. The sound under the held
-frames is always locked into the clip, whatever this is set to. A longer
-value also gives the model the earlier part as a reference that ends
-exactly where the held sound starts. That brings back voices: in a clip
-with more than one speaker, the held second at the end may only have one of
-them. Try 120 (5 seconds) or more. 18 is the default, and adds nothing
-extra. So does 0, or anything no longer than the held frames (22, or 39
-with Geiru drop on). Longer costs a little time and VRAM.
+hears, in frames, counted back from its end.
 
-**geiru_drop** - on or off, off by default. See "Geiru drop" above.
+The sound under the held frames is always locked into the clip, whatever this
+is set to.
+
+A longer value also gives the model the earlier part as a reference that ends
+exactly where the held sound starts. That brings back voices: in a clip with
+more than one speaker, the held second at the end may only have one of them.
+
+Try 120 (5 seconds) or more. 18 is the default, and adds nothing extra. So does
+0, or anything no longer than the held frames (22, or 39 with Geiru drop on).
+Longer costs a little time and VRAM.
+
+**geiru_drop** - on or off, off by default. See [Geiru drop](#geiru-drop) above.
 
 **sound_release** (with Geiru drop on) - how gently the carried sound hands
 over. 12 is the default.
@@ -662,8 +900,10 @@ over. 12 is the default.
 nearest step, so every clip carries about 8ms too much or too little
 sound, and that error stacks at every join.
 
-**last_clip** (on Trim) - on for the last clip of a chain only. See "Geiru
-drop" above.
+**last_clip** (on Trim) - on for the last clip of a chain only. See [Geiru
+drop](#geiru-drop).
+
+</details>
 
 ## Low-res refine
 
@@ -698,19 +938,25 @@ the picture before attention and is refused, and so is setting
 `sink_conditioning` to `text_and_audio`, which leaves the join out when the
 clip has references.
 
+Dense attention (flash, sage and the like) needs nothing.
+
+<details><summary>Spark, and using it for the upscale</summary>
+
 `spark-attn` groups similar parts of the picture together before it picks
 what to look at closely. Sparse Hold keeps the join out of that grouping,
 so it stays in place and runs dense. If your card runs Spark in a way that
 cannot do this (possible on RTX 20 cards), the run stops and says to use
 `sol-attn`.
 
-Dense attention (flash, sage and the like) needs nothing.
+Sparse Hold's model can feed the low-res sampler, a low-res refine pass and H3
+Chain Upscale alike.
 
-Sparse Hold's model can feed the low-res sampler, a low-res refine pass
-and H3 Chain Upscale alike. Chain Upscale ignores `hold_frames`, which
-comes from the low-res run and not the clip being upscaled: it sets the
-dense join itself for each clip, from that clip's own held frames (the
-pin plus any Geiru drop; none for clip 1), and keeps `dense_after`.
+Chain Upscale ignores `hold_frames`, which comes from the low-res run and not
+the clip being upscaled: it sets the dense join itself for each clip, from that
+clip's own held frames (the pin plus any Geiru drop; none for clip 1), and
+keeps `dense_after`.
+
+</details>
 
 ## Upscaling a chain
 
@@ -720,55 +966,76 @@ joins, because each upscale invents its own fine detail. This node keeps
 them closed, and decodes straight to disk so a 4x clip never has to fit
 in RAM.
 
-For each clip it:
-
-- reads the clip's low-res latent straight from the chain folder
-- upscales it in tiles sized from free VRAM
-- refines it in tiles stepped together, with the same noise as the
-  previous clip across the frames they share, and with the previous
-  clip's finished upscale of those frames written into its head and held
-  there with a noise mask of 0. H3 reads mask-0 frames clean, the same
-  way it reads a keyframe, so the refine continues their detail,
-  and the clip's own frames are drawn right next to the real ones. The
-  held frames are part of the clip, so they cost no extra tokens. (Credit
-  to Roycho for finding how H3 treats masked frames.) With refine off,
-  nothing is held, so the head is faded in from the previous clip
-  instead.
-- saves its own upscale for the next clip
-- decodes it to PNG frames on disk and writes the clip's video. Every
-  clip after the first is decoded with the previous clip's last latent
-  steps before the overlap in front of it, then those frames are dropped.
-  The video VAE builds each frame from the ones before it, so a clip
-  decoded from a cold start comes out a little brighter for its first
-  frames, which showed as a flash at every join.
-
-**Memory between steps.** Chain Upscale clears the graphics card before the
-decode and before 48 fps. On 8 and 16 GB cards the models leave RAM too, so
-those steps get all the room. On 24 and 32 GB cards, models under ComfyUI's
-Dynamic VRAM keep their RAM copy and load again from there. Nexus treats
-the model the same way after each clip and each upscale. It also runs
-ComfyUI's usual between-nodes clean-up before it samples a clip and before
-the low-res refine, since it does both inside one node.
-
 Upscaling never joins the movie. Line the clips up, then press the movie
 button once.
 
-**Geiru drop.** A chain saved with Save Latent's `geiru_drop` wired
-records it, and the upscale follows it: it holds the same frames the
-low-res chain held, decodes the lead-in from just before them, and the
-movie leaves out each clip's last 17 frames, picture and sound, since the
-next clip never continued from them. Nothing to set. Each clip's own
-video keeps its full length, tail included.
+<details><summary>What it does for each clip</summary>
 
-For a chain that does not record it, such as one made with Roycho's
-Geiru Context Suite (drop_last 17), set **Geiru drop** in the Upscale
-card to 17. Leave it off for chains made without a drop. When the chain
-records it, that row is greyed out and the recorded value is used. A
-chain of one clip so far reads it from that clip, so clip 1 is cut in
-the right place before clip 2 exists. The row is also greyed out while
-following a Save Latent with `geiru_drop` wired, since every clip will
-record it.
+- reads the clip's low-res latent straight from the chain folder
+- upscales it in tiles sized from free VRAM
+- refines it in tiles stepped together, with the same noise as the previous
+  clip across the frames they share, and with the previous clip's finished
+  upscale of those frames written into its head and held there with a noise
+  mask of 0.
+  - H3 reads mask-0 frames clean, the same way it reads a keyframe, so the
+    refine continues their detail, and the clip's own frames are drawn right
+    next to the real ones.
+  - The held frames are part of the clip, so they cost no extra tokens.
+  - (Credit to Roycho for finding how H3 treats masked frames.)
+  - With refine off, nothing is held, so the head is faded in from the previous
+    clip instead.
+- saves its own upscale for the next clip
+- decodes it to PNG frames on disk and writes the clip's video.
+  - Every clip after the first is decoded with the previous clip's last latent
+    steps before the overlap in front of it, then those frames are dropped.
+  - The video VAE builds each frame from the ones before it, so a clip decoded
+    from a cold start comes out a little brighter for its first frames, which
+    showed as a flash at every join.
+
+</details>
+
+<details><summary>Memory between steps</summary>
+
+Chain Upscale clears the graphics card before the
+decode and before 48 fps.
+
+On 8 and 16 GB cards the models leave RAM too, so those steps get all the room.
+
+On 24 and 32 GB cards, models under ComfyUI's Dynamic VRAM keep their RAM copy
+and load again from there.
+
+Nexus treats the model the same way after each clip and each upscale. It also
+runs ComfyUI's usual between-nodes clean-up before it samples a clip and before
+the low-res refine, since it does both inside one node.
+
+</details>
+
+<details><summary>Geiru drop in the upscale</summary>
+
+A chain saved with Save Latent's `geiru_drop` wired records it,
+and the upscale follows it: it holds the same frames the low-res chain held,
+decodes the lead-in from just before them, and the movie leaves out each clip's
+last 17 frames, picture and sound, since the next clip never continued from
+them. Nothing to set.
+
+Each clip's own video keeps its full length, tail included.
+
+For a chain that does not record it, such as one made with Roycho's Geiru
+Context Suite (drop_last 17), set **Geiru drop** in the Upscale card to 17.
+Leave it off for chains made without a drop.
+
+When the chain records it, that row is greyed out and the recorded value is
+used.
+
+A chain of one clip so far reads it from that clip, so clip 1 is cut in the
+right place before clip 2 exists.
+
+The row is also greyed out while following a Save Latent with `geiru_drop`
+wired, since every clip will record it.
+
 (Credit to Roycho, Geiru Context Suite.)
+
+</details>
 
 ### Requirements
 
@@ -794,11 +1061,11 @@ so there is no sampler or sigmas to wire.
 Pick the chain in the panel. Nothing else needs wiring: no Load or Save
 Latent nodes.
 
-The upscale needs to know the chain's pin, the Motion Context
-`context_length`. Chains saved with Save Latent's `pin_frames` wired
-record it (see "What Save Latent records" above). Chains saved without it
-show a **Pin** setting in the Chain card instead; set it to the
-`context_length` you used.
+The upscale needs to know the chain's pin, the Motion Context `context_length`.
+Chains saved with Save Latent's `pin_frames` wired record it (see [What Save
+Latent records](#what-save-latent-records) above). Chains saved without it show
+a **Pin** setting in the Chain card instead; set it to the `context_length` you
+used.
 
 ### Clips that carry their own conditioning and LoRAs
 
@@ -808,29 +1075,38 @@ the video and audio VAEs, and H3 Chain Upscale: no text encoder, which
 never loads, no H3 Chain Prompt, no reference images, and no LoRA
 loaders.
 
+<details><summary>Where the refine's LoRAs come from</summary>
+
 **LoRAs** in the Refine card picks where the refine's LoRAs come from:
 
-- **from the clip** (the default): each clip is refined with the LoRAs
-  and strengths it was made with. The node copies the wired model,
-  removes every LoRA on the copy, and applies the clip's from
-  `models/loras` with ComfyUI's own LoRA code. The wired model itself is
-  not changed. Attention and speed patches (Sage, sparse attention, H3
-  Sparse Hold) stay. A chain whose LoRAs change from clip to clip gets
-  the right ones for every clip.
+- **from the clip** (the default): each clip is refined with the LoRAs and
+  strengths it was made with.
+  - The node copies the wired model, removes every LoRA on the copy, and
+    applies the clip's from `models/loras` with ComfyUI's own LoRA code.
+  - The wired model itself is not changed. Attention and speed patches (Sage,
+    sparse attention, H3 Sparse Hold) stay.
+  - A chain whose LoRAs change from clip to clip gets the right ones for every
+    clip.
 - **from the wire:** the wired model is used exactly as it is, and the
   clips' LoRAs are ignored. For upscaling with other LoRAs on purpose,
   such as a detail LoRA the low-res pass never had. The clips'
   conditioning is still used.
 
 Clips with no LoRA record (made before this) always use the wired model.
-A recorded LoRA file that is no longer in `models/loras` stops the run,
-naming it. A file that changed since the clip was made is used, with a
-warning. With "from the clip", anything else that changes the model's
-weights the way a LoRA does, such as some model merge nodes, is removed
-too; use "from the wire" for those.
+
+A recorded LoRA file that is no longer in `models/loras` stops the run, naming
+it.
+
+A file that changed since the clip was made is used, with a warning.
+
+With "from the clip", anything else that changes the model's weights the way a
+LoRA does, such as some model merge nodes, is removed too; use "from the wire"
+for those.
 
 The Chain card says what the selected clip carries. A second pass reads
 the conditioning and LoRAs the first pass carried into its upscales.
+
+</details>
 
 ### Protection from other packs
 
@@ -840,16 +1116,22 @@ which works against drift down a long chain. To get it, put that pack's
 node in the upscale workflow (wired or not) and set it to protect the
 upscale; for the Geiru adapter that is MC and Upscale or Upscale Only.
 
-For pack authors: the hand-off is marked `H3MC-HOOK` in the code. In
-short, a node class with a classmethod
-`h3mc_upscale_guard(settings, recorded=None)` offers protection. It gets
-its settings in the upscale run by name, and the settings it saved with
-the clip (or None), and returns an object with `active`, `source_clip`,
-`key()` and `for_upscale(source clip's upscaled video, clip index)`, or
-None. The record it puts on the latent's `h3mc` note is
-`{"class": node class name, "settings": {settings by name}}` under
-`upscale_guard`. The rest of the note says what Motion Context did and
-where the chain is saved.
+<details><summary>For pack authors: the hand-off</summary>
+
+For pack authors: the hand-off is marked `H3MC-HOOK` in the code.
+
+In short, a node class with a classmethod `h3mc_upscale_guard(settings,
+recorded=None)` offers protection. It gets its settings in the upscale run by
+name, and the settings it saved with the clip (or None), and returns an object
+with `active`, `source_clip`, `key()` and `for_upscale(source clip's upscaled
+video, clip index)`, or None.
+
+The record it puts on the latent's `h3mc` note is `{"class": node class name,
+"settings": {settings by name}}` under `upscale_guard`.
+
+The rest of the note says what Motion Context did and where the chain is saved.
+
+</details>
 
 ### Prompts for each clip
 
@@ -862,6 +1144,8 @@ the chain remember them:
 - **Upscale workflow:** **H3 Chain Prompt** -> your text encoder ->
   Reference to Video -> H3 Chain Upscale's `conditioning`.
 
+<details><summary>How it stays in step, and chains saved without prompts</summary>
+
 The panel sets H3 Chain Prompt to the clip it is about to run before every
 run, including skipped clips, redos and restarts, so the
 prompt cannot fall out of step with the clip. It works anywhere in the
@@ -873,6 +1157,8 @@ H3 Chain Prompt's `clip_index` output (it counts from 1) and leave its
 `prompt` output unwired. If the `prompt` output is wired and a clip
 recorded no prompt, the node refuses and names the clip rather than
 refining it with an empty prompt.
+
+</details>
 
 ### Make and upscale in one queue
 
@@ -891,19 +1177,23 @@ Motion Context Save Latent's `latent_path` output into H3 Chain Upscale's
 **Follow** in the Chain card turns that off without unwiring: with it
 off, making clips upscales nothing and the panel's buttons work again.
 
-Chain Upscale only upscales when it is asked to: when its panel runs it,
-or when it follows Save Latent with Follow on. Left in a workflow with
-`latent_path` unwired, it skips itself when the rest of the workflow
-runs, so the Chain node's Run and Re-roll make low-res clips without
-starting an upscale. Tools that queue the workflow through ComfyUI's API
-can turn on the hidden `run_upscale` setting to ask for an upscale the
-way the panel does.
-
 Feed Chain Upscale the same model as the low-res sampler, taken from
 before any node that changes it only for the low-res pass (such as
 another pack's protection node), and the plain Reference to Video
 conditioning. Every clip is made from the prompt in that run, so H3
 Chain Prompt is not needed here.
+
+<details><summary>When it upscales, redoing clips, memory and subgraphs</summary>
+
+Chain Upscale only upscales when it is asked to: when its panel runs it, or
+when it follows Save Latent with Follow on.
+
+Left in a workflow with `latent_path` unwired, it skips itself when the rest of
+the workflow runs, so the Chain node's Run and Re-roll make low-res clips
+without starting an upscale.
+
+Tools that queue the workflow through ComfyUI's API can turn on the hidden
+`run_upscale` setting to ask for an upscale the way the panel does.
 
 Making clips never joins the movie, so nothing is encoded twice while the
 chain grows. The movie button works while following: it runs Chain
@@ -925,38 +1215,57 @@ subgraph or on the main canvas. The panel follows the `latent_path` wire
 across subgraph edges, and keeps every H3 Chain Prompt in the workflow in
 step, whichever subgraph it is in.
 
+</details>
+
 ### The panel
 
 The node is one panel. Its settings are set from there; the inputs on
 the left are wired as usual.
 
-The node keeps whatever size you drag it to. Opening or folding a section
-never resizes it; the panel scrolls instead. It stays drawn at every zoom
-level. Rows that do not apply are greyed out, with the reason in their
-hover tip, rather than hidden, so the panel does not jump.
+**The main button** always does the next thing the chain needs: it upscales the
+clips that need it, then reads **Create movie**. Stop it any time and press it
+again to carry on.
+
+A new low-res take of a clip (the same index made again) deletes that
+clip's old upscale as soon as the panel sees it, so the player never
+shows the old take as that clip. Copies kept in `output/video` with Save
+or `save_copies` are not touched. To keep the old take, save it first,
+or save the new one to a different index.
+
+<details><summary>The top of the panel: chain, clip strip and buttons</summary>
+
+The node keeps whatever size you drag it to. Opening or folding a section never
+resizes it; the panel scrolls instead.
+
+It stays drawn at every zoom level.
+
+Rows that do not apply are greyed out, with the reason in their hover tip,
+rather than hidden, so the panel does not jump.
 
 Always at the top:
 
 - **Chain** picks the chain to upscale from every chain found under
   `output/`, low-res chains and upscale folders alike, with the size it
   comes out at beside it.
-- **The clip strip** has one tile per clip, showing the clip's first
-  frame: a rough preview straight from the latent at once, using
-  ComfyUI's own sampler preview colors, and a sharp one decoded by the
-  VAE after the node's first run on the chain. The border shows the
-  state: green done, blue video needs re-encoding, amber out of date,
-  striped stopped partway, grey not started. Click a tile to select that
-  clip. The mark between two tiles turns amber when the second clip's
-  head was faded into an older version of the first. Hover a tile for
-  the reason it is out of date.
+- **The clip strip** has one tile per clip, showing the clip's first frame: a
+  rough preview straight from the latent at once, using ComfyUI's own sampler
+  preview colors, and a sharp one decoded by the VAE after the node's first run
+  on the chain.
+  - The border shows the state: green done, blue video needs re-encoding, amber
+    out of date, striped stopped partway, grey not started.
+  - Click a tile to select that clip.
+  - The mark between two tiles turns amber when the second clip's head was
+    faded into an older version of the first.
+  - Hover a tile for the reason it is out of date.
 - **The status line** says what the selected clip, the chain and the
   movie are up to, or what a run is doing. Hover it for the full story.
 - **The main button** always does the next thing the chain needs, and
   shows the run's progress inside it:
-  - **Upscale clip 3**, **Upscale clips 2 to 5** and so on, while any
-    clip needs it. Finished clips are skipped, stopped ones pick up
-    where they left off, and out of date ones are made again. Stop it
-    any time and press it again to carry on. It does not make the movie.
+  - **Upscale clip 3**, **Upscale clips 2 to 5** and so on, while any clip
+    needs it. Finished clips are skipped, stopped ones pick up where they left
+    off, in the middle of a decode too, and out of date ones are made again.
+    Stop it any time and press it again to carry on. It does not make the
+    movie.
   - **Create movie** once every clip is upscaled and current. It joins
     every clip into one movie in one run, upscaling nothing. It reads
     **Rebuild movie** when a clip or a Video setting changed since the
@@ -973,7 +1282,11 @@ Always at the top:
   **Clear frames**, which deletes the PNG frames of every clip and shows
   how much disk that frees. Latents and videos stay.
 
+</details>
+
 Under those are two tabs, Player and Settings.
+
+<details><summary>The Player</summary>
 
 - **Player:** plays the joined movie, or the selected clip's own video
   (whole, head and tail included), on a square black screen as wide as
@@ -1017,6 +1330,10 @@ Under those are two tabs, Player and Settings.
     made once per version of the file) and plays that. The file itself
     is never changed, and dragged frames come from the real file.
 
+</details>
+
+<details><summary>The Settings cards</summary>
+
 - **Settings:** four cards. Each shows a one-line summary in its header
   and folds away. Refine and Video have their own on/off switch.
   - **Chain:** Joins (chained or separate), Follow (only with
@@ -1031,30 +1348,29 @@ Under those are two tabs, Player and Settings.
     takes against the crash ceiling. The token budget, tile overlap and
     smallest tile are under Advanced.
   - **Video:** sound, codec, frame rate and smoothing model, sharpen, CRF,
-    encoder speed, audio quality, GPU encoding, whether to keep the
-    frames, and Save copies. CRF, speed and audio are greyed out for
-    ProRes, which has none of them. Smoothing is greyed out at 24 fps. GPU only works when
-    the server found a working NVIDIA encoder.
+    encoder speed, audio quality, GPU encoding, whether to keep the frames, and
+    Save copies. CRF, speed and audio are greyed out for ProRes, which has none
+    of them. Smoothing is greyed out at 24 fps. GPU only works when the server
+    found a working NVIDIA encoder.
+
+</details>
+
+<details><summary>What makes a clip out of date</summary>
 
 If the clip before the selected one is not done yet, the panel says so,
 since this clip will need redoing once that one is upscaled.
 
-Changing `codec`, `crf`, `encoder_speed`, `audio_kbps`, `gpu_encode`,
-`sound`, `frame_rate`, `smooth_model` or `sharpen` shows every clip made
-with the old settings as needing re-encoding, and the movie as out of date. The main button then
-re-encodes the clips from the saved upscales, without upscaling again,
-and **Rebuild movie** remakes the movie.
+Changing `codec`, `crf`, `encoder_speed`, `audio_kbps`, `gpu_encode`, `sound`,
+`frame_rate`, `smooth_model` or `sharpen` shows every clip made with the old
+settings as needing re-encoding, and the movie as out of date.
+
+The main button then re-encodes the clips from the saved upscales, without
+upscaling again, and **Rebuild movie** remakes the movie.
 
 New upscales also record the identity of the upscale model and any
 LoRAs loaded from the clip record. Replacing those files under the same
 names marks affected clips out of date. Older clips without those
 identities stay playable; **Clip N only** rechecks them on the next run.
-
-A new low-res take of a clip (the same index made again) deletes that
-clip's old upscale as soon as the panel sees it, so the player never
-shows the old take as that clip. Copies kept in `output/video` with Save
-or `save_copies` are not touched. To keep the old take, save it first,
-or save the new one to a different index.
 
 Redoing a clip makes the clip after it out of date, because that clip's
 head holds the old version's frames. The panel shows it as out of date,
@@ -1066,7 +1382,19 @@ makes a clip out of date, and so does changed protection in the
 upscale workflow. The panel can't see those ahead of time; the next
 run finds it and makes the clip again.
 
+</details>
+
 ### Settings
+
+The defaults are a good start: 63% start noise, 4 steps and CRF 14. Lower
+`token_budget` if the refine runs out of VRAM, and never set it above about
+74,900 with an INT8 model: that crashes.
+
+Changing any setting that alters the picture redoes the clips it
+affects. Changing only a Video setting re-encodes without upscaling
+again.
+
+<details><summary>Every setting</summary>
 
 - `scale`: 1x, 1.5x, 2x, 3x, 4x, or Custom, which shows a box for any
   scale from 1.1x to 4x. The size snaps to the nearest 32 pixels. Every
@@ -1074,15 +1402,17 @@ run finds it and makes the clip again.
   skips the upscale model: only the refine (for detail) and the frame
   rate (for 48 fps smoothing) are applied. With refine off, 1x at 48 fps
   is smoothing only.
-- `joins`: chained or separate. See "Clips made on their own" below.
+- `joins`: chained or separate. See [Clips made on their
+  own](#clips-made-on-their-own) below.
 - `save_copies`: on, every clip video and movie this node makes is also
   copied to `output/video`, the same as the player's Save button. A
   video already saved, unchanged, is not copied again. Use it when you
   make single clips into the same slot, so each take is kept.
 - `refine`: re-sample the upscale. Off is faster and softer, and the
   model never loads.
-- `lora_source`: from the clip or from the wire. See "Clips that carry
-  their own conditioning and LoRAs" above.
+- `lora_source`: from the clip or from the wire. See [Clips that carry their
+  own conditioning and
+  LoRAs](#clips-that-carry-their-own-conditioning-and-loras) above.
 - `sampler_name`: the sampler the refine uses. Default euler.
 - `start_noise`: how much the refine changes the clip, in percent. Lower
   only sharpens; higher redraws more detail, but faces and small things
@@ -1116,23 +1446,22 @@ run finds it and makes the clip again.
 - `keep_frames`: keep the PNG frames after the videos are built. Off,
   each clip's frames go as soon as its video is written. The movie does
   not need them. Kept, changing a Video setting later skips the decode.
-- `frame_rate`: 24 or 48. See "48 fps" below.
+- `frame_rate`: 24 or 48. See [48 fps](#48-fps) below.
 - `smooth_model`: the model that makes the in-between frames at 48 fps.
 - `sharpen`: crisps up the finished frames, after 48 fps. 0 is off, 0.35 is
   gentle, 1 the strongest. Soft edges get sharper and crisp ones are left
   alone (contrast adaptive sharpening, AMD's RCAS). The frames kept on disk
   are not sharpened.
-- `follow_save_latent`, `pin_length`, `geiru_drop_last`: see "Make and
-  upscale in one queue" and "Geiru drop" above.
+- `follow_save_latent`, `pin_length`, `geiru_drop_last`: see [Make and upscale
+  in one queue](#make-and-upscale-in-one-queue) and [Geiru drop](#geiru-drop)
+  above.
 - `token_budget`, `tile_overlap`, `min_tile_size`, `blend_curve`:
   advanced. Lower `token_budget` if the refine runs out of VRAM. Above
   about 74,900 the INT8 fast kernels crash. The held frames are part of
   the clip, so every clip uses the same budget as the first.
   `blend_curve` shapes the join fade, and is only used with refine off.
 
-Changing any setting that alters the picture redoes the clips it
-affects. Changing only a Video setting re-encodes without upscaling
-again.
+</details>
 
 ### A second pass
 
@@ -1173,6 +1502,15 @@ differently. Clip 1 is the same either way.
 
 ### The joined movie
 
+Two clips share the frames at their join. The movie keeps one copy, and fades
+the sound of one clip into the next.
+
+The movie comes out exactly as long as the low-res chain, in sync.
+The movie button stays off, naming the clips in its hover tip, while any
+is not upscaled or is out of date.
+
+<details><summary>Where the picture and sound are cut</summary>
+
 Each clip after the first starts with its own copy of the previous
 clip's last frames. The movie keeps one copy, cut in the right place for
 each:
@@ -1190,18 +1528,21 @@ each:
   too, picture and sound, just as Trim leaves them out of the low-res
   chain.
 
-The movie comes out exactly as long as the low-res chain, in sync.
-The movie button stays off, naming the clips in its hover tip, while any
-is not upscaled or is out of date.
+</details>
 
-Each clip's video is written with a keyframe, a self-contained frame,
-exactly where the movie cuts it. The frames after a keyframe never look
-back past it, so the cut never needs a frame from the other side. H.265
-is always written so that holds for every frame group, not only at the
-cut. So the movie is made by copying each clip's video up to its cut,
-with nothing decoded or compressed again: a 4K movie takes seconds, and
-it looks exactly like the clips. The sound is rebuilt from the clips'
-audio with the crossfade above.
+<details><summary>Why it takes seconds, and when it doesn't</summary>
+
+Each clip's video is written with a keyframe, a self-contained frame, exactly
+where the movie cuts it. The frames after a keyframe never look back past it,
+so the cut never needs a frame from the other side.
+
+H.265 is always written so that holds for every frame group, not only at the
+cut.
+
+So the movie is made by copying each clip's video up to its cut, with nothing
+decoded or compressed again: a 4K movie takes seconds, and it looks exactly
+like the clips. The sound is rebuilt from the clips' audio with the crossfade
+above.
 
 The movie is made the slow way, decoding every clip to frames and
 encoding once, when:
@@ -1211,6 +1552,8 @@ encoding once, when:
 - the clips were made with other Video settings than the movie's, or on
   a mix of GPU and CPU.
 
+</details>
+
 ### 48 fps
 
 H3 makes 24 frames a second. At 48, a frame interpolation model draws a
@@ -1219,12 +1562,19 @@ uses ComfyUI's own frame interpolation (the Load and Run Frame
 Interpolation Model nodes, ComfyUI 0.20.1 and newer). Nothing is
 installed or copied into this pack.
 
-- Put a RIFE or FILM model in `ComfyUI/models/frame_interpolation`.
-  ComfyUI's own repackaged ones are at
+- Put a RIFE or FILM model in `ComfyUI/models/frame_interpolation`. ComfyUI's
+  own repackaged ones are at
   [Comfy-Org/Frame-Interpolation](https://huggingface.co/Comfy-Org/Frame-Interpolation/tree/main/frame_interpolation).
   `rife_v4.26_heavy` is picked first when it is there.
 - Set **Frame rate** to 48 in the Video card and pick the model under
   **Smoothing**.
+
+If ComfyUI ever changes how its frame interpolation nodes work, the node
+refuses to make a 48 fps video and says so, rather than writing a wrong
+one. Set Frame rate to 24 until the pack catches up.
+
+<details><summary>Joins, cuts, frames on disk and file size</summary>
+
 - The PNG frames on disk stay 24 fps. The new frames are made on the way
   into the video, a few at a time, so RAM use stays small at any size or
   length, 4K included.
@@ -1235,8 +1585,9 @@ installed or copied into this pack.
   the frame on the far side of its join (the next clip's head is its
   frames), so the frame between the two sides is made inside the clip,
   and the join stays smooth.
-- Clips set to separate (see "Clips made on their own") are smoothed one
-  at a time, so the hard cut between two clips is never blended.
+- Clips set to separate (see [Clips made on their
+  own](#clips-made-on-their-own)) are smoothed one at a time, so the hard cut
+  between two clips is never blended.
 - Switching between 24 and 48, or changing the model, re-encodes the
   clips from their frames. Nothing is upscaled again.
 - It adds a little time per clip, mostly the bigger encode: twice the
@@ -1252,9 +1603,7 @@ installed or copied into this pack.
 - ComfyUI's progress bar for each batch of frames is kept out of the
   console. The node logs one line per clip instead.
 
-If ComfyUI ever changes how its frame interpolation nodes work, the node
-refuses to make a 48 fps video and says so, rather than writing a wrong
-one. Set Frame rate to 24 until the pack catches up.
+</details>
 
 ### Where files go
 
@@ -1284,7 +1633,7 @@ outside the upscale pass.
 - Writes frames to `output/h3_disk_decode/<output_name>/frames` and
   `<output_name>.mp4` beside them, at 24 fps.
 - `frame_rate` 48 and `smooth_model` make the MP4 at 48 fps, the same
-  way as Chain Upscale (see "48 fps" above). The frames on disk stay 24,
+  way as Chain Upscale (see [48 fps](#48-fps) above). The frames on disk stay 24,
   so a stopped decode still resumes.
 - `trim_frames` cuts frames off the front, picture and sound. For a
   chained clip, wire it from H3 Motion Context.
@@ -1302,16 +1651,28 @@ general idea: the plan, the dialogue and every clip's prompt, each picking
 up exactly where the last clip ended. You give the idea once and queue.
 
 One node, one output (`prompt`, into H3's text input), and nothing else to
-wire. It reads what it needs from your workflow:
+wire.
 
-- **The chain:** Motion Context's Save Latent, its folder and `clip_index`.
-  The story is saved in that folder, next to the clips, as
-  `<name>_story.json`. It follows the Chain node by itself: Approve and
-  Chain write the next clip, Run/Re-roll and Reset reuse the clip's prompt,
-  and a failed run gets the same prompt again. When a clip gets a new take,
-  the prompt of the clip after it is marked **old take** and written again
-  when the chain gets there. A prompt you edited is kept instead, and the
-  panel says so.
+1. Wire its `prompt` into H3's text input, and into Save Latent's `prompt` if
+   you might upscale the chain.
+2. Pick an LLM in its LLM section. It needs a vision file. See
+   [Which LLM](#which-llm).
+3. Write your **Story idea**.
+4. Press **Run/Re-roll** on the Chain node, then **Approve** or **Chain** for the
+   clips after it.
+
+<details><summary>What it reads from your workflow</summary>
+
+It reads what it needs from your workflow:
+
+- **The chain:** Motion Context's Save Latent, its folder and `clip_index`. The
+  story is saved in that folder, next to the clips, as `<name>_story.json`.
+  - It follows the Chain node by itself: Approve and Chain write the next clip,
+    Run/Re-roll and Reset reuse the clip's prompt, and a failed run gets the
+    same prompt again.
+  - When a clip gets a new take, the prompt of the clip after it is marked
+    **old take** and written again when the chain gets there.
+  - A prompt you edited is kept instead, and the panel says so.
 - **The last clip's ending:** the tail of its saved latent, decoded with the
   video VAE wired into your H3 node, so no video has to be saved. The VAE
   loads for a moment, before the LLM, and is freed right after.
@@ -1321,17 +1682,22 @@ wire. It reads what it needs from your workflow:
   while it runs, the panel asks you to type it.
 - **References:** the pictures wired into H3's Reference to Video node,
   followed back to their Load Image nodes, with H3's own numbers. The panel
-  shows them with a note each. **Describe** has the LLM look at one now and
-  write its note, which you can change. An empty note means the LLM describes
-  the picture itself when it writes a clip, and remembers it for every story;
-  its description then shows in the box. A picture that doesn't come from a Load Image node keeps
-  its number, and its note is all the LLM knows about it. The list follows
-  the workflow as you wire. Pictures can be added or swapped partway through
-  a film: the next clip that's written uses them, and a swapped one gets a
-  new definition, and the plan's character list is updated to match. A prompt already written with other references is marked
-  **references changed**; press Rewrite to write it with the new ones. Add
-  new pictures after the others, so the numbers in earlier prompts still fit.
-
+  shows them with a note each.
+  - **Describe** has the LLM look at one now and write its note, which you can
+    change.
+  - An empty note means the LLM describes the picture itself when it writes a
+    clip, and remembers it for every story; its description then shows in the
+    box.
+  - A picture that doesn't come from a Load Image node keeps its number, and
+    its note is all the LLM knows about it.
+  - The list follows the workflow as you wire.
+  - Pictures can be added or swapped partway through a film: the next clip
+    that's written uses them, and a swapped one gets a new definition, and the
+    plan's character list is updated to match.
+  - A prompt already written with other references is marked **references
+    changed**; press Rewrite to write it with the new ones.
+  - Add new pictures after the others, so the numbers in earlier prompts still
+    fit.
 - **Reference videos and sounds:** the ones wired into the same node, with
   H3's numbers. The LLM watches several frames of a video, or uses your
   note. It can't hear, so a sound needs a note saying what it is.
@@ -1344,16 +1710,27 @@ wire. It reads what it needs from your workflow:
   at the frames. With a last frame, every later clip is written to end on
   it.
 
-**Carrying on a film Story didn't start.** Make the first clips with your
-own prompts, set the Chain node to the next one, write in Story idea what
-the film is and what happened so far, and queue. Story reads the prompts
-Save Latent recorded (wire the prompt text into its `prompt` input) and how
-the last clip ended, plans the film from there and writes the next clip. Your
-own prompts are never written over by a run. Clips with no recorded prompt
+</details>
+
+<details><summary>Carrying on a film Story didn't start</summary>
+
+Make the first clips with your own
+prompts, set the Chain node to the next one, write in Story idea what the film
+is and what happened so far, and queue.
+
+Story reads the prompts Save Latent recorded (wire the prompt text into its
+`prompt` input) and how the last clip ended, plans the film from there and
+writes the next clip.
+
+Your own prompts are never written over by a run. Clips with no recorded prompt
 still count, but Story only knows them from the idea and the last clip's
 ending.
 
-**Music videos.** Slice the song as you do now, one part per clip, wired into
+</details>
+
+<details><summary>Music videos</summary>
+
+Slice the song as you do now, one part per clip, wired into
 H3 as `<Audio 1>`, and switch on **Music video**. Your dialogue box becomes
 **Lyrics**. Every line is written as sung (`sings:`), the song is marked
 `fully_copy`, and nobody talks. Two ways to give the lyrics:
@@ -1362,11 +1739,16 @@ H3 as `<Audio 1>`, and switch on **Music video**. Your dialogue box becomes
   in clip 2, and so on. A lone `-` is a clip with no singing. You can add
   the next clip's words as you go.
 - With times, `[mm:ss.xx]` in front of each line: each clip finds the words
-  sung in its own part of the song, held frames and Geiru drop included, and
-  a line that runs across a join is cut there. **Song starts at** says where
-  in the song clip 1 begins. If every word has a time as well, as in an .lrc
-  with `<mm:ss.xx>` in front of the words, it is cut at the word really sung
-  there. Nexus can make one: see [Timing the lyrics](#timing-the-lyrics).
+  sung in its own part of the song, held frames and Geiru drop included, and a
+  line that runs across a join is cut there.
+  - **Song starts at** says where in the song clip 1 begins.
+  - If every word has a time as well, as in an .lrc with `<mm:ss.xx>` in front
+    of the words, it is cut at the word really sung there. Nexus can make one:
+    see [Timing the lyrics](#timing-the-lyrics).
+
+</details>
+
+<details><summary>Outside Motion Context</summary>
 
 It also works outside Motion Context: name the story in the panel's
 "Outside Motion Context" section, and it reads each clip's ending from the
@@ -1374,42 +1756,26 @@ newest video or image sequence this workflow wrote (saved or preview). It
 moves to the next clip once the last one's output appears. After a ComfyUI
 restart it looks in the folders of the workflow's save nodes instead.
 
-### Two upscale modes
-
-With the refine on, **Upscale mode** in Nexus and H3 Music Video picks how the
-enlarged clip is redrawn:
-
-- **Refine** adds some noise to the enlarged clip and cleans it up. This is the
-  default: 63% noise, 4 steps.
-- **Reference** starts from the enlarged clip too, but with much more noise, and
-  gives H3 the low-res clip as a reference video at every step. It has its own
-  noise and steps: 83.5% and 4.
-
-Good to know about Reference:
-
-- It is slower. At 2x the reference adds about a quarter more work to each step,
-  and it counts toward the **Tile budget**, so a clip may need more tiles.
-- It redraws more, so faces and small details can change. Lower the noise to stay
-  closer to the enlarged clip. The picture can come out slightly darker.
-- It uses the prompt and references saved with the clip, so the text encoder is
-  not loaded. The sound is not remade.
-- Every clip of a chain should use the same mode, or the picture can change where
-  one clip continues another.
-- Switching the mode redoes the upscales. Finished ones stay until you do.
+</details>
 
 ### Story in Nexus
 
 Set the Prompt tab to **Story**. It's the same writer as the Story node, with
 nothing to wire:
 
-- The clip length, carry over, Geiru drop, video VAE and chain are Nexus's
-  own. So are the references: the ones switched on, in their order, with
-  their notes, roles and RefMods.
 - **Run/Re-roll** writes the clip's prompt if it has none, then renders it.
   Re-rolling keeps the prompt. **Rewrite** on the clip's card writes a new one.
 - **Approve** and **Chain** write each next clip from how the last one ended.
   Chain stops at the story's last clip, or after **Chain makes** clips,
   whichever comes first.
+
+The story is kept in `output/Nexus/<chain>/clip_story.json`.
+
+<details><summary>Takes, audio tracks, Clear and Start over</summary>
+
+- The clip length, carry over, Geiru drop, video VAE and chain are Nexus's
+  own. So are the references: the ones switched on, in their order, with
+  their notes, roles and RefMods.
 - Picking another take brings back the prompt and the lines it was made from,
   and the next clip is written again to follow it. A take made in Single clip
   mode counts too, with its own prompt.
@@ -1425,7 +1791,7 @@ nothing to wire:
   folder, clips that have left the chain included, after telling you how much
   space it frees. The upscaled movie and saved copies are kept.
 
-The story is kept in `output/Nexus/<chain>/clip_story.json`.
+</details>
 
 ### Timing the lyrics
 
@@ -1436,10 +1802,20 @@ waveform.
 
 - **Time lyrics** listens to the track and puts a `[mm:ss.xx]` in front of
   every line. Your words stay as you typed them; only the times come from what
-  it hears. The first time it asks to download its model, HeartTranscriptor,
-  about 3 GB, into `ComfyUI/models/h3_lyrics/HeartTranscriptor`. It needs the
-  graphics card for a moment, so it unloads the LLM and ComfyUI's models
-  first, and itself afterwards. It can't run during a render.
+  it hears.
+  - The first time it asks to download its model, HeartTranscriptor, about 3 GB,
+    into `ComfyUI/models/h3_lyrics/HeartTranscriptor`. If H3 Music Video already
+    downloaded it, that copy is used.
+  - It needs the graphics card for a moment, so it unloads the LLM and
+    ComfyUI's models first, and itself afterwards. It can't run during a
+    render.
+
+Times are usually within a few tenths of a second. Long held notes and words
+after an instrumental part are the ones to check. A line with no time is left
+out of the clips once other lines have one.
+
+<details><summary>Tapping, following, undo and .lrc files</summary>
+
 - **Lines that have times already** are only replaced if you say so. **Keep my
   lines, find the words** leaves every line where you put it and finds only
   when its words are sung.
@@ -1465,11 +1841,23 @@ waveform.
   player does. Both are saved in the chain's folder, named after the track, and
   the next save goes over the last. Clear latents leaves them alone.
 
-Times are usually within a few tenths of a second. Long held notes and words
-after an instrumental part are the ones to check. A line with no time is left
-out of the clips once other lines have one.
+</details>
 
 ### Which LLM
+
+**Recommended: Qwen4 35B A3B, with its vision file (mmproj).** It writes the
+prompts well and follows the whole process closely.
+
+It also suits cards with little memory. The A3B in its name means only about 3
+of its 35 billion parameters work on each word, so most of the model can sit in
+system RAM and it still writes at a usable speed.
+
+Qwen3.6 35B A3B works the same way and handles the job too.
+
+Whatever you run yourself, give it a context of 24576 or more. Story needs a
+model that can see pictures.
+
+<details><summary>Why it has to be a capable model</summary>
 
 The prompting process is complex enough to need a capable model to run
 it. For each clip, one model re-plans the story, reads the last clip's
@@ -1477,24 +1865,31 @@ ending from its frames, writes the dialogue, and then writes a long,
 strictly structured prompt that has to keep every field and speech tag in
 place.
 
-**Recommended: Qwen4 35B A3B, with its vision file (mmproj).** It writes
-the prompts well and follows the whole process closely. It also suits cards
-with little memory. The A3B in its name means only about 3 of its 35
-billion parameters work on each word, so most of the model can sit in
-system RAM and it still writes at a usable speed. Qwen3.6 35B A3B works the
-same way and handles the job too.
+</details>
+
+<details><summary>Basalt instead of llama.cpp</summary>
 
 Running **Basalt** instead of llama.cpp? In Nexus's Enhancer section, or the
-Story node's LLM section, pick My own server and type its address, such as `http://127.0.0.1:8080`. Start it
-with `--vision dynamic` and a context of 24576 or more. Nexus tells it to
-unload its model before every render, and it loads again when it's next
-needed. Switch that off under the address if Basalt runs on another card or
-computer. Any other server of your own works too, but keeps its memory
+Story node's LLM section, pick My own server and type its address, such as
+`http://127.0.0.1:8080`. Start it with `--vision dynamic` and a context of
+24576 or more.
+
+Nexus tells it to unload its model before every render, and it loads again when
+it's next needed. Switch that off under the address if Basalt runs on another
+card or computer. Any other server of your own works too, but keeps its memory
 during renders.
+
+</details>
+
+<details><summary>Ollama</summary>
 
 **Ollama** works the same way: type its address, such as
 `http://127.0.0.1:11434`, and the model's name as `ollama list` shows it.
 Ollama sets the context size itself, so give it 24576 or more for Story.
+
+</details>
+
+<details><summary>Your own server: address, API key, model name and longest answer</summary>
 
 The address has to be plain: `http://` or `https://`, a name or number, a
 port and a path if your server has one. Nexus doesn't follow a server that
@@ -1514,19 +1909,25 @@ Three boxes under the address are for any server of your own:
   with a model that always thinks, and keep it below the server's context
   size.
 
+</details>
+
 #### Online services
 
-No graphics card memory to spare for an LLM? In Nexus's Enhancer section,
-or the Story node's LLM section, pick **Online service**, then OpenRouter, ChatGPT, Gemini, Claude, or Other
-for any more that speak the OpenAI chat API. OpenRouter reaches models from
-many companies with one key.
+No graphics card memory to spare for an LLM? In Nexus's Enhancer section, or
+the Story node's LLM section, pick **Online service**, then OpenRouter,
+ChatGPT, Gemini, Claude, or Other for any more that speak the OpenAI chat API.
+OpenRouter reaches models from many companies with one key.
 
-- **Your prompts and reference pictures are sent to that service.** With a
-  local LLM they never leave your computer or network.
+- **Your prompts and reference pictures are sent to that service.** So are your
+  song's lyrics, if you switch on **Write shot ideas with your LLM** in H3 Music
+  Video. With a local LLM they never leave your computer or network.
 - It needs an **API key** from the service. Most charge for what you use,
   and a ChatGPT or Claude subscription is not an API key. The key is saved
   on this computer, only ever sent to that service, never shown again and
   never put in a workflow. Each service keeps its own.
+
+<details><summary>Models, busy services, thinking and refusals</summary>
+
 - **Find models** lists the service's models. Clear the box and type part of
   a name. Describe and Story need a model that can see pictures. For
   OpenRouter the list says which models can and which are free, free ones
@@ -1534,12 +1935,13 @@ many companies with one key.
 - **openrouter/free isn't one model.** OpenRouter picks a free one at random
   for every request, so one Story clip can be written by several. Pick a
   model by its own name for steadier results.
-- **Free models are often busy.** Nexus asks a busy service again twice,
-  after 5 and 20 seconds, then says who was busy. One that goes silent is
-  given up on after 2 minutes (3 with Thinking on). Story shows what it is
-  waiting for beside each step. It keeps the steps it
-  finished, so press Write next again later, or pick another model. Story
-  sends several long requests for each clip, so it needs a dependable one.
+- **Free models are often busy.** Nexus asks a busy service again twice, after
+  5 and 20 seconds, then says who was busy. One that goes silent is given up on
+  after 2 minutes (3 with Thinking on).
+  - Story shows what it is waiting for beside each step. It keeps the steps it
+    finished, so press Write next again later, or pick another model.
+  - Story sends several long requests for each clip, so it needs a dependable
+    one.
 - Nothing loads on your computer, so renders keep all of its memory.
 - **Thinking off** asks the model to think as little as it can. Some always
   think a bit. The answer gets 12288 tokens more for that whichever way the
@@ -1550,7 +1952,13 @@ many companies with one key.
 - A service can decline a prompt. Nexus says so; change the prompt or use
   another model.
 
+</details>
+
 #### Sampling settings
+
+Leave the sampling boxes empty to start with, and Thinking off.
+
+<details><summary>Qwen's own settings, and Thinking</summary>
 
 An empty Temperature uses 0.7. Any other sampling box left empty sends
 nothing, so llama-server uses its general value, not one tuned for your
@@ -1566,74 +1974,122 @@ shows too:
 | Presence penalty | 1.5 | 0 |
 | Repeat penalty | 1.0 | 1.0 |
 
-Thinking off is the one to start with: it is faster, and Story already
-works in small steps. Enhance follows the same setting, and Nexus has a
-Thinking switch for it in its Enhancer section. With it on, Nexus starts
-the LLM with a context size of at least 24576 so the thinking fits, and asks
-once more without thinking if it still runs out of room.
+Thinking off is the one to start with: it is faster, and Story already works in
+small steps.
 
-**Extra flags** (in the LLM section here and under Nexus's enhancer
-settings; shared, kept on this computer, never in a workflow) adds your
-own llama-server flags to the end of its start line, typed as on a command
-line: for example flash attention, KV cache types, thread counts, batch
-size, or keeping some MoE expert layers in system RAM. A flag of yours that
-sets the context size, GPU layers or thinking replaces the panel's setting.
-Only flags for speed, memory and sampling are allowed, because anyone who
-can open your ComfyUI page can change this box. Any other flag is refused,
-the panel names it, and the LLM won't start until it's removed. If you need
-one of those, start llama-server yourself and pick My own server. The
-console's "Starting the LLM" line shows the full command. Story always
-starts the LLM with a context size of at least 24576, whatever the panel
-says, because prompts come out broken or cut short with less. A higher
-number is used as it is. A context size in Extra flags replaces both, and
-the panel warns when it's too small.
+Enhance follows the same setting, and Nexus has a Thinking switch for it in its
+Enhancer section. With it on, Nexus starts the LLM with a context size of at
+least 24576 so the thinking fits, and asks once more without thinking if it
+still runs out of room.
+
+</details>
+
+<details><summary>Extra flags for llama-server</summary>
+
+**Extra flags** (in the LLM section here and under Nexus's enhancer settings;
+shared, kept on this computer, never in a workflow) adds your own llama-server
+flags to the end of its start line, typed as on a command line: for example
+flash attention, KV cache types, thread counts, batch size, or keeping some MoE
+expert layers in system RAM.
+
+A flag of yours that sets the context size, GPU layers or thinking replaces the
+panel's setting.
+
+Only flags for speed, memory and sampling are allowed, because anyone who can
+open your ComfyUI page can change this box. Any other flag is refused, the
+panel names it, and the LLM won't start until it's removed. If you need one of
+those, start llama-server yourself and pick My own server.
+
+The console's "Starting the LLM" line shows the full command.
+
+Story always starts the LLM with a context size of at least 24576, whatever the
+panel says, because prompts come out broken or cut short with less. A higher
+number is used as it is. A context size in Extra flags replaces both, and the
+panel warns when it's too small.
+
+</details>
 
 ### The panel
 
-- **Story:** the idea, your own dialogue (optional, one `Name: words` line
-  per spoken line; when filled in, only your lines are spoken, word for
-  word. With an empty line between blocks, block 1 is spoken in clip 1,
-  block 2 in clip 2 and so on, and a lone `-` is a clip where no one speaks;
-  the panel says when a block is too long for its clip. With no empty lines
-  they're handed out across the clips by time), the number of clips (0 =
-  open-ended), **Beats ahead** (open-ended films only: how many beats each
-  re-plan writes, 1 to 20, 6 to start; fewer is faster and follows what was
-  made more closely, more keeps a steadier direction; with a set number of
-  clips the whole film is planned and this is greyed out), the seed, a steer
-  for one clip (below), and whether the model may think before writing dialogue. The number of
-  clips can be changed partway through: the beats ahead are planned to fit.
-- **Steer clip** says what should happen in one clip. The number starts on
-  the next clip that isn't rendered; change it to steer another. The planner
-  rewrites that clip's beat to fit, and so do the lines Story writes; locked
-  beats and lines you typed stay as they are. A clip that already has a
-  prompt is written again with the steer the next time it runs, once: later
-  re-rolls keep the new prompt. A prompt you edited is kept, and the panel
-  says to press Rewrite. **Rewrite** on any clip's card uses a steer that
-  hasn't been used yet, unless you picked another clip.
-- **Write next** writes the next clip's prompt right away, without a
-  render, so you can read and edit it first. The run then uses it. The
-  writing runs in the background and the status line shows each step;
-  the clip appears when it's done, even after a page reload. **Stop** ends
-  it. A write that's stopped or fails keeps its finished steps, so the next
-  try carries on from there. The LLM stays loaded for five minutes, so a
-  Rewrite starts at once, and is unloaded as soon as anything is queued.
+| Part | What it's for |
+|---|---|
+| **Story** | The idea, your own dialogue, the number of clips and the seed. |
+| **Steer clip** | What should happen in one clip. |
+| **Write next** | Writes the next prompt without a render, so you can read it first. |
+| **Clips** | Every clip's beat, lines and prompt, all yours to edit. |
+| **Plan** | The characters, the setting and the beats. Lock a beat to keep it. |
+| **References** | The pictures H3 gets, with a note each. |
+| **LLM** | Who does the writing. |
+| **Start over** | Wipes the story. |
+
+<details><summary>Story and Steer clip</summary>
+
+- **Story:**
+  - the idea,
+  - your own dialogue: optional, one `Name: words` line per spoken line; when
+    filled in, only your lines are spoken, word for word. With an empty line
+    between blocks, block 1 is spoken in clip 1, block 2 in clip 2 and so on,
+    and a lone `-` is a clip where no one speaks; the panel says when a block
+    is too long for its clip. With no empty lines they're handed out across the
+    clips by time,
+  - the number of clips (0 = open-ended),
+  - **Beats ahead** (open-ended films only: how many beats each re-plan writes,
+    1 to 20, 6 to start; fewer is faster and follows what was made more
+    closely, more keeps a steadier direction; with a set number of clips the
+    whole film is planned and this is greyed out),
+  - the seed, a steer for one clip (below), and whether the model may think
+    before writing dialogue.
+  - The number of clips can be changed partway through: the beats ahead are
+    planned to fit.
+- **Steer clip** says what should happen in one clip.
+  - The number starts on the next clip that isn't rendered; change it to steer
+    another.
+  - The planner rewrites that clip's beat to fit, and so do the lines Story
+    writes; locked beats and lines you typed stay as they are.
+  - A clip that already has a prompt is written again with the steer the next
+    time it runs, once: later re-rolls keep the new prompt.
+  - A prompt you edited is kept, and the panel says to press Rewrite.
+  - **Rewrite** on any clip's card uses a steer that hasn't been used yet,
+    unless you picked another clip.
+
+</details>
+
+<details><summary>Write next, Clips and Plan</summary>
+
+- **Write next** writes the next clip's prompt right away, without a render, so
+  you can read and edit it first. The run then uses it.
+  - The writing runs in the background and the status line shows each step; the
+    clip appears when it's done, even after a page reload. **Stop** ends it.
+  - A write that's stopped or fails keeps its finished steps, so the next try
+    carries on from there.
+  - The LLM stays loaded for five minutes, so a Rewrite starts at once, and is
+    unloaded as soon as anything is queued.
 - **Clips:** every clip's beat, its lines, the lines still waiting, and its
-  prompt, which you can edit; an edit saves when you click out of the box,
-  or when the clip being written is done. Change what's spoken in a prompt
-  and the later clips carry on from your version. **Rewrite** gives a clip a new prompt (change
-  the seed for a different take); the clips after it are dropped.
-- **Plan:** the characters, setting, style, way of speaking and arc, and
-  the beats. Before each clip the LLM rewrites the beats still ahead from
-  what was actually made. A beat you edit is saved and locked when you click out of it: the LLM keeps
-  it word for word and plans the others around it. When its clip is
-  written, a locked beat is your instruction, not a loose goal: it gets
-  its own section in the message, the clip carries it out in full
-  starting from where the last clip ended, and the dialogue serves it.
-  Only the steer field and the required dialogue come before it. The lock button next to
-  each beat locks or unlocks it, and **Lock all** and **Unlock all** above
-  the beats do it for the whole plan. Rewriting clip 1 makes a new plan built
-  around your locked beats, which stay locked. With every beat ahead
-  locked, there's nothing to plan and that step is skipped.
+  prompt, which you can edit; an edit saves when you click out of the box, or
+  when the clip being written is done. Change what's spoken in a prompt and the
+  later clips carry on from your version. **Rewrite** gives a clip a new prompt
+  (change the seed for a different take); the clips after it are dropped.
+- **Plan:** the characters, setting, style, way of speaking and arc, and the
+  beats.
+  - Before each clip the LLM rewrites the beats still ahead from what was
+    actually made.
+  - A beat you edit is saved and locked when you click out of it: the LLM keeps
+    it word for word and plans the others around it.
+  - When its clip is written, a locked beat is your instruction, not a loose
+    goal: it gets its own section in the message, the clip carries it out in
+    full starting from where the last clip ended, and the dialogue serves it.
+    Only the steer field and the required dialogue come before it.
+  - The lock button next to each beat locks or unlocks it, and **Lock all** and
+    **Unlock all** above the beats do it for the whole plan.
+  - Rewriting clip 1 makes a new plan built around your locked beats, which
+    stay locked.
+  - With every beat ahead locked, there's nothing to plan and that step is
+    skipped.
+
+</details>
+
+<details><summary>References, Look, LLM and Start over</summary>
+
 - **References**, plus **Add picture** for workflows without a reference
   node. With one, H3 only gets the pictures wired into it.
 - **Look:** the list at the top right. Nexus and Story nodes always wear the
@@ -1650,7 +2106,14 @@ the panel warns when it's too small.
   mistaken for the new one's. Running clip 1 with a new story idea starts
   the new film too, unless you edited clip 1's prompt.
 
+</details>
+
 ### What happens for each clip
+
+Story reads how the last clip ended, plans what's ahead, writes the dialogue and
+then the prompt, and checks it. The LLM stops before the video model loads.
+
+<details><summary>Step by step</summary>
 
 1. **Clip 1:** the node first checks that the later clips can be written too
    (a vision file, and the video VAE), so a chain doesn't stop after its
@@ -1659,28 +2122,36 @@ the panel warns when it's too small.
    camera, setting, style, way of speaking, arc, one beat per clip),
    describes the references, writes the dialogue, then the prompt.
 2. **Every clip after:** it reads the last clip's ending from its frames,
-   rewrites the beats still ahead from what was actually made and which
-   lines are still to be spoken, writes the dialogue, then the prompt. It sees the clip that just ended in full and
-   earlier clips only as one-line summaries, so there's nothing to copy.
-3. **Dialogue** is written by its own step, as whole exchanges, and only
-   where the story calls for talk (or comes from your own lines). The code
-   hands it out by time: each clip gets what fits at a conversational pace,
-   split at a comma, a full stop or before a joining word, and the rest
-   opens the next clip. Your own lines typed in blocks skip this: each block
-   stays whole in its own clip. The prompt writer is told how long the lines take
-   and where the spare time goes, so talk isn't stretched to fill the clip.
-   Off-screen speakers get their own voice and ID.
-   Dialogue can be in any language.
-4. **Every prompt is checked:** a prompt that repeats an earlier clip is
-   sent back once; a prompt with a field or two missing or empty is asked for
-   just those, and for all of it only if that fails; a prompt missing one of its lines, or speaking lines
-   nobody wrote, gets a focused repair that fixes the speech and changes
-   nothing else. What was fixed or still looks wrong shows on the clip's
-   card.
+   rewrites the beats still ahead from what was actually made and which lines
+   are still to be spoken, writes the dialogue, then the prompt. It sees the
+   clip that just ended in full and earlier clips only as one-line summaries,
+   so there's nothing to copy.
+3. **Dialogue** is written by its own step, as whole exchanges, and only where
+   the story calls for talk (or comes from your own lines).
+   - The code hands it out by time: each clip gets what fits at a
+     conversational pace, split at a comma, a full stop or before a joining
+     word, and the rest opens the next clip.
+   - Your own lines typed in blocks skip this: each block stays whole in its
+     own clip.
+   - The prompt writer is told how long the lines take and where the spare time
+     goes, so talk isn't stretched to fill the clip.
+   - Off-screen speakers get their own voice and ID. Dialogue can be in any
+     language.
+4. **Every prompt is checked:**
+   - a prompt that repeats an earlier clip is sent back once;
+   - a prompt with a field or two missing or empty is asked for just those, and
+     for all of it only if that fails;
+   - a prompt missing one of its lines, or speaking lines nobody wrote, gets a
+     focused repair that fixes the speech and changes nothing else.
+   - What was fixed or still looks wrong shows on the clip's card.
 5. The LLM stops before the video model loads. Before the LLM loads, ComfyUI's
    models make room for it: on 8 and 16 GB cards they leave RAM as well as
    the graphics card, and the render loads them again. ComfyUI's own cancel button
    stops the writing too.
+
+</details>
+
+<details><summary>The console, the cache and your own system prompts</summary>
 
 The console shows how long each step took and how fast the LLM read and
 wrote, then the total for the clip. When a prompt has to be asked for again,
@@ -1697,6 +2168,8 @@ The system prompts are in `prompts/story/`. Your own versions go in
 and are used instead. Clip 1 in Text mode and the reference descriptions
 use Nexus's `t2v` and `caption` prompts, so your own Nexus versions apply
 there too.
+
+</details>
 
 ## H3 Music Video: a whole song, lip synced
 
@@ -1719,10 +2192,13 @@ button.
    press Analyse again and the song is listened to again.
 5. **Shot list:** every shot has its place, action, camera, prompt and what
    H3 listens to. Split, merge, or drag the cuts on the timeline.
+   The ideas are built in; switch on **Write shot ideas with your LLM** (Cast
+   step) to have the LLM set up in Nexus write them. With an online service, the
+   song's lyrics are sent to it.
 6. **Approve**, then **Render** makes the whole song. Stop at any time:
    finished shots are kept and Render goes on from there. Any shot can be
    rendered again on its own. Several graphics cards can share the shots: see
-   "Several GPUs at once" below.
+   [Several GPUs at once](#several-gpus-at-once) below.
 7. **Movie** joins the shots over your song, low-res or upscaled.
 
 ### Faster renders with Spectrum
@@ -1732,20 +2208,25 @@ runs only some of the sampling steps in full and predicts the others from them.
 Install that pack, restart ComfyUI, and switch on **Spectrum** under Models in
 Settings. It is off unless you turn it on.
 
+- **The picture changes**, even with the same seed. Try it on one shot with fast
+  movement and one with close singing before you render a whole song.
+- With other GPUs, a worker needs the Spectrum pack too, or it is left out.
+
+<details><summary>Steps, samplers, finished shots and Nexus</summary>
+
 - With 20 steps, H3 runs 11 of them in full. The 4 refine steps after them and
   the upscale always run in full, so a shot takes 15 full steps, not 24.
 - It works with the `res_multistep` and `euler` samplers. With any other one the
   shot renders normally, and the panel says so.
-- **The picture changes**, even with the same seed. Try it on one shot with fast
-  movement and one with close singing before you render a whole song.
 - Your song is not affected: the movie plays your own file. The frames a
   carried-on shot holds are put back after every step, predicted or not.
 - Switching it on marks finished shots "Look changed". They are kept, and
   finished upscales are not touched. Switching it off again clears the mark.
-- With other GPUs, a worker needs the Spectrum pack too, or it is left out.
 - Nexus has the same switch under Speed and memory, with a few settings: how
   many steps at the start and end always run in full, and the smoothing pass.
   "Copy the settings of your Nexus node" brings them here.
+
+</details>
 
 ### Watching a shot while it is made
 
@@ -1761,11 +2242,17 @@ picture only reaches the browser tab that started the render.
 
 All three take effect after the current step.
 
-**For a sharper preview** put `taeh3.safetensors` (9.8 MB, Apache-2.0) from
+<details><summary>A sharper preview</summary>
+
+Put `taeh3.safetensors` (9.8 MB, Apache-2.0) from
 [Kijai/MiniMax-H3-TAE](https://huggingface.co/Kijai/MiniMax-H3-TAE/tree/main/vae_approx)
-in `ComfyUI/models/vae_approx/`. Any file there whose name starts with `taeh3`
-is used from the next shot on. Without one the preview has one dot for every
-16 pixels: enough for framing and light, not for faces.
+in `ComfyUI/models/vae_approx/`. A file there whose name starts with `taeh3` is
+used from the next shot on; with more than one, the one with the shortest name.
+Nexus's live preview needs a different file of the same name: see [Live
+preview](#live-preview) for how to keep both. Without one the preview has one
+dot for every 16 pixels: enough for framing and light, not for faces.
+
+</details>
 
 ### How shots are made
 
@@ -1775,16 +2262,26 @@ the shots that carry on from it are an ordinary Nexus chain in
 `output/Nexus/MusicVideo/<project>/`, so takes and upscales work as they do
 there.
 
+**Short shots cost more than they show.** H3 works best from about 5 seconds
+up, so a 2 second shot still renders 5.2 seconds and is trimmed. Approve shows
+how much video you keep and how much H3 has to render.
+
+Picture size, overlap and Geiru drop are fixed once a shot is rendered. To
+change them, start a new project, or delete the project's folder in
+`output/Nexus/MusicVideo/` and refresh the page.
+
+<details><summary>What H3 listens to</summary>
+
 H3 hears the separated voice in shots that show the singer singing, and
 silence in the others. **H3 listens to** changes that for one shot: the
 vocals, the full mix, silence, or its own sound. The movie always plays your
 file, never H3's version of it.
 
-**Short shots cost more than they show.** H3 works best from about 5 seconds
-up, so a 2 second shot still renders 5.2 seconds and is trimmed. Approve shows
-how much video you keep and how much H3 has to render.
+</details>
 
-**What gets rendered again.** Render makes the shots that are missing or no
+<details><summary>What gets rendered again</summary>
+
+Render makes the shots that are missing or no
 longer fit the song. Shots where only the prompt, seed, models or pictures
 changed still fit, so they are marked "Look changed" and it is your choice.
 Render a shot again and the shots that carry on from it have to follow.
@@ -1793,9 +2290,7 @@ A change that would cost finished shots, such as a new End, asks first. Put
 the old value back before you render again and the same shots fit again.
 Rendering in between clears away the videos of shots that left the list.
 
-Picture size, overlap and Geiru drop are fixed once a shot is rendered. To
-change them, start a new project, or delete the project's folder in
-`output/Nexus/MusicVideo/` and refresh the page.
+</details>
 
 ### Several GPUs at once
 
@@ -1825,21 +2320,31 @@ does one or the other: a worker on a card that holds them is left out.
      8189) and the card's number (CUDA device). Press **Launch**.
    - **Another computer:** start ComfyUI there with `--listen`, then add a remote
      worker with that computer's address and port.
-   - **A cloud GPU:** add a cloud worker with its address. The
-     [Distributed setup guide](https://github.com/speedyrulz/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md)
+   - **A cloud GPU:** add a cloud worker with its address. The [Distributed
+     setup
+     guide](https://github.com/speedyrulz/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md)
      shows how. Runpod Serverless workers are not used for Music Video.
-3. Give every worker the **same version of this pack** and the **same models**:
-   H3, text encoder, both VAEs, your LoRAs and, for upscaling, the upscale and
-   smoothing models. H3 and the text encoder can be another quant: see "Another
-   quant on a worker" below. If you use speed patches from other node packs,
-   install those packs too. For the live picture a worker needs KJNodes. A worker
-   does not need ComfyUI-Distributed itself.
+3. Give every worker the **same version of this pack** (see
+   [Install](#install)) and the **same models**: H3, text encoder, both VAEs,
+   your LoRAs and, for upscaling, the upscale and smoothing models. H3 and the
+   text encoder can be another quant: see "Another quant on a worker" below. If
+   you use speed patches from other node packs, install those packs too. For
+   the live picture a worker needs KJNodes. A worker does not need
+   ComfyUI-Distributed itself.
 4. Open the **Render** step. The **GPUs** row shows each card as *ready*, *busy*,
    *offline* or *cannot be used*, with the reason. **Refresh** asks again. **All
    GPUs** or **Only this one** says whether the workers are used; your browser
    remembers it.
 
-**What is shared, and what waits**
+Use only computers and cloud services you trust with your files. An `http://`
+address does not hide files on their way.
+
+**Keep worker ports off the internet.** Whoever can reach a ComfyUI can use it
+and reach your files. Do not forward a worker's port on your router. For a
+computer outside your home use a private network (a VPN); for a cloud worker,
+keep its address to yourself and shut it down when you are done.
+
+<details><summary>What is shared, and what waits</summary>
 
 - A shot that **cuts** to a new picture can start at once.
 - A shot that **carries on** waits until the shot before it is finished and
@@ -1857,7 +2362,9 @@ does one or the other: a worker on a card that holds them is left out.
   settings changed (codec, quality, 48 fps, sharpening), are still handled on
   this PC.
 
-**Another quant on a worker**
+</details>
+
+<details><summary>Another quant on a worker</summary>
 
 Is one card smaller than the other? A worker can use its own H3 model and its own
 text encoder, such as a GGUF or fp8 file that fits its card.
@@ -1868,24 +2375,27 @@ text encoder, such as a GGUF or fp8 file that fits its card.
 - Pick another quant of the **same** model. A different finetune would make shots
   look different. Two quants differ slightly in look too.
 - The VAEs, LoRAs, upscale and smoothing models must still be the same files.
-- A shot that carries on stays with a card that has the same H3 model as the shot
-  before it, so a run does not change its look halfway. It waits for such a card
-  while that card makes another shot. If no such card can be used, or it is busy
-  with other work, another card makes the shot. The same goes for upscales with
-  the refine pass.
+- A shot that carries on stays with a card that has the same H3 model as the
+  shot before it, so a run does not change its look halfway.
+  - It waits for such a card while that card makes another shot. If no such
+    card can be used, or it is busy with other work, another card makes the
+    shot.
+  - The same goes for upscales with the refine pass.
 - Changing these files never makes a finished shot count as changed.
 
-**What is copied to a worker**
+</details>
 
-Your song, the vocals, the cast pictures and the clips it needs to carry on from
-or to upscale are sent to the worker. It keeps copies in its
-`output/Nexus/_worker` and `input/h3_music_video/worker` folders. Copies that were
-not used for 7 days are deleted, but only when that worker is sent its next shot.
-Delete both folders yourself on a worker you stop using. Use only computers and
-cloud services you trust with your files. An `http://` address does not hide files
-on their way.
+<details><summary>What is copied to a worker</summary>
 
-**Stop, and when something goes wrong**
+Your song, the vocals, the cast pictures and the clips it needs to carry on
+from or to upscale are sent to the worker. It keeps copies in its
+`output/Nexus/_worker` and `input/h3_music_video/worker` folders. Copies that
+were not used for 7 days are deleted, but only when that worker is sent its
+next shot. Delete both folders yourself on a worker you stop using.
+
+</details>
+
+<details><summary>Stop, and when something goes wrong</summary>
 
 - **Stop** ends the job on every card. Finished shots are kept.
 - A worker that cannot be used is left out, and the panel says why. If none can
@@ -1897,10 +2407,7 @@ on their way.
   no progress for half an hour, is out for the rest of the job, and its shot goes
   to another card.
 
-**Keep worker ports off the internet.** Whoever can reach a ComfyUI can use it
-and reach your files. Do not forward a worker's port on your router. For a
-computer outside your home use a private network (a VPN); for a cloud worker,
-keep its address to yourself and shut it down when you are done.
+</details>
 
 ### The two audio models
 
@@ -1955,11 +2462,14 @@ that's 0.92 seconds. Your prompt timings land against the sampled
 version, which starts 0.92s earlier, so a beat you wrote for 4.0s shows
 up at 3.08s in the file.
 
-**With Geiru drop on, budget the tail too.** Trim also cuts each clip's
-last 17 frames (0.71s), and the next clip carries on from before them.
-Anything said in those frames is cut and never continued, so a line that
-runs into them loses its last words. Keep dialogue inside this window,
-in the sampled clip's timecodes:
+**With Geiru drop on, budget the tail too.** Trim also cuts each clip's last 17
+frames (0.71s), and the next clip carries on from before them. Anything said in
+those frames is cut and never continued, so a line that runs into them loses
+its last words.
+
+<details><summary>Where dialogue has to sit, in numbers</summary>
+
+Keep dialogue inside this window, in the sampled clip's timecodes:
 
 - **Start** after the carried head, at frame `context_length`. The head
   is trimmed off, so anything before it is not in the clip.
@@ -1977,7 +2487,14 @@ For 192 frame clips with `context_length` 22 at 24 fps:
 Write your timecodes against the sampled column; that is what the model
 sees.
 
+</details>
+
 ## Why the audio needed work
+
+The carried sound has to be the same recording going on, not a new one that
+resembles it. It took three tries to get there.
+
+<details><summary>How that was solved</summary>
 
 The first version ran the carried audio through H3's reference mechanism, which
 is where audio conditioning normally goes. Every join had a small tick,
@@ -2004,6 +2521,8 @@ clip and locked, so it is the previous clip's sound and not a copy. The
 timeline placement is still how a longer `audio_context_length` lets the
 model hear what came before it.
 
+</details>
+
 ## Limitations
 
 **Quality degrades down a chain.** The big one, and it's mostly audio.
@@ -2013,6 +2532,8 @@ audio the top end goes first. Timing and tempo stay locked, but after
 several clips the sound gets duller and more muffled. Picture holds up
 much better.
 
+<details><summary>Where the loss comes from</summary>
+
 Two things stack per link: the model's own smoothing, and a round trip
 out to pixels and back. `context_latent` removes the second one for both
 streams. On picture that's the difference between a visible join and no
@@ -2020,42 +2541,40 @@ join at all. On sound it helps, but the model's own smoothing is still
 there. Long chains are worth listening to critically, and restarts land
 best at a natural musical transition.
 
-**A small audio offset, now believed fixed.** Chained clips used to come
-out about 8ms late. The cause was arithmetic: a frame is 5/3 of an audio
-step, so unless the carried window's length works out to a whole number of
-steps it landed between the ones the model was filling. The window is now
-snapped to that grid. The offset was constant, well under where lip-sync
-errors get noticeable, and it didn't grow down a chain, so this is a
-tidy-up rather than a rescue. `tests/seam_probe.py` reports the lag in
-milliseconds if you want to check it on your own material.
+</details>
 
 **H3 emits 32 kHz audio, not 48.** Read the rate off the clip in any script
 that remuxes or concatenates. A stream-copy concat can't change rate
 partway, so a hardcoded 48000 silently turns the tail of a long episode
 into nothing while every duration check still passes.
 
-**Turbo LoRAs and Spectrum both cost you audio.** A turbo LoRA hits a
-result in very few steps, and fine detail is what those last steps were
-for. It thickens the sound and softens the picture. Step-skipping
-optimizers like ComfyUI-Spectrum-MiniMax-H3 do the same thing to the
-audio, less so to the picture, and they also mispredict the held rows,
-which never change. Run both together and it stacks. If a chain sounds
-duller or closer than you expected, try turning these off before blaming
-the chaining. **Keep Spectrum off for these graphs.** H3 Music Video is the
-exception, because its movie plays your own song and not H3's sound: see
-"Faster renders with Spectrum". In Nexus the same goes for a chain with an
-audio track.
+**Turbo LoRAs and Spectrum both cost you audio.** **Keep Spectrum off for these
+graphs.** H3 Music Video is the exception, because its movie plays your own
+song and not H3's sound: see [Faster renders with
+Spectrum](#faster-renders-with-spectrum). In Nexus the same goes for a chain
+with an audio track.
+
+<details><summary>What turbo LoRAs and Spectrum do to the sound</summary>
+
+A turbo LoRA hits a result in very few steps, and fine detail is what those
+last steps were for. It thickens the sound and softens the picture.
+Step-skipping optimizers like ComfyUI-Spectrum-MiniMax-H3 do the same thing to
+the audio, less so to the picture, and they also mispredict the held rows,
+which never change. Run both together and it stacks. If a chain sounds duller
+or closer than you expected, try turning these off before blaming the chaining.
+
+</details>
 
 **Resolution can't change mid-chain** while using `context_latent`. A
 latent can't be resized, so the node refuses. Regenerate the previous clip
 at the new resolution, or start a fresh chain there. To end up at a
-higher resolution, upscale the finished chain instead; see "Upscaling a
-chain" above.
+higher resolution, upscale the finished chain instead; see [Upscaling a
+chain](#upscaling-a-chain) above.
 
 **Prompting a chain takes work**, especially with reference mode. Every
-reference conditions the whole clip; there's no way to say "this one
-starts two seconds in." Timing has to come from the shot structure and
-the description. See "Writing prompts for a chain" above.
+reference conditions the whole clip; there's no way to say "this one starts two
+seconds in." Timing has to come from the shot structure and the description.
+See [Writing prompts for a chain](#writing-prompts-for-a-chain) above.
 
 **Tested narrowly.** Joins have been verified on dense beat-driven
 electronic music, where timing errors are most audible, and on spoken word
@@ -2063,12 +2582,16 @@ through the latent path, where nothing hides a seam. One Windows machine,
 one resolution, one sampler. The layout checks run the first time a Motion
 Context node does. The perceptual results are one person's renders.
 
-**ComfyUI's H3 support is young.** This pack no longer patches any of it,
-but it still depends on how the layout places things, and one of those
-dependencies has no upstream test behind it: the sound reference a longer
-`audio_context_length` adds is positioned with a fractional, negative anchor index. That is legal
-arithmetic in the layout and no stock node can produce one, so nothing
-upstream exercises it. `layout_contract.py` checks it before the first
+**ComfyUI's H3 support is young.** This pack no longer patches any of it, but
+it still depends on how the layout places things, and one of those dependencies
+has no upstream test behind it: the sound reference a longer
+`audio_context_length` adds is positioned with a fractional, negative anchor
+index.
+
+<details><summary>What happens when a ComfyUI update changes the layout</summary>
+
+That is legal arithmetic in the layout and no stock node can produce one, so
+nothing upstream exercises it. `layout_contract.py` checks it before the first
 render and refuses if it ever stops holding.
 
 The failure mode after a ComfyUI update is therefore "the node won't
@@ -2076,6 +2599,24 @@ run," not bad output. There is a worked example: when the layout
 constructor changed, 0.3.0 of this pack refused until 0.3.1 caught up.
 Annoying, but the alternative was joins landing at the wrong instant with
 nothing to tell you.
+
+</details>
+
+<details><summary>A small audio offset, now believed fixed</summary>
+
+Chained clips used to come out
+about 8ms late. The cause was arithmetic: a frame is 5/3 of an audio step, so
+unless the carried window's length works out to a whole number of steps it
+landed between the ones the model was filling.
+
+The window is now snapped to that grid. The offset was constant, well under
+where lip-sync errors get noticeable, and it didn't grow down a chain, so this
+is a tidy-up rather than a rescue.
+
+`tests/seam_probe.py` reports the lag in milliseconds if you want to check it
+on your own material.
+
+</details>
 
 **License.** The MiniMax H3 community license leaves out the US, the EU, the
 UK and South Korea, for the model files and for what you make with them.
@@ -2098,6 +2639,11 @@ For Chain Upscale: refine on, start noise 63 with 4 steps, and CRF 16 to
 
 These run without ComfyUI or a GPU.
 
+`python tests/run_all.py` runs them all, several at a time. Add part of a name,
+such as `mv_farm`, to run only those.
+
+<details><summary>Every test on its own</summary>
+
 ```
 python tests/_mock_harness.py        # the layout checks against a fake stock model
 python tests/_node_smoke_test.py     # Motion Context, Trim and Save/Load end to end
@@ -2113,6 +2659,8 @@ python tests/_frame_smooth_test.py   # 48 fps: frames stitched around ComfyUI's 
 python tests/_frame_rate_node_test.py # chain upscale at 48 fps end to end with fakes
 python tests/_separate_test.py       # 1x, clips made on their own, copies saved to output/video
 python tests/_csrf_test.py           # the panel's requests pass over https and proxies, other sites refused
+python tests/_chain_routes_test.py   # the Chain node: its slot check and Clear latents, over HTTP
+python tests/_story_routes_test.py   # Story: the routes its panel calls
 python tests/_safety_test.py         # what a browser or a shared workflow must not be able to do
 python tests/_work_dirs_test.py      # working folders get normal permissions and are cleaned up
 python tests/_files_test.py          # the panels' file menu: what it lists, what it can't see, and copies from output
@@ -2141,7 +2689,13 @@ python tests/_mv_render_test.py      # Music Video: what is rendered, kept and d
 python tests/_mv_movie_test.py       # Music Video: every frame of the movie against its place in the song
 python tests/_mv_node_test.py        # Music Video: the node and its routes
 python tests/_mv_flow_test.py        # Music Video: a song from start to movie, with fakes
+python tests/_mv_farm_test.py        # Music Video: sharing shots between GPUs
+python tests/_mv_worker_test.py      # Music Video: the worker's side
+python tests/_mv_reuse_test.py       # Music Video: using an upscale another PC made
+python tests/_take_check_test.py     # the check-takes script
+python tests/_docs_test.py           # this README's links, boxes and file list, and the example workflows
 node tests/_chain_controls_test.mjs  # the Chain node's buttons
+node tests/_claude_setup_test.mjs    # the Claude Code files in .claude
 node tests/_chain_upscale_panel_test.mjs <chrome>   # the Chain Upscale panel
 node tests/_nexus_panel_test.mjs <chrome>           # the Nexus panel
 node tests/_player_rest_test.mjs <chrome>           # both players resting while ComfyUI works
@@ -2157,8 +2711,12 @@ pass line. The panel tests drive a real Chrome or Chromium; give them its
 path. The last two measure real output.
 
 `tests/_disk_torch_test.py` checks the disk decode and the tiled upscale
-against stock behavior with small fake networks. It needs ComfyUI's own
-Python and torch, and runs from the ComfyUI folder. No checkpoints or GPU.
+against stock behavior with small fake networks. It needs ComfyUI's own Python
+and torch, and runs from the ComfyUI folder. No checkpoints or GPU.
+`tests/_mv_preview_test.py` does the same for the Music Video's live preview,
+and needs KJNodes too.
+
+</details>
 
 `seam_probe` is about timing: is the audio the same waveform continued, or
 a sound-alike. Give it the UNTRIMMED audio of the new clip. Branch the
@@ -2176,6 +2734,7 @@ clip_a_latent     the same latent wired into context_latent
 audio_vae         the same audio VAE
 clip_b_untrimmed  this clip's audio off the VAE decode, before the trim
 trim_frames       from the Motion Context node, same value the Trim gets
+geiru_drop        from the Motion Context node too, if Geiru drop is on
 ```
 
 The audio output is the input unchanged, so it drops into an existing
@@ -2208,6 +2767,8 @@ an upgrade, replace it the same way.
 Manager install, or a renamed backup still sitting in `custom_nodes` will
 all load. Renaming a folder does not stop ComfyUI loading it.
 
+<details><summary>Next to other H3 packs</summary>
+
 Older versions of this pack, and other H3 packs, patch ComfyUI's layout
 code at runtime. This one does not, so it no longer competes for that
 code and will run alongside them. If it finds the layout wrapped it says
@@ -2215,7 +2776,15 @@ who by, then checks whether anchors still land correctly and carries on
 if they do. Keeping one H3 chaining pack installed is still the quiet
 life.
 
+</details>
+
 ## Credits
+
+This pack stands on the work of seitanism, ethanfel, Roycho, drozbay,
+HeartMuLa, bbaudio-2025, PlagueKind, Kimberley Jensen, lucidrains, xmarre,
+madebyollin and everyone who reported or fixed something.
+
+<details><summary>Who did what</summary>
 
 The Ref2VA multi-reference support was worked out by **seitanism** in the
 Banodoco MiniMax H3 seamless-extension thread and first implemented in
@@ -2253,8 +2822,8 @@ like Calliope can move clips through ComfyUI's HTTP API.
 H3 Chain Upscale's refine tile grid solver, shared noise field and joint
 stepping are ported from **bbaudio-2025**'s
 [Comfyui-MMH3-UltimateUpscale](https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale)
-(MIT), in the form found in **PlagueKind**'s H3 Ultimate Upscale (LD)
-node, from
+(MIT), in the form found in **PlagueKind**'s H3 Ultimate Upscale (LD) node,
+from
 [ComfyUI-PlagueKind-Nodes](https://github.com/PlagueKind/ComfyUI-PlagueKind-Nodes)
 1.6.0 (MIT), which added auto tiling and joint steps.
 
@@ -2274,18 +2843,23 @@ The sharp live preview uses **madebyollin**'s
 [TAEH3](https://github.com/madebyollin/taehv) (MIT), through ComfyUI's own
 copy of its code.
 
+</details>
+
 If you build something long with this, numbers are more useful than praise.
 Open an issue.
 
 ## Files
 
+What each file in the pack does.
+
+<details><summary>The pack</summary>
+
 | File | Role |
 |---|---|
+| `__init__.py` | Hands the nodes and the panels to ComfyUI. |
 | `layout_contract.py` | Proves ComfyUI still places anchors and the sound reference where this pack needs them, once, before the first render. Modifies nothing. |
 | `nodes.py` | The core nodes: Motion Context (the hold, Geiru drop), Trim, the latent Save/Load pair, and Chain. |
 | `csrf_guard.py` | Makes sure requests to the Chain node's and the Chain Upscale panel's routes come from ComfyUI's own page, however it is reached: locally, over https or through a proxy. |
-| `tests/_clip_record_test.py`, `tests/_clip_record_node_test.py` | The clip record on its own, and Chain Upscale using it, no torch. |
-| `tests/_csrf_test.py` | That check: ComfyUI's own page passes, other sites are refused. |
 | `probe_node.py` | The Seam Probe node: measures a join in-graph, with the seam at a known sample instead of inferred from file ends. |
 | `sigma_tools.py` | H3 Start Noise: the sigmas for a refine pass. |
 | `sparse_hold.py` | H3 Sparse Hold: runs the join dense under ComfyUI's sparse attention. |
@@ -2311,6 +2885,7 @@ Open an issue.
 | `nexus_registry.py`, `nexus_models.py`, `nexus_refs.py` | What Nexus knows about H3, its model loading and speed patches, and its references. |
 | `nexus_preview.py` | The live preview: each step's frames, rough or with taeh3, for the panel to loop. |
 | `nexus_song.py` | The audio track: each clip's part, and the original sound put back. |
+| `nexus_lyrics.py`, `web/h3_nexus_lyrics.js` | Time lyrics: listening to the track, .lrc files, and the lyrics under the waveform. |
 | `nexus_online.py` | Online services as the LLM: OpenRouter, ChatGPT, Gemini, Claude and others. |
 | `nexus_enhance.py`, `nexus_llm.py`, `prompts/` | The enhancer, the llama.cpp server it runs, and its built in system prompts. |
 | `nexus_story.py` | Story inside Nexus: what Story reads from Nexus's panel instead of a workflow, and following takes. |
@@ -2320,16 +2895,29 @@ Open an issue.
 | `web/h3_nexus.js`, `web/h3_nexus_viewer.js`, `web/h3_nexus_help.js`, `web/fonts/` | The Nexus panel, its players, its help and its fonts. |
 | `story_node.py`, `story_engine.py`, `story_sources.py`, `prompts/story/` | H3 Motion Context Story: the node and its routes, how a clip is written, what it reads from the workflow, and its system prompts. |
 | `web/h3_story_panel.js`, `web/h3_story.js` | The Story panel, shared with Nexus, and the Story node's side of it. |
-| `tests/_story_*_test.py`, `tests/_story_panel_test.mjs` | The Story engine, node and panel. |
 | `mv_node.py`, `routes_mv.py` | H3 Music Video: the node, its jobs, and the panel's routes. |
 | `mv_audio.py`, `mv_vocals.py`, `mv_lyrics.py`, `mv_models.py` | Beats and sections, the voice separator, the timed lyrics, and downloading the two audio models. |
 | `mv_project.py`, `mv_shots.py`, `mv_prompts.py`, `prompts/story/mv-shots.txt` | Projects on disk, the shot list and its frame math, and the shots' ideas and prompts. |
 | `mv_render.py`, `mv_movie.py` | Which shots to render and how, through Nexus, and the joined movie. |
+| `mv_preview.py` | The live preview of a shot being rendered, and giving that shot up. |
 | `mv_farm.py`, `mv_worker.py` | Several GPUs: handing the shots out, and the worker's side of it. |
 | `web/h3_music_video.js`, `web/h3_mv_css.js` | The Music Video panel. |
-| `tests/_mv_*_test.py`, `tests/_mv_panel_test.mjs` | Music Video, part by part and from start to end. |
 | `web/h3_motion_context.js` | The Chain node's buttons, and keeping Load and Save indices in step. |
 | `web/h3_chain_upscale.js` | The Chain Upscale panel: chain picker, clip strip, main button, player, settings cards, progress, and the whole-chain run. |
+| `CHANGELOG.md` | What changed in each release, and which ComfyUI H3 layout it works with. |
+
+</details>
+
+<details><summary>The tests</summary>
+
+| File | Role |
+|---|---|
+| `tests/run_all.py` | Runs the tests, several at a time. |
+| `tests/_docs_test.py` | This README's links, boxes and file list, and the example workflows. |
+| `tests/_clip_record_test.py`, `tests/_clip_record_node_test.py` | The clip record on its own, and Chain Upscale using it, no torch. |
+| `tests/_csrf_test.py` | That check: ComfyUI's own page passes, other sites are refused. |
+| `tests/_story_*_test.py`, `tests/_story_panel_test.mjs` | The Story engine, node and panel. |
+| `tests/_mv_*_test.py`, `tests/_mv_panel_test.mjs` | Music Video, part by part and from start to end. |
 | `tests/seam_probe.py` | Is a join's audio a real continuation, a sound-alike, or drifting. |
 | `tests/cut_probe.py` | How alike each pair of frames is, and which ones 48 fps holds as scene cuts. |
 | `tests/_mock_harness.py`, `tests/_node_smoke_test.py` | Layout checks, and the core nodes end to end, numpy only. |
@@ -2345,4 +2933,12 @@ Open an issue.
 | `tests/_sharpen_test.py` | Sharpening. |
 | `tests/_nexus_*_test.py`, `tests/_fake_llama_server.py` | Nexus, part by part, without ComfyUI or a GPU. |
 | `tests/*.mjs` | The panels and the Chain node's buttons, with Node. |
-| `CHANGELOG.md` | What changed in each release, and which ComfyUI H3 layout it works with. |
+| `tests/_*_routes_test.py` | The routes the panels call, the ones that delete included. |
+| `tests/_files_test.py`, `tests/_thumbs_test.py` | The panels' file menu, and the small copies they show. |
+| `tests/_safety_test.py` | What a browser or a shared workflow must not be able to do. |
+| `tests/_work_dirs_test.py` | Working folders: normal permissions, and cleaned up. |
+| `tests/_live_preview_test.py` | The live preview in Nexus. |
+| `tests/_reference_torch_test.py` | The Reference upscale: each tile's part of the low-res clip. Needs torch. |
+| `tests/_take_check_test.py` | The check-takes script. |
+
+</details>

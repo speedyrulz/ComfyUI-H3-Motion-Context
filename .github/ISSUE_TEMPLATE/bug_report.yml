@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Bugs only. Before opening an issue, run the unchanged example workflow that ships with the pack. If the problem only happens in your own workflow, it is most likely a wiring change, not a bug.
+        Bugs only. Before opening an issue, run the example workflow that ships with the pack, changing only the models, pictures and prompt. For Nexus, add a new Nexus node to an empty canvas instead. If the problem only happens in your own workflow, it is most likely a wiring change, not a bug.
 
         Issues that skip these steps are closed without a reply.
 
@@ -14,21 +14,34 @@ body:
     attributes:
       label: Before you post
       options:
-        - label: I ran the unchanged example workflow that ships with this version, and the problem still happens.
+        - label: I ran the example workflow that ships with this version, changing only the models, pictures and prompt (for Nexus, a new Nexus node on an empty canvas), and the problem still happens.
           required: true
         - label: I have only one H3 Motion Context folder in custom_nodes.
           required: true
         - label: I am on the latest release.
           required: true
-        - label: I read the Quick Start and "If something goes wrong" notes in the example workflow.
+        - label: I read the notes in the example workflow, or the README or in-app Help for the node I use.
           required: true
+
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - Nexus
+        - Music Video
+        - Story
+        - Chain Upscale
+        - Motion Context and the other separate nodes
+    validations:
+      required: true
 
   - type: input
     id: version
     attributes:
       label: Pack version
       description: The version line in pyproject.toml inside your H3 Motion Context folder.
-      placeholder: 0.9.3
+      placeholder: 1.9.1
     validations:
       required: true
 
@@ -61,7 +74,7 @@ body:
     id: changes
     attributes:
       label: What you changed from the example workflow
-      description: Every node added, removed, bypassed or rewired. Write "nothing" only if you ran it exactly as shipped.
+      description: Every node added, removed, bypassed or rewired. Write "nothing" if you only picked models and pictures and wrote a prompt.
     validations:
       required: true
 
