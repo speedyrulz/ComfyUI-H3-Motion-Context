@@ -1683,7 +1683,7 @@ app.registerExtension({
         if (String(detail.node ?? "") !== String(node.id)) return;
         const text = String(detail.stage || "");
         const box = UP_BOX(text);
-        refining = text === "refining";
+        refining = /^refining/.test(text);
         const order = ["upscale", "refine", "video"];
         for (const k of order.slice(0, order.indexOf(box))) {
           if (stageState[k]?.kind !== "live") continue;
