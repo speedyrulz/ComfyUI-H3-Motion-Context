@@ -6,8 +6,10 @@ One JSON file holds all of it, for an export and for a backup alike:
    "presets": [...], "prompts": {"t2v": {"My style": "..."}, ...},
    "story_prompts": {"story-plan": "..."}, "settings": {...}}
 
-Later versions have to keep reading format 1. API keys are never in it: this
-file doesn't open the one they are in.
+Later versions have to keep reading format 1. The API keys typed under
+Enhancer are never in it: this file doesn't open the one they are in. A key
+typed into a plugin's own field is part of a preset: a backup, which stays
+on this PC, keeps it, and an exported file goes without (portable).
 
   backups/day-20270131.json             before the first change that day
   backups/before-20270131-175959.json   before a delete, saving over a preset
@@ -48,8 +50,16 @@ DEEP = 50
 # LLM settings that belong to one PC
 LOCAL_LLM = {"exe", "url", "service_url", "flags", "gpu_layers", "online",
              "own_server", "service"}
-_PATH = re.compile(r"(?:^|[\s\"'=;,(])(?:[a-z]:[\\/]|\\\\|~[\\/]|/(?!\s|$)|file:)", re.I)
-_SECRET = re.compile(r"(?:^|[^a-z])(?:api)?keys?[^a-z]*$|apikey|token|secret|passw|credential")
+# a folder of this PC, also by a variable such as %USERPROFILE% or $HOME. Not
+# %date%/clip, which is a file name to fill in
+_PATH = re.compile(
+    r"(?:^|[\s\"'=;,(])(?:[a-z]:[\\/]|\\\\|~[\\/]|/(?!\s|$)|file:"
+    r"|%[\w()]+%\\|%(?-i:[A-Z][A-Z_]+)%/|\$(?:\w+(?::\w+)?|\{[\w:]+\})[\\/])", re.I)
+# an address with a name and password in it: https://me:pass@host
+_LOGIN = re.compile(r"://[^/?#\s]*@")
+_SECRET = re.compile(
+    r"(?:^|[^a-z])(?:keys?|pwd|auth(?:orization)?|bearer)(?![a-z])"
+    r"|apikey|token|secret|passw|passphrase|credential")
 _RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])", re.I)
 
 NOT_ONE = "This is not a Nexus setup file, or it is damaged."
@@ -130,11 +140,16 @@ def _lenient(path, default):
 # What may leave this PC, or come from another one
 # ---------------------------------------------------------------------------
 
+def _text_ok(v):
+    return not _PATH.search(v) and not _LOGIN.search(v)
+
+
 def _value_ok(name, v):
     """A plugin's setting that may travel: no folders of this PC, no keys."""
     if isinstance(v, str):
-        name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", str(name)).lower()
-        return not _PATH.search(v) and not _SECRET.search(name)
+        name = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_",
+                      str(name)).lower()
+        return _text_ok(v) and not _SECRET.search(name)
     return isinstance(v, (int, float))
 
 
@@ -161,7 +176,7 @@ def portable(setup):
     if "llm" in settings:
         settings["llm"] = {
             k: v for k, v in settings["llm"].items() if k not in LOCAL_LLM
-            and not (isinstance(v, str) and _PATH.search(v))}
+            and not (isinstance(v, str) and not _text_ok(v))}
     out["settings"] = settings
     return out
 
@@ -372,7 +387,8 @@ def _spot(name, content, have, key=str, limit=store.NAME_MAX):
     for it: cut at the limit it would be the same name again."""
     n, at = 1, name
     while key(at) in have:
-        for there, what in have[key(at)]:
+        # the very same name first: a disk can hold both Style and style
+        for there, what in sorted(have[key(at)], key=lambda h: h[0] != at):
             if what == content:
                 return there, False
         n += 1
@@ -392,21 +408,37 @@ def _colors(look):
     return look["bg"], look["panel"], look["accent"]
 
 
+def _behind(mine, theirs):
+    """What only Replace brings, and is not the same here already."""
+    have, settings = mine["settings"], theirs["settings"]
+    llm = settings.get("llm", {})
+    return {
+        "story": sum(mine["story_prompts"].get(k) != v
+                     for k, v in (theirs["story_prompts"] or {}).items()),
+        "settings": any(have.get(k) != v for k, v in settings.items()
+                        if k not in ("themes", "llm"))
+        or any(have["llm"].get(k) != v for k, v in llm.items())}
+
+
 def _plan(mine, left, theirs, missing=False, exact=False):
     """What of theirs is new beside mine, and what to say of the rest.
     missing: only names that are not here. exact: theirs is this PC's own, so
     its names only have to stay clear of the files left out."""
     new = {"presets": [], "prompts": {}, "themes": []}
-    said = {"new": 0, "here": 0, "different": [], "skipped": theirs["skipped"]}
+    # full: the looks among the skipped that there is no room for
+    said = {"new": 0, "here": 0, "different": [], "skipped": theirs["skipped"],
+            "full": 0}
     moved = {}
 
     def place(name, content, have, key=str, limit=store.NAME_MAX, full=False):
         if missing and key(name) in have:
-            at, fresh = have[key(name)][0][0], False
+            there = [n for n, _content in have[key(name)]]
+            at, fresh = name if name in there else there[0], False
         else:
             at, fresh = _spot(name, content, have, key, limit)
         if fresh and full:
             said["skipped"] += 1
+            said["full"] += 1
             return at, False
         said["new" if fresh else "here"] += 1
         if fresh and at != name:
@@ -420,7 +452,9 @@ def _plan(mine, left, theirs, missing=False, exact=False):
                          *((n, None) for n in left[kind])], str.lower)
         for name, text in items.items():
             at, fresh = place(name, text, have, str.lower)
-            moved[kind, name.lower()] = at
+            moved[kind, name] = at
+            if not exact:       # Windows finds it whatever its case
+                moved.setdefault((kind, name.lower()), at)
             if fresh:
                 new["prompts"].setdefault(kind, {})[at] = text
     have = _by_name((p["name"], portable_config(p.get("config"))) for p in mine["presets"])
@@ -430,7 +464,8 @@ def _plan(mine, left, theirs, missing=False, exact=False):
         picks, config = p["config"].get("sys_prompts"), p["config"]
         if isinstance(picks, dict):
             config = dict(config, sys_prompts={
-                k: moved.get((k, v.lower()), v) if isinstance(v, str) else v
+                k: moved.get((k, v), moved.get((k, v.lower()), v))
+                if isinstance(v, str) else v
                 for k, v in picks.items()})
         at, fresh = place(p["name"], config, have)
         if fresh:
@@ -478,6 +513,7 @@ def bring_in(folder, theirs, mode, sure=False, local=False):
     replace = mode == "replace"
     new, said = _plan(mine, left, theirs, missing=mode == "missing")
     said["left_out"] = sum(map(len, left.values()))
+    said["behind"] = _behind(mine, theirs)
     if not sure:
         settings = theirs["settings"]
         said["inside"] = {
@@ -496,7 +532,9 @@ def bring_in(folder, theirs, mode, sure=False, local=False):
     story = None
     if replace:
         none = {"presets": [], "prompts": {}, "settings": {}}
-        new, _said = _plan(none, left, theirs, exact=local)
+        new, whole = _plan(none, left, theirs, exact=local)
+        # yours make room, so looks that could not be added do arrive
+        said.update(skipped=whole["skipped"], full=whole["full"])
         if theirs["story_prompts"] is not None:
             story = {k: v for k, v in theirs["story_prompts"].items() if k not in left[STORY]}
             said["skipped"] += len(theirs["story_prompts"]) - len(story)

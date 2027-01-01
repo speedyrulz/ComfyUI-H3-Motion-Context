@@ -122,6 +122,14 @@ def exports():
     vals = data["presets"][1]["config"]["plugins"]["Geiru"]["values"]
     check("plugin settings go without folders and keys",
           vals == {"blocks": "31-33, 36/44", "note": "on / off", "keyframe": "first", "token_budget": 5}, vals)
+    texts = {n: "secret" for n in (
+        "api_key", "api_key_openai", "openAIKey", "openai_key_value", "key_2b", "APIKey", "pwd", "auth", "bearer")}
+    texts.update(win="%USERPROFILE%\\secret", win2="%APPDATA%/secret", home="$HOME/secret", ps="$env:TEMP\\secret",
+                 brace="${HOME}/secret", login="https://me:secret@box/v1")
+    stay = {"author": "a", "keyframe": "b", "monkey": "c", "out": "%date%/clip", "price": "$5 / 50%", "mail": "a@b.c",
+            "site": "https://box/@me"}
+    got = setup.portable_config({"plugins": {"N": {"on": True, "values": dict(texts, **stay)}}})["plugins"]["N"]["values"]
+    check("keys, logins and folders by other names don't travel, other text does", got == stay, got)
     check("the second card stays in the preset", data["presets"][1]["config"]["text_encoder_gpu"] == SECOND_CARD)
 
     before, had = files(f), kept(f)
@@ -131,6 +139,7 @@ def exports():
     got = bring(f, text)
     check("your own export adds nothing, second card or not",
           got["new"] == 0 and files(f) == before and kept(f) == had, got)
+    check("and has nothing that only Replace brings", got["behind"] == {"story": 0, "settings": False}, got["behind"])
 
     # the same onto another PC
     g = pc("other")
@@ -227,6 +236,22 @@ def clashes():
     check("looks are added up to 24, and the rest counted", len(p["themes"]) == 24 and p["themes"][-1]["name"] == "L1 (2)"
           and got["skipped"] == 2 and got["here"] == 1 and len({t["id"] for t in p["themes"]}) == 24, got)
     check("adding leaves your settings alone", p["font_px"] == 13)
+    check("and says so", got["behind"] == {"story": 0, "settings": True} and got["full"] == 2, got)
+    text = a_file(settings={"themes": [look(i) for i in range(40, 50)]})
+    check("looks there is no room for are counted", setup.bring_in(f, setup.read_setup(text), "add")["full"] == 10)
+    got = bring(f, text, "replace")
+    check("but Replace brings them all, and says so", len(got["prefs"]["themes"]) == 10 and got["skipped"] == got["full"] == 0, got)
+
+    # Story's prompts only come with Replace, and that is said
+    f = full("story")
+    name = setup._backup(f, True)
+    path = os.path.join(f, "..", "story", "prompts", "story-plan.txt")
+    os.remove(path)
+    got = restore(f, name, "missing")
+    check("a Story prompt left behind is counted", got["new"] == 0 and got["behind"] == {"story": 1, "settings": False}
+          and not os.path.exists(path), got)
+    got = bring(f, a_file(story_prompts={"story-plan": "x"}, settings={"llm": {"ctx": 9000}}))
+    check("so are LLM settings", got["behind"] == {"story": 1, "settings": True}, got)
 
 
 def replaces_case():
@@ -248,7 +273,33 @@ def replaces_case():
     bring(f, a_file(prompts={"t2v": {"A": "1", "a": "2"}}), "replace")
     check("two names that are one on Windows both arrive", enh.library(f)["t2v"][1:] == ["A", "a (2)"], enh.library(f))
 
+    # a Linux disk can hold both names as well
+    f = pc("both")
+    put(os.path.join(f, "prompts", "t2v", "Style.txt"), b"one")
+    put(os.path.join(f, "prompts", "t2v", "style.txt"), b"two")
+    if len(enh.library(f)["t2v"]) == 3:
+        both = lambda: {p["name"]: p["config"]["sys_prompts"]["t2v"] for p in store.list_presets(f)}
+        want = {"P": "Style", "p2": "style"}
+        for n, pick in want.items():
+            store.save_preset(f, n, {"sys_prompts": {"t2v": pick}})
+        name = setup._backup(f, True)
+        got = bring(f, setup.export(f)[0])
+        check("your own export adds nothing then either", got["new"] == 0 and both() == want, got)
+        for p in store.list_presets(f):
+            store.delete_preset(f, p["id"])
+        restore(f, name, "missing")
+        check("a preset brought back keeps its own of the two", both() == want, both())
+        restore(f, name, "replace")
+        check("and so it does when you go back", both() == want, both())
+        put(os.path.join(f, "prompts", "t2v", "style.txt"), b"one")
+        check("also when the two are the same", bring(f, setup.export(f)[0])["new"] == 0)
+    g = pc("windows pick")
+    bring(g, a_file(presets=[{"name": "P", "config": {"sys_prompts": {"t2v": "STYLE"}}}], prompts={"t2v": {"Style": "x"}}))
+    check("a pick in another case finds its prompt", store.list_presets(g)[0]["config"]["sys_prompts"] == {"t2v": "Style"})
+
     # an old Windows encoding
+    f = pc("old encoding")
+    bring(f, a_file(prompts={"t2v": {"A": "1"}}), "replace")
     odd = os.path.join(f, "prompts", "t2v", "Old.txt")
     put(odd, b"caf\xe9")
     text, left = setup.export(f)
