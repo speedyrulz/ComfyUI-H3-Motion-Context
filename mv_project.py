@@ -318,7 +318,9 @@ def set_approved(pid, revision):
 # ---------------------------------------------------------------------------
 
 def load_progress(pid):
-    out = {"shots": {}, "last_error": None, "running": None}
+    """{"shots": the clip made for each, "failed": {shot id: {"kind": "render"
+    or "upscale", "text"}}, "last_error", "running"}."""
+    out = {"shots": {}, "failed": {}, "last_error": None, "running": None}
     path = os.path.join(project_dir(pid), PROGRESS_FILE)
     with LOCK:
         try:
@@ -330,8 +332,9 @@ def load_progress(pid):
             log.warning("[MusicVideo] %s: %s", path, e)
             return out
     out.update({k: data[k] for k in out if k in data})
-    if not isinstance(out["shots"], dict):
-        out["shots"] = {}
+    for k in ("shots", "failed"):
+        if not isinstance(out[k], dict):
+            out[k] = {}
     return out
 
 
@@ -354,7 +357,34 @@ def save_made(pid, shot_id, made):
             progress["shots"].pop(shot_id, None)
         else:
             progress["shots"][shot_id] = made
+        progress["failed"].pop(shot_id, None)
     return _progress(pid, change)
+
+
+def set_failed(pid, shot_id, kind, text):
+    """Notes that a shot could not be made. A failed render stays listed when
+    the upscale of the clip from before fails too: it has to be made first."""
+    check_shot_id(shot_id)
+
+    def change(progress):
+        was = progress["failed"].get(shot_id)
+        if kind == "render" or not was or was.get("kind") != "render":
+            progress["failed"][shot_id] = {"kind": kind, "text": text}
+    return _progress(pid, change)
+
+
+def clear_failed(pid, kind, shot_ids):
+    """Forgets what failed in a job of this kind for these shots, and every
+    shot that is not in the list any more."""
+    with LOCK:
+        known = {s.get("id") for s in load(pid).get("shots") or []}
+
+        def change(progress):
+            progress["failed"] = {
+                k: v for k, v in progress["failed"].items()
+                if k in known and isinstance(v, dict)
+                and not (k in shot_ids and v.get("kind") == kind)}
+        return _progress(pid, change)
 
 
 def set_running(pid, running=None):
