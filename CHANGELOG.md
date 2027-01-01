@@ -8,6 +8,89 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.9.1 - 2027-01-01
+
+Requires ComfyUI 0.34.0 or newer. A round of fixes: nothing has to be set, and
+finished clips, shots and upscales stay finished. Workers need this version too.
+
+**Chaining**
+
+- The **Seam Probe** has an optional **geiru_drop** input. With Geiru drop on it
+  measured the wrong place, and called a clean join weak.
+- **Load Latent** with a wired folder or clip number always reads the file again.
+  It could carry on from another chain's clip, or from an older take.
+- After **Clear latents** the same workflow saves its clip again.
+- A latent without sound, or from a batch of another size, no longer stops with a
+  cryptic error.
+- The two chaining example workflows upscale their own chain, not the one of
+  Nexus, and say where to type the prompt.
+
+**Nexus**
+
+- Reference videos of 56, 107, 158, 209, 260, 311 or 362 frames are used to their
+  last frame. They lost the last 17, with their sound. A clip made again with such
+  a video can look different.
+- Phone videos and photos are upright: as a reference video, in Clip, in single
+  frames and for Describe.
+- **Clip**, **Create movie** and the browser copies keep the clip's colors, work
+  with long 23.976, 29.97 and 59.94 fps videos, and keep sound and picture in step.
+- Presets, settings and API keys are never saved over when their file can't be
+  read. A damaged file is kept beside the new one.
+- A run that ended while the connection was down (sleep, wifi) no longer leaves
+  the buttons locked, and Chain carries on.
+- Text from Enhance or Describe is still there after switching workflow tabs, and
+  typing in a note isn't cut off.
+- An emptied number box gets its old number back, where it became 0.
+- A clip too short for its hold or Geiru drop is refused before any model loads.
+- A damaged spot in a song is skipped, where the whole song was refused.
+- Time lyrics uses the lyrics model H3 Music Video already downloaded.
+
+**Story and the LLM**
+
+- The LLM on this computer or your network is reached without the proxy set for
+  the internet. With one set it never seemed to finish loading.
+- Stop while the LLM loads unloads it. A write that is refused no longer leaves it
+  in memory for good.
+- A time such as 10:30 in your dialogue or lyrics is no longer read as a name.
+- An online service that finds the request too long gets one that fits.
+- A prompt or beat that could not be saved stays in its box and is saved later.
+- Story only reads pictures in ComfyUI's input, output and temp folders, so a
+  shared workflow can't point it at others.
+
+**H3 Music Video**
+
+- Lyrics and shot text you typed but didn't save survive a switch of the workflow
+  tab. A slow save no longer ends up in the project opened after it.
+- Changing only the lyrics language is enough for Analyse and Approve.
+- Several GPUs: a shot that failed on this PC frees its memory at once, one lost
+  upload no longer puts a worker out, and a full disk here isn't blamed on the
+  workers. A skipped shot no longer keeps a CPU core busy for the rest of the job.
+- The first Analyse is a few seconds faster.
+- Working folders a crash left in `output` (`.nexus-` and eight characters) are
+  removed a week later, when the next render starts.
+
+**Upscaling**
+
+- A stopped decode carries on from its frames for every clip, not only the first.
+  With another video VAE it starts that clip again, so two are never mixed.
+- A finished upscale is kept when the new settings can't run.
+- Decoding to disk needs much less RAM: at 4K about 1 GB on top of the decoded
+  frames, where it was nearly 5 GB. Sharpening large frames needs less CPU.
+- Two chains whose folder names are not in Latin letters can both be upscaled.
+- It works when `output` is a link to another drive, and the upscaler retries with
+  smaller tiles on PyTorch's newer out of memory error too.
+- A full disk no longer leaves large `.partial` files behind.
+
+**Panels**
+
+- Nexus, Music Video, Chain Upscale and Story work from the keyboard: buttons keep
+  the focus, and cards, takes, presets and shots can be reached. Boxes have names
+  for screen readers.
+- Text on the light background of the Mint Chocolate look can be read.
+- Dropped files that are not taken, and lists or presets that can't be read, say so.
+
+The README has a table of contents, and boxes that open for the details.
+
 ## 1.9.0 - 2026-12-30
 
 Requires ComfyUI 0.34.0 or newer. Finished clips, shots and upscales stay
