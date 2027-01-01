@@ -56,7 +56,6 @@ import os
 import shutil
 import threading
 import time
-import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,6 +64,7 @@ import uuid
 from . import mv_preview
 from . import mv_worker
 from . import nexus_view as view
+from . import vram
 from . import work_dirs
 
 log = logging.getLogger("h3_motion_context")
@@ -142,18 +142,6 @@ def plain(data, keys):
             if type(v) is kind:
                 out[k] = v[:400] if kind is str else v
     return out
-
-
-def _let_go(error):
-    """An error keeps every frame it came through, and those keep the shot's
-    tensors: empties them. The error still says where it happened."""
-    left, seen = [error], set()
-    while left:
-        e = left.pop()
-        if e is not None and id(e) not in seen:
-            seen.add(id(e))
-            traceback.clear_frames(e.__traceback__)
-            left += [e.__cause__, e.__context__]
 
 
 # ---------------------------------------------------------------------------
@@ -1100,7 +1088,7 @@ class Farm:
         """ours: it was this PC's own trouble, which says nothing about the
         GPU."""
         shot, gpu = this.shot, this.gpu
-        _let_go(error)          # it is kept until the job is over
+        vram.forget_frames(error)   # it is kept until the job is over
         log.warning("[Music Video] %s failed on %s: %s",
                     self.job.label(shot.row), gpu.name, text)
         shot.failed.append(gpu)
