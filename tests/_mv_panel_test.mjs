@@ -92,7 +92,7 @@ function fakes() {
   };
 
   const S = window.server = {
-    plan, made: {}, active: null, errors: [], last_error: null, running: null, movies: [], trouble: [],
+    plan, made: {}, active: null, errors: [], last_error: null, failed: {}, running: null, movies: [], trouble: [],
     modelsReady: true, log: [], queued: [], appQueued: 0, listeners: {}, queue: { queue_running: [], queue_pending: [] },
     picture, clone,
     count(re) { return this.log.filter((r) => re.test(r.method + " " + r.path)).length; },
@@ -108,7 +108,7 @@ function fakes() {
   const layout = () => S.plan.shots.map((s, i) => ({ id: s.id, chain: "MusicVideo/x/r_" + s.id, clip: 1, kept: s.end - s.start,
     head: 8, sampled: s.end - s.start + 22, start: s.start, end: s.end, first: true, last_in_run: true, at: s.start - 8 }));
   const view = () => clone({
-    plan: S.plan, fixed: Object.keys(S.made).length > 0, progress: { shots: S.made, last_error: S.last_error, running: S.running },
+    plan: S.plan, fixed: Object.keys(S.made).length > 0, progress: { shots: S.made, last_error: S.last_error, failed: S.failed, running: S.running },
     status: Object.fromEntries(S.plan.shots.map((s) => [s.id, S.made[s.id] ? S.stale[s.id] || "done" : "missing"])),
     layout: layout(), problems: [{ shot: null, text: "There is no second performer picture." },
       { shot: "s10", text: "This shot sings but does not show the singer." }],
@@ -731,7 +731,15 @@ async function scenario() {
     await wait(300);
     check("a failed render says why, on the page it matters",
       /did not finish: out of memory <x>/.test($("[data-banner]").innerText) && /Shot 2 stopped the last run: out of memory <x>/.test(text()), text());
-    S.last_error = null;
+    S.failed = { s03: { kind: "render", text: "out of memory <x>" } };
+    S.emit("reconnected", {});
+    await wait(300);
+    check("but not when the shot's own mark says it", !/stopped the last run/.test(text()), text());
+    S.last_error.text = "5 shots in a row failed, so the job stopped.";
+    S.emit("reconnected", {});
+    await wait(300);
+    check("why the whole job stopped is said all the same", /stopped the last run: 5 shots in a row/.test(text()), text());
+    S.last_error = null; S.failed = {};
 
     // ---- the last event comes while ComfyUI still has the run --------------------------------
     await click('.view [data-act="render-all"]');
@@ -744,6 +752,34 @@ async function scenario() {
     await wait(100);
     check("and its notes stay", /Mind the gap/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
     S.active = null;
+
+    // ---- some shots failed, the others are made -------------------------------------------
+    const nasty = '<img src=x onerror=window.XSS=3>" onmouseover="window.XSS=4';
+    S.queued.length = 0;
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    const some = { io_id: io, project: S.plan.id, request_id: jobOf(0).request_id, prompt_id: "p1", kind: "render" };
+    asked = gets();
+    S.failed = { s03: { kind: "render", text: nasty }, s01: { kind: "upscale", text: "no room" } };
+    S.emit("h3mc-mv/status", { ...some, stage: "shot", state: "failed", shot: "s03", error: nasty, note: "Shot 2", n: 1, of: 3, done: 0, gpus: 1, running: [] });
+    await wait(300);
+    const marks = () => $$(".rshot .chip").filter((c) => c.textContent === "Failed");
+    check("a shot that failed is marked at once, with the reason", gets() === asked + 1 && marks().length === 2
+      && marks()[1].title === "The render failed: " + nasty && !window.XSS, [gets() - asked, marks().map((c) => c.title)]);
+    check("so is a finished shot whose upscale failed, beside its own mark", marks()[0]?.title === "The upscale failed: no room"
+      && /Done|Look changed/.test(marks()[0].parentElement.innerText), marks()[0]?.parentElement.innerText);
+    S.active = null;
+    S.emit("h3mc-mv/status", { ...some, stage: "render", state: "done", final: true, result: { made: ["s04"], of: 3,
+      failed: [{ shot: "s03", text: nasty }], after: ["s05"], notes: ["Shot 2 failed: " + nasty] } });
+    await wait(300);
+    const said = $("[data-banner]");
+    check("the end says how many failed and how many are done, as an error", !said.classList.contains("info") && !window.XSS
+      && said.innerText.includes("Rendering finished, but 1 shot failed. 1 of 3 done.") && said.innerText.includes("Shot 2 failed: " + nasty), said.innerText);
+    check("the marks stay until the shots are made", marks().length === 2);
+    S.failed = {};
+    S.emit("reconnected", {});
+    await wait(300);
+    check("and go then", !marks().length);
 
     // ---- a new take of a finished shot ----------------------------------------------------
     S.queued.length = 0;

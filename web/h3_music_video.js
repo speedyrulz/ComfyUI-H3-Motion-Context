@@ -456,7 +456,7 @@ function createPanel(node) {
     job.heard = true;
     spread(list);
     // on one GPU the card stays until the next shot starts
-    if (job.shared && detail.stage === "shot" && ["done", "dropped"].includes(detail.state)) (job.gone ||= new Set()).add(tryOf(detail));
+    if (job.shared && detail.stage === "shot" && ["done", "dropped", "failed"].includes(detail.state)) (job.gone ||= new Set()).add(tryOf(detail));
     // an event sent late by another GPU does not bring a finished one back
     const now = list.filter((e) => !job.gone?.has(tryOf(e)));
     // no shot in the event: the job waits for a GPU, and the note says for which
@@ -563,8 +563,11 @@ function createPanel(node) {
     else if (detail.state === "stopped") notice = { kind: "info", text: "Stopped. Finished shots are kept." };
     else {
       notes = [].concat(detail.result?.notes || [], detail.result?.warnings || []);
+      const bad = detail.result?.failed?.length || 0;
       const nothing = kind === "render" && detail.result?.made && !detail.result.made.length && !detail.result.skipped?.length;
-      notice = { kind: "info", text: [nothing ? "Every shot was already rendered." : DONE[kind] || "Finished.", ...notes].join("\n") };
+      const first = bad ? `${(DONE[kind] || "Finished.").slice(0, -1)}, but ${many(bad, "shot")} failed. ${detail.result.made?.length || 0} of ${detail.result.of} done.`
+        : nothing ? "Every shot was already rendered." : DONE[kind] || "Finished.";
+      notice = { kind: bad ? "error" : "info", text: [first, ...notes].join("\n") };
     }
     render();
     load();
@@ -592,10 +595,10 @@ function createPanel(node) {
       record(detail.shot, seconds, job.warm.has(gpu));
       job.warm.add(gpu);
     }
-    if (detail.state === "dropped") {
+    if (detail.state === "dropped" || detail.state === "failed") {
       seen = { shot: null, at: 0, clean: false };       // not a time to go by
       track();
-      load();                            // the shot has a new seed
+      load();                            // the shot has a new seed, or its mark
     }
     for (const k of ["stage", "note", "fraction", "shot", "n", "of", "attempt", "preview", "done", "gpus", "left_out"]) {
       if (detail[k] !== undefined && detail[k] !== null) job[k] = detail[k];
@@ -1230,7 +1233,9 @@ function createPanel(node) {
     if (!shots().length) return emptyView("There is nothing to render yet.", "go:song", "Open Song");
     const count = (name) => shots().filter((s) => status(s.id) === name).length;
     const left = todo().length, changed = left + count("look"), ready = shots().length - left;
-    const last = data.progress?.last_error;
+    const last = data.progress?.last_error, failed = data.progress?.failed || {};
+    // what a shot's own mark says is not said twice
+    const told = last?.shot && failed[last.shot]?.text === last.text;
     const gate = approved() ? "" : " disabled";
     // a shared upscale marks its shots too
     const making = job?.kind === "render" || (job?.kind === "upscale" && job.shared) ? runs() : [];
@@ -1243,11 +1248,12 @@ function createPanel(node) {
           <span class="sp"></span><span class="dim">${ready} of ${shots().length} rendered${estimate() ? ` · about ${estimate()} left` : ""}</span></div>
         ${gpuRow()}
         ${jobBar(["render", "upscale"])}
-        ${last && !job ? `<p class="warn">${number(last.shot) ? `Shot ${number(last.shot)} stopped the last run: ` : "The last run stopped: "}${esc(last.text)}</p>` : ""}
+        ${last && !told && !job ? `<p class="warn">${number(last.shot) ? `Shot ${number(last.shot)} stopped the last run: ` : "The last run stopped: "}${esc(last.text)}</p>` : ""}
       </div>
       <div class="renders">${shots().map((s, i) => {
-        const st = status(s.id), words = shotWords(s), on = making.find((e) => e.shot === s.id), now = !!on;
+        const st = status(s.id), words = shotWords(s), bad = failed[s.id], on = making.find((e) => e.shot === s.id), now = !!on;
         return `<div class="rshot${now ? " now" : ""}"><div class="row"><b>Shot ${i + 1}</b><span class="dim mono">${clock(s.start / FPS)}</span><span class="sp"></span>
+            ${bad ? `<span class="chip hard" title="${bad.kind === "upscale" ? "The upscale" : "The render"} failed: ${esc(bad.text)}">Failed</span>` : ""}
             <span class="chip ${now ? "look" : st}" title="${STATUS[st]?.[1] || ""}">${now ? (job.kind === "upscale" ? "Upscaling" : "Rendering") : STATUS[st]?.[0] || esc(st)}</span></div>
           ${now && job.shared && on.gpu ? `<div class="who small" title="${esc(on.gpu)}">on ${esc(on.gpu)}</div>` : ""}
           <div class="words dim small" title="${esc(words)}">${esc(words || s.action || "no words")}</div>
