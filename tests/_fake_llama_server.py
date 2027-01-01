@@ -3,7 +3,9 @@
 Takes the same arguments Nexus passes (-m, --port, --mmproj, -c, -ngl),
 answers /health once "loaded", and answers /v1/chat/completions with a
 JSON summary of what it was sent, so the test can check the request.
-A model file whose name holds "crash" makes it exit while loading.
+A model file whose name holds "crash" makes it exit while loading. One with
+"slow" takes 3 seconds, and answers 503 to everything until then, as the
+real one does.
 """
 
 import json
@@ -29,6 +31,7 @@ if "crash" in MODEL:
     sys.exit(3)
 print("loading %s" % MODEL, flush=True)
 time.sleep(0.3)
+READY = time.time() + (3 if "slow" in MODEL else 0)
 
 
 class H(BaseHTTPRequestHandler):
@@ -44,7 +47,9 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/health":
+        if time.time() < READY:
+            self._send(503, {"error": {"code": 503, "message": "Loading model"}})
+        elif self.path == "/health":
             self._send(200, {"status": "ok"})
         else:
             self._send(404, {"error": "nope"})
@@ -52,6 +57,9 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         req = json.loads(self.rfile.read(n).decode("utf-8"))
+        if time.time() < READY:
+            self._send(503, {"error": {"code": 503, "message": "Loading model"}})
+            return
         msgs = req["messages"]
         user = msgs[1]["content"]
         images = 0

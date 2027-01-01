@@ -24,6 +24,8 @@ existing chain changes nothing about the render.
     audio_vae          the same audio VAE
     clip_b_untrimmed   this clip's audio off the VAE decode, before trim
     trim_frames        from Motion Context, the same value the trim gets
+    geiru_drop         from Motion Context. With it on, clip A ends 17
+                       frames early: that is where B carries on from
 
 Reported per join:
 
@@ -58,7 +60,7 @@ import logging
 
 import numpy as np
 
-from .nodes import FPS, _pixel_frames, _streams_from_latent
+from .nodes import _drop_frames, _pixel_frames, _streams_from_latent
 
 _LOG = logging.getLogger("h3_motion_context")
 
@@ -187,6 +189,13 @@ class MiniMaxH3MotionContextSeamProbe:
                     "tooltip": "How far either way to look for a timing "
                                "offset. Raise it if the report says a window "
                                "is pegged at the search limit."}),
+                # An input only and last, so saved workflows keep their
+                # widget values.
+                "geiru_drop": ("INT", {
+                    "forceInput": True,
+                    "tooltip": "Wire from Motion Context's geiru_drop. When "
+                               "on, the join is 17 frames before the "
+                               "previous clip's real end."}),
             },
         }
 
@@ -205,10 +214,12 @@ class MiniMaxH3MotionContextSeamProbe:
                    "passes through unchanged.")
 
     def probe(self, clip_b_untrimmed, trim_frames, clip_a_latent=None,
-              audio_vae=None, fps=24.0, window_ms=50.0, search_ms=40.0):
+              audio_vae=None, fps=24.0, window_ms=50.0, search_ms=40.0,
+              geiru_drop=None):
         passthrough = clip_b_untrimmed
         sr = int(clip_b_untrimmed["sample_rate"])
         b = _mono(clip_b_untrimmed["waveform"])
+        drop = _drop_frames(geiru_drop)
         span_s = max(0, int(trim_frames)) / float(fps)
         span = int(round(span_s * sr))
 
@@ -236,15 +247,16 @@ class MiniMaxH3MotionContextSeamProbe:
 
         try:
             a, raw, frames = self._clip_a_audio(clip_a_latent, audio_vae,
-                                                sr, fps)
+                                                sr, fps, drop)
         except ValueError as exc:
             lines += ["", str(exc)]
             return self._finish(passthrough, lines)
 
         pad = len(a) - len(raw)
-        lines.append("clip A: %d frames, decoded %.4fs, tail-matched to "
+        lines.append("clip A: %d frames%s, decoded %.4fs, tail-matched to "
                      "%.4fs (%s %d samples)"
-                     % (frames, len(raw) / sr, len(a) / sr,
+                     % (frames, " without the %d of Geiru drop" % drop
+                        if drop else "", len(raw) / sr, len(a) / sr,
                         "padded" if pad > 0 else "trimmed" if pad < 0
                         else "exact", abs(pad)))
         lines.append("")
@@ -273,7 +285,7 @@ class MiniMaxH3MotionContextSeamProbe:
         return self._finish(passthrough, lines)
 
     @staticmethod
-    def _clip_a_audio(latent, audio_vae, sr, fps):
+    def _clip_a_audio(latent, audio_vae, sr, fps, drop=0):
         """Decode clip A's audio and return (tail-matched, raw, frames).
 
         The tail is the only part that gets read, and its position is
@@ -290,6 +302,9 @@ class MiniMaxH3MotionContextSeamProbe:
         the anchor is by exactly the overhang, so the probe measures
         against both and reports the difference rather than picking one
         and hoping.
+
+        drop is the Geiru drop: B was made from the frames before clip A's
+        last `drop`, and the delivered clip A is cut there.
         """
         parts = _streams_from_latent(latent)
         if len(parts) < 2:
@@ -299,7 +314,10 @@ class MiniMaxH3MotionContextSeamProbe:
         video, audio = parts[0], parts[1]
         if video.ndim == 4:
             video = video.unsqueeze(0)
-        frames = _pixel_frames(int(video.shape[2]))
+        frames = _pixel_frames(int(video.shape[2])) - drop
+        if frames <= 0:
+            raise ValueError("clip A is too short for a Geiru drop of %d "
+                             "frames." % drop)
         if audio.ndim == 3:
             audio = audio.unsqueeze(0)
         decoded = audio_vae.decode(audio[:1])
@@ -383,8 +401,9 @@ class MiniMaxH3MotionContextSeamProbe:
                        "well enough to trust an alignment")
         if corrs.mean() < 0.3:
             out.append("  reading: the pinned audio is not being continued "
-                       "at all. Check that context_latent or "
-                       "context_audio is actually wired.")
+                       "at all. Check that context_latent is wired on "
+                       "Motion Context, and its latent output into the "
+                       "sampler.")
         elif corrs.mean() < CORR_CREDIBLE:
             out.append("  reading: weak. The model is imitating the tail "
                        "rather than continuing it.")
@@ -419,8 +438,8 @@ class MiniMaxH3MotionContextSeamProbe:
         out.append("  measured over %.0f ms either side" % (n / sr * 1000.0,))
         if fl >= FLOOR_MARGINAL and bb < BROADBAND_OK:
             out.append("  reading: the music matches but the bed underneath "
-                       "restarts at the cut. Wire the previous clip's "
-                       "audio into Motion Context.")
+                       "restarts at the cut. Check that clip A is the clip "
+                       "this one was continued from.")
         out.append("  note: the floor figure reads the quiet moments "
                    "between content, so wall to wall music with no rests "
                    "gives it nothing to measure and it collapses onto the "

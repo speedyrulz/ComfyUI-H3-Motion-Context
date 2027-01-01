@@ -397,6 +397,34 @@ for (const type of ["execution_success", "execution_error", "execution_interrupt
   api.addEventListener(type, (e) => onTerminal(type, e.detail?.prompt_id));
 }
 
+// A render taken out of the queue before it starts gets no event of its own,
+// and one that ends while the connection is down is missed: when the queue
+// changes or the connection is back, ComfyUI is asked whether it still has it.
+let asking = null;
+async function recheck() {
+  const run = live, id = run?.id;
+  if (!id) return;
+  const ask = async (route) => {
+    const r = await api.fetchApi(route, { timeoutMs: null, cache: "no-store" });
+    if (!r.ok) throw Error(`HTTP ${r.status}`);
+    return r.json();
+  };
+  try {
+    const q = await ask("/queue");
+    if ([...(q.queue_running || []), ...(q.queue_pending || [])].some((item) => item[1] === id)) return;
+    const ended = (await ask(`/history/${encodeURIComponent(id)}`))[id];
+    if (live !== run || run.id !== id) return;
+    if (ended) onTerminal(ended.status?.status_str === "success" ? "execution_success" : "execution_error", id);
+    else finish(run, "Stopped: the render was taken out of the queue.");
+  } catch { /* asked again at the next event */ }
+}
+for (const type of ["status", "reconnected"]) {
+  api.addEventListener(type, () => {
+    clearTimeout(asking);
+    if (live?.id) asking = setTimeout(recheck, 500);    // its own event may be on the way
+  });
+}
+
 async function clearSlots(run, confirmation) {
   const { ctrl, load, save } = run;
   const body = loadTarget(run);

@@ -25,19 +25,17 @@ import logging
 import os
 import re
 import sys
-from fractions import Fraction
 
 import comfy.model_management as mm
 import comfy.nested_tensor
 import comfy.utils
 import folder_paths
-import numpy as np
 import torch
 from PIL import Image
 
 from .safe_paths import shown
 from . import frame_smooth
-from .upscale_plan import fingerprint
+from .upscale_plan import video_vae_id
 from .video_out import write_video as write_mp4  # noqa: F401  (re-exported)
 from .tile_plan import (
     axis_tiles,
@@ -202,6 +200,14 @@ def _upscale_tiled(video, out_h, out_w, tile, module, model, device):
     return output / weights.clamp(min=1e-8)
 
 
+def _out_of_vram(error):
+    """PyTorch also reports it as an AcceleratorError; newer ComfyUI knows
+    both."""
+    check = getattr(mm, "is_oom", None)
+    return check(error) if callable(check) \
+        else isinstance(error, mm.OOM_EXCEPTION)
+
+
 def upscale_list():
     """Upscaler checkpoints in models/latent_upscale_models."""
     return [name for name in folder_paths.get_filename_list(
@@ -246,7 +252,9 @@ def upscale_video(video, model_name, scale):
             try:
                 upscaled = _upscale_tiled(
                     video, out_h, out_w, tile, module, model, device)
-            except mm.OOM_EXCEPTION:
+            except Exception as error:
+                if not _out_of_vram(error):
+                    raise
                 next_tile = smaller_tile(tile)
                 if next_tile is None:
                     raise
@@ -283,25 +291,6 @@ def _latent_id(video, audio, trim_frames):
     digest.update(audio.float().cpu().numpy().tobytes())
     digest.update(str(int(trim_frames)).encode())
     return digest.hexdigest()
-
-
-def _video_vae_id(vae):
-    """Stable across reloads. Stock and Sol share a wrapper and can even
-    share a model class. Include the decoder, its normalization and a small
-    sample of each weight, not a copy of the whole VAE."""
-    model = getattr(vae, "first_stage_model", vae)
-    state = model.state_dict() if hasattr(model, "state_dict") else {}
-    return fingerprint({
-        "model": model,
-        "decoder": getattr(model, "decoder", None),
-        "dtype": str(getattr(vae, "vae_dtype", None)),
-        "config": {k: getattr(model, k, None) for k in (
-            "noncausal", "tile_size", "tile_overlap_min", "tokens_chunk_size",
-            "token_overlap", "latents_mean", "latents_std", "pixel_mean",
-            "pixel_std")},
-        "weights": {k: v for k, v in state.items()
-                    if not k.startswith(("encoder.", "quant_conv."))},
-    }, head=256)
 
 
 def _prepare_folder(frames_dir, manifest_path, manifest):
@@ -433,21 +422,26 @@ def _save_frames(pool, model, part, position, total, skip_below, frames_dir,
     frames = min(int(part.shape[2]), total - position)
     if frames <= 0:
         return 0
-    if position + frames > skip_below:
-        pixels = model._finalize_pixels(part[:, :, :frames])
+    # a few frames at a time: at 4K every full copy of a part is 1.6 GB
+    for first in range(0, frames, ENCODE_THREADS):
+        end = min(first + ENCODE_THREADS, frames)
+        if position + end <= skip_below:
+            continue
+        pixels = model._finalize_pixels(part[:, :, first:end])
         _warn_if_bad(pixels, frames_dir)
+        # a copy, so the steps after it never change the decoder's own frames
         pixels = torch.nan_to_num(pixels, nan=0.0, posinf=1.0, neginf=0.0)
-        pixels = pixels.mul(255.0).add(0.5).clamp(0, 255)
+        pixels = pixels.mul_(255.0).add_(0.5).clamp_(0, 255)
         pixels = pixels.to(device="cpu", dtype=torch.uint8)
         pixels = pixels[0].permute(1, 2, 3, 0).numpy()
         futures = []
-        for offset in range(frames):
+        for offset in range(first, end):
             raw_index = position + offset
             if raw_index < skip_below:
                 continue
             path = _frame_path(frames_dir, raw_index - trim_frames)
             futures.append(pool.submit(
-                _write_png, pixels[offset].copy(), path))
+                _write_png, pixels[offset - first].copy(), path))
         for future in futures:
             future.result()
     return frames
@@ -477,7 +471,9 @@ def _decode_whole_clip(vae, model, latent, frames_dir, trim_frames, total,
                                  trim_frames)
                     del part
                     progress.update(1)
-    except mm.OOM_EXCEPTION as error:
+    except Exception as error:
+        if not _out_of_vram(error):
+            raise
         raise RuntimeError(
             "%s: Sol-H3-VAE ran out of VRAM. It decodes the whole %dx%d clip "
             "at once. Load the standard H3 video VAE, which decodes in tiles."
@@ -708,7 +704,7 @@ class MiniMaxH3DiskDecode:
         manifest_path = os.path.join(root, "manifest.json")
         manifest = {
             "latent_id": _latent_id(video, audio, trim_frames),
-            "video_vae_id": _video_vae_id(vae),
+            "video_vae_id": video_vae_id(vae),
             "height": int(video.shape[3]) * 16,
             "width": int(video.shape[4]) * 16,
             "fps": FPS,

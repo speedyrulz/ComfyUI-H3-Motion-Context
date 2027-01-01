@@ -737,7 +737,8 @@ def register(routes, prefix, off):
     async def _add(request):
         if (request.content_length or 0) > CHUNK:
             raise ValueError("Too much at once.")
-        data = await request.content.read(CHUNK + 1)
+        # bytes would be copied whole for every piece that comes in
+        data = bytearray(await request.content.read(CHUNK + 1))
         while len(data) <= CHUNK:
             more = await request.content.read(CHUNK + 1 - len(data))
             if not more:

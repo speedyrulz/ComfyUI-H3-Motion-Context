@@ -17,6 +17,8 @@ import struct
 import logging
 import sys
 import tempfile
+import threading
+import time
 import types
 from unittest.mock import patch
 
@@ -293,6 +295,7 @@ def install(outdir):
              os.path.basename(path).encode(), i))
 
     stub("disk_upscale", upscale_video=upscale_video, upscale_list=lambda: ["u"],
+         _upscaler_module=lambda: None,
          _decode_video_to_disk=decode_video, _decode_audio=decode_audio,
          _frame_path=frame_path, _saved_frames=saved_frames,
          write_mp4=write_mp4)
@@ -776,6 +779,265 @@ def vram_checks():
         mm.__dict__.update(saved)
 
 
+class Stopped(BaseException):
+    """ComfyUI's Cancel, or a crash."""
+
+
+def fresh_output(where=None):
+    """An empty output folder, used from here on."""
+    where = where or tempfile.mkdtemp()
+    sys.modules["folder_paths"].get_output_directory = lambda: where
+    return where
+
+
+def stopped_decode_checks(up, run):
+    """A decode that stops partway carries on from its frames, for every
+    clip of a chain, but never with another video VAE."""
+    root = os.path.join(fresh_output(), "h3_chain_upscale", "h3_context")
+    make_chain(up.folder_paths.get_output_directory(), 2)
+    real = up._decode_video_to_disk
+
+    def stops(vae, video, folder, trim, lead=None):
+        if "thumbs" in folder:
+            return real(vae, video, folder, trim, lead)
+        for i in range(100):
+            open(up._frame_path(folder, i), "wb").close()
+        raise Stopped
+
+    def stop(index, **kw):
+        with patch.object(up, "_decode_video_to_disk", stops):
+            try:
+                run(index, **kw)
+            except Stopped:
+                return
+        raise AssertionError("the decode was not stopped")
+
+    def resumed_at(index, **kw):
+        CALLS.clear()
+        run(index, **kw)
+        assert not kinds("upscale"), "only the decode is left to do"
+        return kinds("decode")[0][1]
+
+    for index in (1, 2):
+        stop(index)
+        assert resumed_at(index) == 100, "clip %d started again" % index
+        made = up.plan.read_json(up._manifest_path(root, index))
+        assert made["mp4_done"] and not any(
+            k.startswith("frames_") for k in made), made
+        assert not os.path.exists(os.path.join(
+            up.plan.clip_dir(root, index), "decode.json"))
+    for index in (1, 2):
+        up.redo_clip("h3_context", index)
+        stop(index, vae="standard")
+        assert resumed_at(index, vae="sol") == 0, \
+            "clip %d mixes two video VAEs" % index
+    # stopped while only its video is made again, a finished upscale keeps its
+    # record as it is: the time in it says when the upscale was made
+    record = up._manifest_path(root, 2)
+    was = up.plan.stamp(record)
+    shutil.rmtree(os.path.join(up.plan.clip_dir(root, 2), "frames"))
+    stop(2, crf=20)
+    assert up.plan.stamp(record) == was, "a stopped redo marks it as new"
+    assert resumed_at(2, crf=20) == 100
+    # all its frames are there: only the video is made again, whatever VAE
+    # is loaded now
+    assert resumed_at(2, vae="standard", crf=22) == 124
+    # frames from before the lead-in still go, once
+    made = up.plan.read_json(up._manifest_path(root, 2))
+    made.pop("decode")
+    up.plan.write_json(up._manifest_path(root, 2), made)
+    assert resumed_at(2) == 0
+    print("stopped decode: every clip carries on at its frame 100; with "
+          "another video VAE it starts again")
+
+
+def kept_until_it_can_run_checks(up, run):
+    """Settings the refine or the upscaler would refuse leave the finished
+    upscale alone."""
+    root = os.path.join(fresh_output(), "h3_chain_upscale", "h3_context")
+    make_chain(up.folder_paths.get_output_directory(), 2)
+    run(1)
+    run(2)
+
+    def files():
+        return {os.path.join(d, n): os.stat(os.path.join(d, n)).st_mtime_ns
+                for d, _, names in os.walk(root) for n in names}
+    before = files()
+
+    def missing():
+        raise RuntimeError("the H3 3D upscaler code was not found")
+    disk = sys.modules["h3up_pkg.disk_upscale"]
+    for why, index, kw in (
+            ("no grid", 1, dict(min_tile_size=4096)),
+            ("no grid", 1, dict(token_budget=100)),
+            ("no grid", 1, dict(token_budget=100, upscale_mode="reference")),
+            ("multiples of 32", 2, dict(tile_overlap=48)),
+            ("same scale", 2, dict(scale="3x")),
+            ("same scale", 2, dict(scale="3x", refine=False)),
+            ("not found", 1, dict(start_noise=40.0))):
+        CALLS.clear()
+        with patch.object(disk, "_upscaler_module", missing if why ==
+                          "not found" else disk._upscaler_module):
+            try:
+                run(index, **kw)
+            except (RuntimeError, ValueError) as error:
+                assert why in str(error), (why, str(error))
+            else:
+                raise AssertionError("did not refuse: %s" % why)
+        assert files() == before, "%s: the finished upscale is gone" % why
+        assert not kinds("upscale"), why
+    run(1)
+    assert files() == before, "with the old settings back nothing is redone"
+    # pinned keyframes cost tokens: counted before the old one goes, too
+    pin = [["c", {"minimax_keyframes": [
+        {"resolved_frame_index": 60, "latent": np.zeros((1, 24, 30, 8, 12))}]}]]
+    try:
+        run(1, conditioning=pin, token_budget=1000, min_tile_size=128)
+    except ValueError as error:
+        assert "30 pinned" in str(error), error
+    else:
+        raise AssertionError("the pinned steps were not counted")
+    assert files() == before
+    print("refused settings: the finished upscale stays, and nothing is "
+          "upscaled first")
+
+
+def linked_output_checks(up, run):
+    """ComfyUI's output folder is a link to another disk."""
+    top = os.path.realpath(tempfile.mkdtemp())
+    real = os.path.join(top, "a", "b", "bigdisk")
+    link = os.path.join(top, "output")
+    os.makedirs(real)
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except OSError as error:
+        print("linked output: not checked, no links here (%s)" % error)
+        return
+    fresh_output(link)
+    make_chain(link, 1)
+    saved = os.path.join(link, "h3_context", "clip_00001.safetensors")
+    assert up.followed_clip(saved) == ("h3_context", 1), up.followed_clip(saved)
+    run(1, latent_path=saved, output_folder="renders/x")
+    st = up.chain_status("h3_context", output_folder="renders/x")
+    assert st["done"] == [1] and st["output"] == "renders/x", st
+    assert st["videos"]["clips"]["1"]["subfolder"] == "renders/x/clip_00001"
+    # an upscale from before this change keeps its folder and its owner
+    low = os.path.realpath(os.path.dirname(saved))
+    was = os.path.relpath(low, link)
+    assert up._chain_id(low) == os.path.normcase(was).replace("\\", "/")
+    assert up._chain_paths("h3_context")[1] == os.path.join(
+        link, "h3_chain_upscale", up.plan.upscale_folder_name(was))
+
+    # Windows, output on another drive: there is no way from one to the other
+    relpath = os.path.relpath
+
+    def two_drives(path, start=os.curdir):
+        if (path + os.sep).startswith(real + os.sep) != \
+                (start + os.sep).startswith(real + os.sep):
+            raise ValueError("path is on mount 'D:', start on mount 'C:'")
+        return relpath(path, start)
+    with patch.object(os.path, "relpath", two_drives):
+        assert up._chain_id(low) == "h3_context"
+        assert up.followed_clip(saved) == ("h3_context", 1)
+        run(1, output_folder="renders/y")
+        run(1)
+        for folder, shown in (("renders/y", "renders/y"),
+                              ("", "h3_chain_upscale/h3_context")):
+            st = up.chain_status("h3_context", output_folder=folder)
+            assert st["done"] == [1] and st["output"] == shown, st
+    print("linked output: followed, shown and upscaled, also across Windows "
+          "drives")
+
+
+def same_name_checks(up, run):
+    """Folder names that come out the same each keep their own upscale."""
+    out = fresh_output()
+    base = os.path.join(out, "h3_chain_upscale")
+    one, two = "\u65e5\u672c", "\u6771\u4eac"
+    for name in (one, two):
+        make_chain(out, 1, name=name)
+        run(1, chain_folder=name)
+    first, second = (up._chain_paths(n)[1] for n in (one, two))
+    assert first == os.path.join(base, "__"), "the first keeps the old name"
+    assert second.startswith(first + "_") and os.path.isdir(second), second
+    assert all(up.chain_status(n)["done"] == [1] for n in (one, two))
+    shutil.rmtree(first)
+    assert up._chain_paths(two)[1] == second, \
+        "the second's upscale is lost when the first's is deleted"
+    assert up.chain_status(two)["done"] == [1]
+    assert up.chain_status(one)["done"] == []
+    assert up._chain_paths(one)[1] == first
+    # a folder the user typed is still refused
+    run(1, chain_folder=one, output_folder="mine")
+    try:
+        run(1, chain_folder=two, output_folder="mine")
+    except ValueError as error:
+        assert "already holds the upscale" in str(error), error
+    else:
+        raise AssertionError("two chains in one typed folder")
+    print("names alike: two chains, two upscale folders, kept when one goes")
+
+
+def copy_checks(up, run):
+    """Two saves to output at once, and one onto a full disk."""
+    out = fresh_output()
+    chains = [os.path.join(p, "h3_context") for p in ("a", "b")]
+    for k, name in enumerate(chains):
+        make_chain(out, 1, name=name, steps=37 + 5 * k)
+        run(1, chain_folder=name)
+    real = shutil.copyfile
+
+    def slow(src, dst, **kw):
+        time.sleep(0.2)
+        return real(src, dst, **kw)
+
+    def at_once(names):
+        got = [None] * len(names)
+
+        def save(k):
+            low, root = up._chain_paths(names[k])
+            try:
+                got[k] = up.keep_copy(low, root, 1)
+            except Exception as error:
+                got[k] = error
+        threads = [threading.Thread(target=save, args=(k,))
+                   for k in range(len(names))]
+        with patch.object(shutil, "copyfile", slow):
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        assert not any(isinstance(g, Exception) for g in got), got
+        return got
+    got = at_once(chains)
+    for name, (path, fresh) in zip(chains, got):
+        assert fresh and os.path.getsize(path) == os.path.getsize(
+            up.plan.clip_video(up._chain_paths(name)[1], 1)), \
+            "%s holds another chain's video" % path
+    shutil.rmtree(os.path.join(out, "video"))
+    got = at_once(chains[:1] * 2)
+    assert got[0][0] == got[1][0] and sorted(f for _, f in got) == [
+        False, True], got
+
+    shutil.rmtree(os.path.join(out, "video"))
+
+    def full(src, dst, **kw):
+        with open(dst, "wb") as handle:
+            handle.write(b"half")
+        raise OSError(28, "No space left on device")
+    with patch.object(shutil, "copyfile", full):
+        try:
+            up.keep_copy(*up._chain_paths(chains[0]), 1)
+        except OSError as error:
+            assert error.errno == 28, error
+        else:
+            raise AssertionError("a full disk was not reported")
+    assert os.listdir(os.path.join(out, "video")) == [], \
+        "half a copy was left on the full disk"
+    print("save to output: two at once get their own files, a failed copy "
+          "leaves nothing")
+
+
 def main():
     outdir = tempfile.mkdtemp()
     up = install(outdir)
@@ -790,7 +1052,7 @@ def main():
                 encoder_speed="slow", audio_kbps="320",
                 keep_frames=True, gpu_encode=False, make_movie=False, run_upscale=True,
                 token_budget=70000,
-                tile_overlap=64, min_tile_size=256, blend_curve="smooth",
+                tile_overlap=64, min_tile_size=64, blend_curve="smooth",
                 sampler_name="euler", start_noise=63.0, upscale_steps=4,
                 model="m", conditioning=[["c", {}]], audio_vae="avae",
                 unique_id="7")
@@ -1652,6 +1914,9 @@ def main():
         pass
     print("LoRAs: a Nexus model already carrying the clip's LoRAs is not re-patched")
     vram_checks()
+    for checks in (stopped_decode_checks, kept_until_it_can_run_checks,
+                   linked_output_checks, same_name_checks, copy_checks):
+        checks(up, run)
     print("upscale node test passed")
 
 

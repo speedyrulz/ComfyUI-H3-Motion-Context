@@ -118,6 +118,22 @@ def main():
         check("resolve inside", llm.resolve("gemma/supergemma-Q4_K_M.gguf") is not None)
         check("resolve refuses outside", llm.resolve("../../input/x.gguf") is None)
         check("resolve missing", llm.resolve("nope.gguf") is None)
+        away = os.path.join(root, "other drive")
+        os.makedirs(away)
+        open(os.path.join(away, "far.gguf"), "wb").close()
+        try:
+            os.symlink(os.path.join(away, "far.gguf"), os.path.join(llm_dir, "far.gguf"))
+        except OSError:
+            print("SKIP a linked model: Windows needs the right to make links")
+        else:
+            check("a model linked from another drive is listed and found", "far.gguf" in llm.list_gguf()["models"]
+                  and llm.resolve("far.gguf") == os.path.join(llm_dir, "far.gguf"), llm.resolve("far.gguf"))
+            os.remove(os.path.join(llm_dir, "far.gguf"))
+        top = os.path.splitdrive(exe)[0] + os.sep
+        check("an LLM folder that is a whole drive", llm.resolve(os.path.relpath(exe, top), [top]) == exe)
+        was_out, fp.get_output_directory = fp.get_output_directory, lambda: top
+        check("nor from a drive that is the output folder", "output" in (llm.server_problem(exe) or ""))
+        fp.get_output_directory = was_out
         check("server found under models/LLM", llm.find_server() == exe, llm.find_server())
         check("server by folder", llm.find_server(os.path.dirname(exe)) == exe)
         check("server by path", llm.find_server(exe) == exe)
@@ -219,6 +235,9 @@ def main():
         check("think stripped", llm.clean_reply("<think>a\nb</think>\n\nHello") == "Hello")
         check("half think stripped", llm.clean_reply("plan plan</think>Hello") == "Hello")
         check("fence stripped", llm.clean_reply("```text\nHello\n```") == "Hello")
+        check("an emoji sent in two halves is one again", llm.clean_reply("hi \ud83d" + "\ude00!") == "hi \U0001f600!")
+        check("half an emoji can still be saved", llm.clean_reply("\ude00 a \ud83d b").encode("utf-8").endswith(b" b")
+              and llm.clean_reply("\ufeffH\u00e9 \u4f60 \U0001f600") == "\ufeffH\u00e9 \u4f60 \U0001f600")
 
         # ---- connecting ----
         cfg = llm.config({})
@@ -244,6 +263,24 @@ def main():
         err = raises(llm.server_url, llm.config({"model": "crash-model.gguf"}))
         check("crash while loading reported", "stopped while loading" in err and "failed to load" in err, err)
         check("nothing running after crash", llm.running() is None)
+        # Stop while the model loads
+        import threading
+        open(os.path.join(llm_dir, "slow-model.gguf"), "wb").close()
+        cfg = llm.config({"model": "slow-model.gguf"})
+
+        def load_and_ask(w):
+            return llm.chat(llm.server_url(cfg, on_wait=w.check), "s", "hi")
+        watch = llm.Watch("Writing")
+        threading.Timer(1.0, watch.gone.set).start()
+        err = raises(llm.followed, watch, cfg, load_and_ask)
+        check("Stop while it loads leaves nothing half loaded", err == "Stopped." and llm.running() is None, (err, llm.running()))
+        try:
+            got = llm.followed(llm.Watch("Writing"), cfg, load_and_ask)
+        except RuntimeError as e:
+            got = str(e)
+        check("so the next request waits for it again", '"model": "slow-model.gguf"' in got, got)
+        llm.stop()
+        os.remove(os.path.join(llm_dir, "slow-model.gguf"))
 
         # ---- the setup comes from prefs, never from the panel state ----
         st = {"mode": "t2v", "user_prompt": "a cat on a wall", "frames": 124}
@@ -332,6 +369,12 @@ def main():
         pid2 = llm._RUN.proc.pid
         from PIL import Image
         Image.new("RGB", (2000, 1000), (200, 30, 30)).save(os.path.join(inp, "red.png"))
+        # a phone's portrait photo: landscape pixels and a note to turn them
+        turned = Image.Exif()
+        turned[0x112] = 6
+        Image.new("RGB", (400, 200)).save(os.path.join(inp, "phone.jpg"), exif=turned)
+        with Image.open(io.BytesIO(enh.picture_bytes(os.path.join(inp, "phone.jpg")))) as im:
+            check("a phone photo is shown upright", im.size == (200, 400), im.size)
         text = json.loads(enh.caption(os.path.join(inp, "red.png"), st, user))
         check("caption sent one picture", text["images"] == 1 and text["mmproj"], text)
         check("caption used caption prompt", text["system"].startswith("You describe a single picture"), text)

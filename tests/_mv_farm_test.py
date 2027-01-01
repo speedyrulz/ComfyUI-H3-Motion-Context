@@ -12,16 +12,21 @@ is told to go on.
     python tests/_mv_farm_test.py
 """
 
+import errno
 import faulthandler
+import gc
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import types
 import uuid
+import weakref
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location(
@@ -517,6 +522,160 @@ def fail_checks(m, a, b):
     check("when workers fail, this PC makes the last try",
           out["gpus"] == {"This PC": 2} and all(m.right(s) for s in (
               "s1", "s2")), out)
+
+
+def memory_checks(m, a):
+    """What a shot held that failed here is free for the next ones."""
+    class Tensor:
+        pass
+    m.project([(0, CUT, {})])
+    a.reset()
+    a.set(foreign=True)     # so that this PC is the first to try
+    a.ask("/prompt", {"prompt": {"1": {"class_type": "foreign"}}})
+    a.until(lambda s: s["queue"] == [1, 0])
+    held, alive = [], []
+
+    def deeper():
+        latent = Tensor()
+        held.append(weakref.ref(latent))
+        raise MemoryError("out of memory here")
+
+    def bad(what, st, send):
+        pictures = Tensor()
+        held.append(weakref.ref(pictures))
+        a.set(foreign=False)
+        try:
+            deeper()
+        except MemoryError as e:
+            raise RuntimeError("no room") from e
+
+    def look(e):
+        if e.get("gpu") == "GPU A" and not alive:
+            gc.collect()
+            alive.append([r() is not None for r in held])
+    m.hook, m.on = bad, look
+    m.use(a)
+    out = m.job()
+    m.hook = lambda what, st, send: None
+    check("a shot that failed on this PC lets go of its tensors while "
+          "another GPU makes it", out["gpus"] == {"GPU A": 1}
+          and alive == [[False, False]], (out, alive))
+
+    f = m.F.Farm(types.SimpleNamespace(todo=[], kind="upscale",
+                                       label=str), {}, None)
+    f._end = f._fail = lambda *a: None
+    try:
+        bad(None, None, None)
+    except RuntimeError as e:
+        e.__cause__.__cause__ = e           # round and round
+        f._strike(m.F._Try(m.F._Shot("s"), f.master, 1, ""), e, "x")
+        said = "".join(traceback.format_tb(e.__traceback__)
+                       + traceback.format_tb(e.__cause__.__traceback__))
+        e.__cause__.__cause__ = None
+        check("the error still says where it happened", "in bad" in said
+              and "in deeper" in said and not [r for r in held if r()], said)
+    a.reset()
+
+
+def disk_checks(m, a, b):
+    """A file that cannot be written here is no worker's fault."""
+    cuts = [(0, CUT, {}), (60, CUT, {}), (120, CUT, {})]
+    real = m.F.Client.fetch
+
+    def made():
+        return sum(e[0] == "start" for w in (a, b) for e in w.set()["log"])
+    for code in (errno.ENOSPC, errno.EROFS):
+        m.project(cuts)
+        a.reset(), b.reset()
+        m.use(a, b, master=False)
+
+        def full(self, jid, item, path, code=code):
+            raise OSError(code, "the disk says no", path)
+        m.F.Client.fetch = full
+        m.job(error=True)
+        check("a full disk here ends the job: no finished shot is made "
+              "again, and no worker is left out (%s)"
+              % errno.errorcode[code], made() <= 2
+              and "this PC could not" in str(m.error)
+              and "the disk says no" in str(m.error)
+              and "failed on" not in str(m.error)
+              and m.events[-1]["left_out"] == [] and m.temp() == [],
+              (made(), m.error, m.events[-1]["left_out"]))
+
+    # a file another program holds for a moment
+    m.project(cuts)
+    a.reset(), b.reset()
+    shots = []
+
+    def torn(self, jid, item, path):
+        if not shots:
+            shots.append(jid)
+            raise PermissionError(errno.EACCES, "somebody reads it", path)
+        real(self, jid, item, path)
+    m.F.Client.fetch = torn
+    out = m.job()
+    m.F.Client.fetch = real
+    check("a file held for a moment: the shot is tried once more",
+          len(out["made"]) == 3 and out["notes"] == [] and made() == 4
+          and m.temp() == [], (out, made(), shots))
+
+    f = m.F.Farm(types.SimpleNamespace(
+        todo=[], kind="upscale", label=str), {}, None)
+    f._end = f._fail = lambda *a: None
+    gpu = m.F._Gpu("A", "local")
+    f.workers = [gpu]
+    for _ in range(5):
+        f._strike(m.F._Try(m.F._Shot("s"), gpu, 1, ""), OSError(), "x",
+                  ours=True)
+    check("and however often, the worker stays in", not gpu.out, gpu.out)
+    a.reset(), b.reset()
+
+
+def patience_checks(m):
+    """One answer that is lost takes longer than a worker has to answer."""
+    def client(answers):
+        c, tries = m.F.Client({"url": "http://127.0.0.1:1"}), []
+        c.patience = 0.1
+
+        def once(path, data=None, timeout=None, **query):
+            tries.append(path)
+            if len(tries) in answers:
+                return {"size": 5}
+            time.sleep(0.15)        # its timeout
+            raise m.F.NoAnswer()
+        c.once = once
+        return c, tries
+    c, tries = client((2,))
+    try:
+        got = c.call("blob", b"12345", timeout=120.0)
+    except m.F.Lost as e:
+        got = e
+    check("one lost upload is sent again", got == {"size": 5}
+          and len(tries) == 2, (got, tries))
+    c, tries = client(())
+    check("a worker that never answers is lost", "does not answer" in str(
+        raises(m.F.Lost, c.call, "blob", b"12345")) and len(tries) == 2,
+        tries)
+
+
+def left_checks(m, a):
+    """Working folders of a run that was cut off."""
+    def put(name, days):
+        path = os.path.join(m.root, "output", name)
+        os.makedirs(path)
+        with open(os.path.join(path, "video.mp4"), "w") as f:
+            f.write("x")
+        os.utime(path, (time.time() - days * 86400.0,) * 2)
+    put(".nexus-0123abcd", 8), put(".nexus-00000001", 1)
+    m.project([(0, CUT, {})])
+    a.reset()
+    m.use(a)
+    out = m.job()
+    check("a job clears away what a crash left long ago, and nothing "
+          "another ComfyUI may be working in", m.temp()
+          == [".nexus-00000001"] and len(out["made"]) == 1, m.temp())
+    for name in m.temp():
+        shutil.rmtree(os.path.join(m.root, "output", name))
 
 
 def error_waits_checks(m, a, b):
@@ -1789,6 +1948,52 @@ def rule_checks(m):
           takers(*farm(("idle", "idle"), before=own)) == [1, 0, 1])
 
 
+def skip_checks(m):
+    """Whether a shot can go on after a skip is asked once: it reads the
+    whole project, and every GPU asks for work again and again."""
+    F, asked, bad = m.F, [], set()
+    rows = [{"id": "%s%d" % (c, k), "chain": c, "clip": k, "first": k == 1,
+             "sampled": 50} for c in "xyz" for k in (1, 2, 3)]
+
+    class Job:
+        kind, plan_id, todo = "render", "p", rows
+
+        def where(self, row):
+            return F.ANY
+
+        def blocked(self, row):
+            asked.append(row["id"])
+            return row["id"] in bad
+    f = F.Farm(Job(), {}, lambda **k: None)
+    f.takes_part = False
+    gpu = F._Gpu("A", "local")
+    f.workers = [gpu]
+    shots = {s.row["id"]: s for s in f.shots}
+    for name, state in (("x1", "skipped"), ("y1", "done"), ("z1", "running")):
+        shots[name].state = state
+    got = [(f._next(f.master), f._next(gpu).row["id"]) for _ in range(5)]
+    check("after a skip only its own run is looked at, and once",
+          asked == ["x2"] and got == [(None, "x2")] * 5, (asked, got))
+    shots["x2"].state, _ = "skipped", bad.add("x3")
+    got = [f._next(gpu).row["id"] for _ in range(3)]
+    check("a shot with nothing to go on from is skipped as well",
+          asked == ["x2", "x3"] and got == ["y2"] * 3
+          and shots["x3"].state == "skipped", (asked, got))
+    # handed back: a lot may have changed since
+    shots["z1"].state, shots["z2"].state = "skipped", "running"
+    this = F._Try(shots["z2"], gpu, 1, "")
+    f.running, f._end = [this], lambda t, state: setattr(
+        t.shot, "state", state)
+    f._next(gpu)
+    shots["z2"].goes_on = True
+    bad.add("z2")
+    f._back(this)
+    f._next(gpu)
+    check("a shot that comes back is asked about again",
+          asked == ["x2", "x3", "z2", "z3"]
+          and shots["z2"].state == "skipped", asked)
+
+
 def main():
     only = sys.argv[1:]
     # a job that never ends says where it hangs
@@ -1805,11 +2010,13 @@ def main():
                     (plain_checks, (a,)), (out_checks, (a, b)),
                     (login_checks, (a,)), (fail_checks, (a, b)),
                     (error_waits_checks, (a, b)),
+                    (memory_checks, (a,)), (disk_checks, (a, b)),
+                    (patience_checks, ()), (left_checks, (a,)),
                     (lost_checks, (a, folder)), (queue_checks, (a,)),
                     (stop_checks, (a, b)), (drop_checks, (a,)),
                     (take_checks, (a,)), (song_checks, (a,)),
                     (upscale_checks, (a, b)), (card_checks, (a, b)),
-                    (rule_checks, ()), (quant_checks, (a, b)),
+                    (rule_checks, ()), (skip_checks, ()), (quant_checks, (a, b)),
                     (stay_checks, (a, b))):
                 if not only or part.__name__.split("_")[0] in only:
                     t = time.monotonic()

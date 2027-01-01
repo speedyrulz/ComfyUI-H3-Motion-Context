@@ -40,6 +40,7 @@ import hashlib
 import logging
 import os
 import re
+import uuid
 
 from . import nexus_registry as reg
 from . import upscale_plan as plan
@@ -88,6 +89,30 @@ def clean(st):
     return {"name": name, "start": start, "end": end if end > start else None}
 
 
+def decode_frames(container, stream):
+    """A stream's frames, past any damaged packet, the way a media player
+    plays on: one bad spot in a download must not make the whole file
+    useless. What comes after the damage moves earlier by what is missing."""
+    import av
+    damaged = 0
+    try:
+        for packet in container.demux(stream):
+            try:
+                frames = packet.decode()
+            except av.error.MemoryError:
+                raise
+            except av.error.FFmpegError:    # AAC has several for this
+                damaged += 1
+                continue
+            yield from frames
+    finally:
+        if damaged:
+            log.warning("[Nexus] %s is damaged: %d piece%s of it could not be "
+                        "read and %s left out.",
+                        os.path.basename(str(container.name)), damaged,
+                        *(("", "was") if damaged == 1 else ("s", "were")))
+
+
 def decode(name):
     """The whole track as (float32 (2, samples), sample rate)."""
     import av
@@ -107,7 +132,7 @@ def decode(name):
         if rate not in AAC_RATES:
             rate = 48000        # 192 kHz masters and the like
         rs = av.AudioResampler(format="fltp", layout="stereo", rate=rate)
-        for frame in container.decode(a):
+        for frame in decode_frames(container, a):
             chunks += [f.to_ndarray() for f in (rs.resample(frame) or [])]
         chunks += [f.to_ndarray() for f in (rs.resample(None) or [])]
     if not chunks:
@@ -164,14 +189,24 @@ def _play_copy(wave, rate, key):
     name = "song_%s.wav" % key
     path = os.path.join(folder, name)
     if not os.path.isfile(path):
-        part = "%s.%d.part" % (path, os.getpid())
+        # two panels can ask for the same track at once: each its own file
+        part = "%s.%s.part" % (path, uuid.uuid4().hex[:8])
         pcm = (np.clip(wave.T, -1.0, 1.0) * 32767.0).round().astype("<i2")
-        with wavfile.open(part, "wb") as f:
-            f.setnchannels(2)
-            f.setsampwidth(2)
-            f.setframerate(rate)
-            f.writeframes(pcm.tobytes())
-        os.replace(part, path)
+        try:
+            with wavfile.open(part, "wb") as f:
+                f.setnchannels(2)
+                f.setsampwidth(2)
+                f.setframerate(rate)
+                f.writeframes(pcm.tobytes())
+            os.replace(part, path)
+        except OSError:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            # Windows: the other panel was first and is playing its copy
+            if not os.path.isfile(path):
+                raise
     return {"filename": name, "subfolder": PLAY_SUB, "type": "temp"}
 
 

@@ -31,6 +31,9 @@ const CSS = `
 .h3mv[data-look="mint"]{--bg:#96DCFF;--panel:#100B05;--panel2:#1B1610;--line:#342F29;--text:#F1ECE4;--dim:#A09B94;--accent:#85BC95;--ink:#100B05;}
 .h3mv[data-look="cyber"]{--bg:#1F1F1F;--panel:#0A0A14;--panel2:#15151F;--line:#2E2E37;--text:#ECEEF1;--dim:#96979D;--accent:#5AFFB9;--ink:#0A0B0D;}
 .h3mv *{box-sizing:border-box;}
+/* text and focus rings straight on Mint's light background, as in the Story panel */
+.h3mv[data-look="mint"] :is(.view>.row :is(.mono,.dim),.view>p.dim){color:#17120B;}
+.h3mv[data-look="mint"] :is(.steps,.view>.row) :focus-visible{outline-color:#17120B;}
 .h3mv :focus-visible{outline:2px solid var(--accent);outline-offset:1px;}
 .h3mv [hidden]{display:none !important;}
 .h3mv h3{margin:0;font-size:1.05em;font-weight:700;}
@@ -139,6 +142,7 @@ const CSS = `
 .h3mv td{padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top;white-space:nowrap;}
 .h3mv td.words{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:0;width:100%;}
 .h3mv tbody tr{cursor:pointer;}
+.h3mv tbody tr:focus-visible{outline-offset:-2px;}
 .h3mv tbody tr:hover{background:var(--panel2);}
 .h3mv tbody tr.on{background:color-mix(in srgb,var(--accent) 20%,var(--panel));}
 .h3mv .chip{display:inline-block;padding:0 8px;border-radius:999px;border:1px solid var(--line);font-size:.8em;font-weight:600;white-space:nowrap;}

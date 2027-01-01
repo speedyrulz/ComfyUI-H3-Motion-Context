@@ -122,6 +122,18 @@ def main():
     ja = eng.parse_script("太郎：「もう会えない: と思ってた。」\nHana: I know。")
     check("and in what the LLM writes", [(l["speaker"], l["text"]) for l in ja] ==
           [("太郎", "もう会えない: と思ってた。"), ("Hana", "I know。")], ja)
+    for typed, who, words in (
+            ("The train leaves at 10:30 sharp.", "", "The train leaves at 10:30 sharp."),
+            ("Woke up at 6:15 in the morning", "", "Woke up at 6:15 in the morning"),
+            ("10:30", "", "10:30"), ("Woke at 1:02:30 today", "", "Woke at 1:02:30 today"),
+            ("Anna: see you at 10:30", "Anna", "see you at 10:30"), ("Anna:10:30 it is", "Anna", "10:30 it is"),
+            ("3:45 pm - Anna: hi", "Anna", "hi"), ("[10:30] Anna: \"See you at 11:15\"", "Anna", "See you at 11:15"),
+            ("3:45 pm - nobody said a word", "", "3:45 pm - nobody said a word"),
+            ("明日10：30に会おう", "", "明日10：30に会おう"), ("7：05 まだ眠い", "", "7：05 まだ眠い"),
+            ("太郎：10：30に会おう", "太郎", "10：30に会おう"), ("人物1：30年前", "人物1", "30年前"),
+            ("Speaker 1: 20 years ago", "Speaker 1", "20 years ago"), ("Speaker 12:hi", "Speaker 12", "hi")):
+        got = eng.parse_user_dialogue(typed)
+        check("a time of day is no name: " + typed, got == [{"speaker": who, "text": words}], got)
     rem = eng.remaining_user_lines(ud, [{"lines": [{"speaker": "Natalie", "text": "So I got a new job."}]}])
     check("your lines not yet spoken", [l["text"] for l in rem] == ["No way.", "What a day."], rem)
 

@@ -92,6 +92,31 @@ async function test() {
     check(value(a,"sharpen") === want && (says ? text.includes(says) : !text.includes("sharpen")), `Sharpen ${typed}: ${text}`);
   }
   check(box.step === "0.05" && box.max === "1", "Sharpen box limits");
+  // emptied: the number it had comes back, never 0
+  const named = (name) => [...ui.root.querySelectorAll(".h3cu-row")].find(r => r.querySelector("label")?.textContent === name);
+  const crf = named("CRF").querySelector("input");
+  crf.value = "";
+  crf.onchange();
+  check(value(a,"crf") === 14 && crf.value === "14", `an emptied CRF stays: ${value(a,"crf")}, ${crf.value}`);
+  box.focus(); box.value = "3"; box.onchange();
+  check(box.value === "1", "a limited number is shown in the box being used");
+  box.value = "0"; box.onchange(); box.blur();
+  // the settings can be opened and read without a mouse or a screen
+  const titles = [...ui.root.querySelectorAll(".h3cu-head .t,.h3cu-adv")];
+  for (const t of titles) {
+    const was = t.getAttribute("aria-expanded");
+    check(t.tabIndex === 0 && t.getAttribute("role") === "button" && was === "false", `${t.textContent} can be reached`);
+    for (const [key, want] of [["Enter","true"],[" ","false"]]) {
+      t.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles:true, cancelable:true}));
+      check(t.getAttribute("aria-expanded") === want, `${t.textContent} with "${key}"`);
+    }
+  }
+  check(titles.length === 5, "four cards and Advanced");
+  const fields = [...ui.root.querySelectorAll("input,select,.h3cu-switch,.h3cu-row>.h3cu-seg")];
+  check(fields.length > 20 && fields.every(f => f.getAttribute("aria-label")), `fields without a name: ${
+    fields.filter(f => !f.getAttribute("aria-label")).map(f => f.outerHTML.slice(0,80))}`);
+  check(named("Audio").querySelector("button.on").getAttribute("aria-pressed") === "true" && named("GPU").querySelector("button").getAttribute("aria-pressed") !== null,
+    "what is picked is said");
   check(!mp4Key(a).sharpen && mp4Key(b).sharpen === "0.35", "off records nothing");
   check(describe({codec:"H.264"}, mp4Key(b)).includes("not sharpened")
     && describe({codec:"H.264",sharpen:"0.35",sound:"silent"}, mp4Key(a)).includes("sharpen 0.35"), "says what changed");

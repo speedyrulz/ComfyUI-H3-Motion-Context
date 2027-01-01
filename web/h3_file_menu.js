@@ -64,7 +64,7 @@ export function openFileMenu({ kind, title, max = 1, accept = "", from = null, n
     s.id = "h3fm-css"; s.textContent = CSS;
     document.head.appendChild(s);
   }
-  const many = max > 1;
+  const many = max > 1, back = document.activeElement;
   const o = document.createElement("div");
   o.className = "h3fm-o";
   if (from) {
@@ -91,6 +91,7 @@ export function openFileMenu({ kind, title, max = 1, accept = "", from = null, n
     window.removeEventListener("keydown", key, true);
     o.remove();
     if (closeOpen === close) closeOpen = null;
+    back?.focus?.({ preventScroll: true });       // to what opened it
   };
   const key = (e) => { if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); e.stopPropagation(); close(); } };
   const dir = (n) => n.includes("/") ? n.slice(0, n.lastIndexOf("/")) : "";

@@ -325,15 +325,28 @@ export function createLyrics(host) {
   $("[data-lclear]").onclick = (e) => { e.stopPropagation(); clear(); };
   const file = $("[data-lfile]");
   $("[data-lload]").onclick = (e) => { e.stopPropagation(); file.value = ""; file.click(); };
+  // Older .lrc files are often in Windows' own letters, not UTF-8. Read as
+  // UTF-8, every accented letter in them would be lost.
+  const textOf = async (f) => {
+    const text = await f.text();
+    if (!text.includes("\ufffd")) return { text };
+    const b = new Uint8Array(await f.arrayBuffer());
+    const wide = b[0] === 0xFF && b[1] === 0xFE ? "utf-16le" : b[0] === 0xFE && b[1] === 0xFF ? "utf-16be" : "";
+    if (wide) return { text: new TextDecoder(wide).decode(b) };
+    try { return { text: new TextDecoder("utf-8", { fatal: true }).decode(b) }; }
+    catch { return { text: new TextDecoder("windows-1252").decode(b), guess: true }; }
+  };
   const open = async (f) => {
     try {
-      const d = await host.post("/lyrics/convert", { text: await f.text() });
+      const { text, guess } = await textOf(f);
+      const d = await host.post("/lyrics/convert", { text });
       if (!linesOf(d.text).length) { say(`${f.name} has no lyrics in it.`, true); return; }
       sel = null;
       remember();
       // a file without word times keeps the ones known for the same lines
       put(d.text, { ...host.words(), ...d.words });
-      say(linesOf(d.text).some((l) => l.t != null) ? `${f.name} loaded.` : `${f.name} loaded. It has no times in it yet.`);
+      say(`${f.name} loaded.${linesOf(d.text).some((l) => l.t != null) ? "" : " It has no times in it yet."}${guess
+        ? " It isn't UTF-8. If letters look wrong, save it as UTF-8 and load it again." : ""}`);
     } catch (x) { say(x.message, true); }
   };
   file.onchange = () => { if (file.files[0]) open(file.files[0]); };

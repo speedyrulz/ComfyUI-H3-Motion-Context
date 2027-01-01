@@ -151,7 +151,7 @@ function fakes() {
       const path = url.replace("/h3_motion_context/", "");
       let body = null;
       if (typeof options.body === "string") body = JSON.parse(options.body);
-      S.log.push({ method, path, body });
+      S.log.push({ method, path, body, endless: options.timeoutMs === null });
       const reply = (status, data) => ({ ok: status < 400, status, json: async () => clone(data) });
       await new Promise((r) => setTimeout(r, S.delay ?? 5));
       if (path === "music_video/projects") return reply(200, { projects: [{ id: S.plan.id, name: S.plan.name }] });
@@ -193,7 +193,7 @@ function fakes() {
         return reply(200, { duration: 60, peaks, play: { filename: "song.wav", type: "input" } });
       }
       if (path.startsWith("nexus/takes?")) return reply(200, { picked: 1, takes: [{ take: 1, filename: "take.mp4", type: "output", subfolder: "x" }] });
-      if (path === "nexus/prefs") return reply(200, { look: "obsidian" });
+      if (path === "nexus/prefs") return reply(200, { look: S.look || "obsidian" });
       if (url === "/queue" && method === "GET") return reply(200, S.queue);
       if (url === "/queue" || url === "/interrupt") return reply(200, {});
       return reply(404, { error: "no such route " + url });
@@ -1034,6 +1034,199 @@ async function scenario() {
     await end("upscale");
     URL.createObjectURL = make;
     URL.revokeObjectURL = free;
+
+    // ---- the keyboard --------------------------------------------------
+    S.active = null; S.queue = { queue_running: [], queue_pending: [] };
+    const press = (key) => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    const at = () => document.activeElement;
+    for (const q of ['[data-step="settings"]', '[data-step="shots"]']) {
+      $(q).focus(); $(q).click();
+      await wait();
+      check("a step keeps the focus when it is pressed: " + q, at() === $(q), at().outerHTML.slice(0, 120));
+    }
+    $("tr.on")?.focus();
+    check("the selected shot can be reached with Tab", at().matches("tr.on") && at().tabIndex === 0 && $$("tr[data-shot]").filter((r) => r.tabIndex === 0).length === 1);
+    const order = $$("tr[data-shot]").map((r) => r.dataset.shot), first = order.indexOf(at().dataset.shot);
+    for (const [key, to] of [["ArrowDown", first + 1], ["ArrowDown", first + 2], ["ArrowUp", first + 1]]) {
+      press(key);
+      await wait();
+      check(`${key} selects the next shot and stays on it`, at().dataset.shot === order[to] && $("tr.on") === at()
+        && $(".editor h3").innerText === `Shot ${to + 1}`, [at().dataset.shot, order[to]]);
+    }
+    await click(`tr[data-shot="${order[1]}"]`);
+    $('input[data-shotf="sings"]').focus();
+    $('input[data-shotf="sings"]').click();
+    await wait(100);
+    check("a box that is ticked keeps the focus, and is saved", at() === $('input[data-shotf="sings"]') && posts("edit").at(-1).body.op.fields.sings === at().checked);
+    $('input[data-shotf="sings"]').click();
+    await wait(100);
+
+    // a button that can't be pressed again hands the focus to the shot
+    const whole = S.clone(S.plan.shots);
+    $('[data-act="merge"]').focus();
+    $('[data-act="merge"]').click();
+    await wait(100);
+    check("after Merge the keyboard is on the selected shot", $('[data-act="merge"]').disabled && at() === $("tr.on"), at().outerHTML.slice(0, 120));
+    S.plan.shots = whole;
+    S.emit("reconnected");
+    await wait(100);
+
+    // ---- the timeline reads the styles once for each picture -----------
+    let reads = 0;
+    const styles = window.getComputedStyle;
+    window.getComputedStyle = (...args) => { reads++; return styles(...args); };
+    await click(`tr[data-shot="${order[2]}"]`);
+    window.getComputedStyle = styles;
+    check("the timeline reads the styles once", reads > 0 && reads <= 2, reads);
+
+    // ---- only the language was changed ---------------------------------
+    await click('[data-step="lyrics"]');
+    type('[data-draft="language"]', "fr");
+    await click('[data-act="go:approve"], [data-step="approve"]');
+    await click('.view [data-act="approve"]');
+    await wait(200);
+    check("Approve saves a language that was changed on its own", S.plan.lyrics.language === "fr", S.plan.lyrics.language);
+    await click('[data-step="lyrics"]');
+    type('[data-draft="language"]', "de");
+    S.queued.length = 0;
+    await click('[data-step="song"]');
+    await click('.view [data-act="analyse"]');
+    await wait(200);
+    check("so does Analyse", S.queued.length === 1 && S.plan.lyrics.language === "de", S.plan.lyrics.language);
+    S.active = null; S.queue = { queue_running: [], queue_pending: [] };
+    S.emit("h3mc-mv/status", { io_id: JSON.parse(node.widget.getValue()).io_id, project: S.plan.id, request_id: jobOf(0).request_id,
+      prompt_id: "p1", kind: "analyse", stage: "analyse", state: "done", final: true });
+    await wait(200);
+
+    // ---- another workflow tab and back ---------------------------------
+    const again = async () => {
+      const kept = node.widget.getValue();
+      window.dropNode(node);
+      node = await window.makeNode(7, kept);
+      root = node.widget.element;
+      await wait(200);
+    };
+    await click('[data-step="lyrics"]');
+    type("textarea.lyrics", "typed for ten minutes");
+    await again();
+    check("typed text is back after the node is made again", $("textarea.lyrics")?.value === "typed for ten minutes" && !$('[data-dirty="lyrics"]').hidden, $("textarea.lyrics")?.value);
+    await click('[data-act="lyrics-save"]');
+    await again();
+    check("and is let go once it is saved", $("textarea.lyrics").value === "typed for ten minutes" && $('[data-dirty="lyrics"]').hidden && S.plan.lyrics.text === "typed for ten minutes");
+    await click('[data-step="cast"]');
+    type('[data-text="style"]', "typed, never left the box");
+    await again();
+    check("a style that is not saved yet says so", /not saved yet/.test($(".banner")?.textContent || "") && $('[data-text="style"]').value === "typed, never left the box" && S.plan.style !== "typed, never left the box", $(".banner")?.textContent);
+    await click('[data-act="save-boxes"]');
+    await wait(100);
+    check("and Save it saves it", S.plan.style === "typed, never left the box" && $("[data-banner]").hidden, S.plan.style);
+    S.delay = 100;
+    type('[data-text="style"]', "typed just before").dispatchEvent(new Event("change", { bubbles: true }));
+    await again();
+    S.delay = 5;
+    await wait(300);
+    window.confirm = () => { throw Error("nothing is unsaved"); };
+    check("a save on its way takes its text out", S.plan.style === "typed just before");
+    type('[data-project]', "");
+    $("[data-project]").dispatchEvent(new Event("change", { bubbles: true }));
+    window.confirm = () => true;
+    node.widget.setValue(saved("shots", "s02"));
+    await wait(200);
+
+    // ---- taken out and put back ----------------------------------------
+    const plays = [], playMedia = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () { plays.push(this.getAttribute("src")); return Promise.resolve(); };
+    node.onRemoved(); node.onAdded();
+    await wait(200);
+    await click('[data-act="play"]');
+    HTMLMediaElement.prototype.play = playMedia;
+    check("a node put back has its song again", plays.length === 1 && /song\.wav/.test(plays[0] || ""), plays);
+
+    // ---- a change still waiting when another project is opened ---------
+    const neon = S.plan, song2 = S.clone(neon), fetchOne = window.fakeApi.fetchApi;
+    Object.assign(song2, { id: "other_song-ffff00", name: "Other song", cast: [] });
+    window.fakeApi.fetchApi = async function (url, options) {
+      const id = /project\?id=(.+)$/.exec(url)?.[1] || (typeof options?.body === "string" && JSON.parse(options.body).id);
+      if (/music_video\/(edit|save)$|upload/.test(url)) await wait(150);
+      if (id) S.plan = [neon, song2].find((p) => p.id === id) || S.plan;
+      return fetchOne.call(this, url, options);
+    };
+    const revision2 = song2.revision;
+    const openIn = (plan) => node.widget.setValue(JSON.stringify({ version: 1, io_id: "panel-1", project: plan.id, job: null, ui: { step: "shots", shot: plan.shots[1].id } }));
+    await click(`tr[data-shot="${neon.shots[1].id}"]`);
+    const before2 = S.clone(song2.shots[1]), quiet = { sings: !neon.shots[1].sings, show_singer: !neon.shots[1].show_singer };
+    $('input[data-shotf="sings"]').click();
+    await wait(5);
+    $('input[data-shotf="show_singer"]').click();
+    await wait(30);
+    openIn(song2);
+    await wait(900);
+    check("both changes are saved in their own project", neon.shots[1].sings === quiet.sings && neon.shots[1].show_singer === quiet.show_singer, neon.shots[1]);
+    check("the project opened since is left alone", JSON.stringify(song2.shots[1]) === JSON.stringify(before2) && song2.revision === revision2
+      && !posts("edit").slice(-2).some((r) => r.body.id === song2.id), posts("edit").slice(-2).map((r) => r.body));
+    check("and stays on screen", $("[data-project]").value === song2.id && $('input[data-shotf="sings"]').checked === before2.sings && $("[data-banner]").hidden, $("[data-banner]").innerText);
+    // one that cannot be saved there is said, with the project's name
+    openIn(neon);
+    await wait(200);
+    $('input[data-shotf="sings"]').click();
+    await wait(5);
+    $('input[data-shotf="show_singer"]').click();
+    await wait(30);
+    openIn(song2);
+    const lose = window.fakeApi.fetchApi;
+    window.fakeApi.fetchApi = function (url, options) { return /edit$/.test(url) ? Promise.reject(Error("no answer")) : lose.call(this, url, options); };
+    await wait(900);
+    window.fakeApi.fetchApi = lose;
+    check("a change that fails there names its project", /A change to "Neon Nights" was not saved: no answer/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
+    // and with the panel gone: the one that took its place hears about it
+    openIn(neon);
+    await wait(200);
+    const now = neon.shots[1].show_singer;
+    $('input[data-shotf="sings"]').click();
+    await wait(5);
+    $('input[data-shotf="show_singer"]').click();
+    await wait(30);
+    await again();
+    await wait(900);
+    check("a waiting change is saved when the tab is switched", neon.shots[1].show_singer === !now && $('input[data-shotf="show_singer"]').checked === !now, neon.shots[1]);
+    // a picture being copied goes to the project it was dropped on
+    const picture = new DataTransfer(), cast = neon.cast.length;
+    picture.items.add(new File(["x"], "new.png", { type: "image/png" }));
+    await click('[data-step="cast"]');
+    $('[data-drop="cast"]').dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: picture }));
+    await wait(30);
+    openIn(song2);
+    await wait(900);
+    check("a picture goes to the project it was dropped on", neon.cast.length === cast + 1 && !song2.cast.length, [neon.cast.length, song2.cast.length]);
+    openIn(neon);
+    await wait(200);
+    window.fakeApi.fetchApi = fetchOne;
+    S.plan = neon;
+
+    check("no request is cut off after a minute", S.log.filter((r) => /^(music_video|nexus|\/?upload)/.test(r.path)).every((r) => r.endless),
+      [...new Set(S.log.filter((r) => /^(music_video|nexus|\/?upload)/.test(r.path) && !r.endless).map((r) => r.path))]);
+
+    // ---- every field has a name, and Mint can be read ------------------
+    S.look = "mint"; S.movies = [];
+    await again();
+    const shade = (rgb) => rgb.match(/[\d.]+/g).slice(0, 3).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+      .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const nameless = [], faint = [];
+    for (const name of ["song", "cast", "lyrics", "shots", "approve", "render", "movie", "settings"]) {
+      await click(`[data-step="${name}"]`);
+      for (const f of $$("input:not([type=file]),select,textarea")) {
+        if (!f.labels?.length && !f.getAttribute("aria-label")) nameless.push(f.outerHTML.slice(0, 90));
+      }
+      for (const e of $$(".view *")) {
+        if (!e.getClientRects().length || ![...e.childNodes].some((n) => n.nodeType === 3 && n.data.trim())) continue;
+        let under = e;
+        while (under !== root && styles(under).backgroundColor === "rgba(0, 0, 0, 0)") under = under.parentElement;
+        const [x, y] = [shade(styles(e).color), shade(styles(root).backgroundColor)].sort((m, n) => n - m);
+        if (under === root && (x + 0.05) / (y + 0.05) < 4.5) faint.push(`${name}: ${e.textContent.trim().slice(0, 30)}`);
+      }
+    }
+    check("every field has a name for screen readers", !nameless.length, nameless);
+    check("text on Mint's light background can be read", root.dataset.look === "mint" && !faint.length, faint);
 
     // ---- copies and removal -----------------------------------------------------------------
     const copy = await window.makeNode(8, node.widget.getValue());

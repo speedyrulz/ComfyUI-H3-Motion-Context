@@ -54,10 +54,9 @@ import latent_preview
 from .chain_noise import ChainNoise
 from .tile_plan import (  # noqa: F401  (TOKEN_CEILING is re-exported)
     TOKEN_CEILING,
+    keyframe_steps,
     reference_window,
-    solve_grid,
-    solve_reference_grid,
-    tokens_per_forward,
+    refine_grid,
 )
 
 _LOG = logging.getLogger("h3_motion_context")
@@ -235,20 +234,6 @@ def _sample(piece, cond, model, noise, sampler, sigmas, negative, cfg):
     return out.to(comfy.model_management.intermediate_device())
 
 
-def keyframe_steps(cond):
-    """Latent steps the conditioning's pinned keyframes add to every
-    forward: each one's own time length."""
-    most = 0
-    for _, d in cond:
-        total = 0
-        for kf in d.get("minimax_keyframes") or []:
-            lt = kf.get("latent")
-            if lt is not None and getattr(lt, "ndim", 0) == 5:
-                total += int(lt.shape[2])
-        most = max(most, total)
-    return most
-
-
 def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
                  chain_seed, clip_index, timeline_start, overlap_steps,
                  token_budget, tile_overlap, min_tile_size, negative=None,
@@ -282,9 +267,6 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
     prefix = "h3_motion_context: chain upscale"
     if video.shape[0] != 1:
         raise ValueError("%s: one clip at a time (batch 1)" % prefix)
-    if int(tile_overlap) % 32 or int(min_tile_size) % 32:
-        raise ValueError("%s: tile_overlap and min_tile_size must be "
-                         "multiples of 32" % prefix)
     _, c, t, h, w = (int(x) for x in video.shape)
     if overlap_steps * 2 >= t:
         raise ValueError("%s: %d latent steps is too short for the pin"
@@ -303,29 +285,15 @@ def refine_tiled(model, conditioning, sampler, sigmas, video, audio,
 
     cond = clean_refs(conditioning)
     pinned_steps = keyframe_steps(cond)
-    t_tokens = t + pinned_steps
     if reference is not None:
         if tuple(reference.shape[:3]) != (1, c, t):
             raise ValueError(
                 "%s: the low-res clip is shaped %s, this clip %s. They have "
                 "to match apart from size." % (prefix, tuple(reference.shape),
                                                tuple(video.shape)))
-        solved = solve_reference_grid(
-            (w * 16, h * 16),
-            (int(reference.shape[4]) * 16, int(reference.shape[3]) * 16),
-            t_tokens, int(tile_overlap), int(token_budget),
-            int(min_tile_size))
-        got, tokens = solved or (None, 0)
-    else:
-        got = solve_grid(w * 16, h * 16, t_tokens, int(tile_overlap),
-                         int(token_budget), int(min_tile_size))
-        tokens = tokens_per_forward(got[2], got[3], t_tokens) if got else 0
-    if got is None:
-        raise ValueError(
-            "%s: no grid up to 9x9 fits %d tokens on a %dx%dpx clip of %d "
-            "latent steps (%d pinned). Raise token_budget or lower "
-            "min_tile_size." % (prefix, int(token_budget), w * 16, h * 16,
-                                t_tokens, pinned_steps))
+    got, tokens = refine_grid(
+        (h, w), t, pinned_steps, tile_overlap, token_budget, min_tile_size,
+        None if reference is None else tuple(reference.shape[3:]))
     gr, gc, tw_px, th_px, ow_px, oh_px = got
     rows, trows, rovl = axis_tiles(h, th_px // 16, oh_px // 16)
     cols, tcols, covl = axis_tiles(w, tw_px // 16, ow_px // 16)

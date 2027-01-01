@@ -1489,19 +1489,32 @@ def write_dialogue(cfg, data, k, waiting, entries, motion, seconds, seed, think,
 # your own dialogue: when given, it is the film's whole dialogue
 # ---------------------------------------------------------------------------
 
+# A time of day, whose colon isn't the one after a name. With the wide colon
+# only a two-digit hour or one that opens the line: a name may end in a number,
+# and no space follows that colon.
+_CLOCK = re.compile("(?<!\\d)(?:\\d{1,2}:|\\d\\d\uff1a|^\\d\uff1a)\\d\\d(?!\\d)")
+# one before the name, as chats are copied: "3:45 pm - Anna: hi", "[10:30] Anna: hi"
+_SENT_AT = re.compile("^[\\[(]?\\d{1,2}[:\uff1a]\\d\\d(?:[:.\uff1a]\\d+)?\\s*(?:[ap]\\.?m\\.?)?\\s*"
+                      "(?:[\\])]|[-\u2013\u2014|](?=\\s))\\s*", re.I)
+
+
 def parse_user_dialogue(text):
     """your_dialogue -> lines, one per line of the box: "Name: words", or
     just words (spoken with no named speaker). The wide colon and the corner
-    quotes of Japanese and Chinese count as well."""
+    quotes of Japanese and Chinese count as well, the colon in a time of day
+    doesn't."""
     out = []
     for ln in (text or "").splitlines():
         ln = ln.strip()
         if not ln:
             continue
-        m = re.match("^([^:\uff1a\"\u201c\u300c\u300e]{1,40}?)\\s*[:\uff1a]\\s*(.+)$", ln)
+        named = _SENT_AT.sub("", ln)
+        # times blotted out by as many characters as no name holds
+        m = re.match("^([^:\uff1a\"\u201c\u300c\u300e]{1,40}?)\\s*[:\uff1a]\\s*(.+)$",
+                     _CLOCK.sub(lambda t: '"' * len(t.group()), named))
         if m and not re.search("[.!?\u3002\uff01\uff1f]", m.group(1)):
             out.append({"speaker": m.group(1).strip().strip("*_ "),
-                        "text": m.group(2).strip().strip(_QUOTES).strip()})
+                        "text": named[m.start(2):].strip().strip(_QUOTES).strip()})
         else:
             out.append({"speaker": "", "text": ln.strip(_QUOTES).strip()})
     return out

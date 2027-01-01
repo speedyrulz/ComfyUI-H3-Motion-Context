@@ -293,7 +293,7 @@ def lora_sha256(name, folder=None):
     # subfolder of the loras folder still counts as inside it.
     real = os.path.abspath(path)
     roots = [os.path.abspath(d) for d in folder_paths.get_folder_paths("loras")]
-    if not any(real.startswith(r + os.sep) for r in roots):
+    if not any(real.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
         return None
     st = os.stat(path)
     stamp = [st.st_size, int(st.st_mtime)]
@@ -500,6 +500,8 @@ def register_nexus_routes():
             return _bad(str(e.args[0]), 404)
         except ValueError as e:
             return _bad(str(e))
+        except OSError as e:
+            return _bad("Could not save the presets: %s" % e, 500)
         return web.json_response({"ok": True, "preset": entry})
 
     @routes.post(PREFIX + "/presets/delete")
@@ -508,7 +510,10 @@ def register_nexus_routes():
         data = await _body(request)
         if data is None:
             return _bad("Bad request body.")
-        n = store.delete_preset(user_dir(), data.get("id"))
+        try:
+            n = store.delete_preset(user_dir(), data.get("id"))
+        except OSError as e:
+            return _bad("Could not save the presets: %s" % e, 500)
         return web.json_response({"ok": True, "removed": n})
 
     @routes.post(PREFIX + "/presets/reorder")
@@ -517,7 +522,10 @@ def register_nexus_routes():
         data = await _body(request)
         if data is None:
             return _bad("Bad request body.")
-        ids = store.reorder_presets(user_dir(), data.get("ids") or [])
+        try:
+            ids = store.reorder_presets(user_dir(), data.get("ids") or [])
+        except OSError as e:
+            return _bad("Could not save the presets: %s" % e, 500)
         return web.json_response({"ok": True, "ids": ids})
 
     @routes.get(PREFIX + "/prefs")

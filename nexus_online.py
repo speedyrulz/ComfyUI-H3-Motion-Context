@@ -158,6 +158,16 @@ def _body(sid, system, user, images, labels, model, how):
     return body
 
 
+def _left_over(text):
+    """The room for an answer a "context length" refusal leaves, from its
+    limit and the length of the question, or None when it doesn't say both."""
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", text)
+    limit = re.search(r"context length (?:is |of |\(|= ?)?(?:only )?(\d+)", text)
+    used = re.search(r"(\d+) (?:tokens )?(?:in the messages|(?:of|from) (?:the )?(?:text )?input|"
+                     r"(?:input|prompt) tokens)", text)
+    return int(limit.group(1)) - int(used.group(1)) if limit and used else None
+
+
 def _change(how, said):
     """`how` changed the way a refusal asks for, or None when it is about
     something else."""
@@ -172,6 +182,11 @@ def _change(how, said):
         other = "max_completion_tokens" if how["length"] == "max_tokens" else "max_tokens"
         if other in text and not how["swapped"] and "instead" in text:
             return dict(how, length=other, swapped=True)
+        if "context length" in text:
+            # the question and the answer share it: what the question leaves
+            room = _left_over(text)
+            if room is not None:
+                return dict(how, room=room) if LEAST <= room < how["room"] else None
         # "at most 8192": the largest number named that is below what was asked
         fits = [n for n in (int(x.replace(",", "")) for x in re.findall(r"\d[\d,]*\d", text))
                 if LEAST <= n < how["room"]]
@@ -450,7 +465,8 @@ def chat(sid, url, system, user, images=(), labels=None, max_tokens=4096, model=
                 changes += 1
                 log.info("[Nexus] %s doesn't take a setting for %s, asking again without it: %s",
                          name, model, no.said[:200])
-                if new["room"] < how["room"]:
+                # what a long question left says nothing of the next one
+                if new["room"] < how["room"] and "context length" not in no.said.lower():
                     new["most"] = new["room"]
                 how = new
                 continue
@@ -537,6 +553,8 @@ def models(sid, url, api_key=""):
         raise RuntimeError("%s sent a list Nexus could not read." % name) from None
     except (urllib.error.URLError, OSError) as e:
         raise RuntimeError("Could not reach %s (%s)." % (name, e)) from None
+    except http.client.HTTPException:
+        raise RuntimeError("%s sent a list Nexus could not read." % name) from None
     rows = data.get("data") if isinstance(data, dict) else data
     out = {}
     for row in rows if isinstance(rows, list) else ():

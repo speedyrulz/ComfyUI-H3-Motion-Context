@@ -161,10 +161,33 @@ def check_sigmas(s):
         raise ValueError("[Nexus] " + s["sigma_problem"])
 
 
+def check_length(s):
+    """Stop before any work when the clip is too short for what it holds or
+    drops. Motion Context and Trim say so too, but only once the models are
+    loaded or the clip is sampled."""
+    drop = reg.GEIRU_FRAMES if s["geiru"] else 0
+    if s["clip"] > 1:
+        need = 2 * (s["hold"] + drop) + 1   # held sound: under half the clip
+    elif s["song"]:
+        return          # the track's last clip keeps what Geiru drop cuts
+    else:
+        need = drop + 1
+    if s["frames"] < need:
+        raise ValueError(
+            "[Nexus] Clip %d is too short: %d frames is not enough with %s. "
+            "Make it %d frames or longer."
+            % (s["clip"], s["frames"], "Geiru drop on" if s["clip"] == 1
+               else "a hold of %d%s" % (s["hold"], " and Geiru drop on"
+                                        if drop else ""),
+               reg.snap_frames(need)))
+
+
 def check_sampling(s):
     """Stop before any work when this ComfyUI lacks the sampler or the
-    scheduler, or the custom sigmas list can't be used."""
+    scheduler, the custom sigmas list can't be used, or the clip is too
+    short."""
     check_sigmas(s)
+    check_length(s)
     problem = reg.sampling_problem(s["sampler"], None if s["sigmas"] else s["scheduler"])
     if problem:
         raise ValueError("[Nexus] " + problem)

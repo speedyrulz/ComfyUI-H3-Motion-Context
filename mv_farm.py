@@ -41,11 +41,13 @@ asking takes the answer away. It tells the others with the event `stop`.
 WHAT GOES WRONG
 
 A shot that fails is tried once more, on another GPU; then the job ends with
-its error once the shots being made are finished. A worker that does not
+its error once the shots being made are finished. So it does at once when
+the disk of this PC is full: no other GPU would help. A worker that does not
 answer, or whose shot stands still, is left out and its shot goes back.
 """
 
 import base64
+import errno
 import hashlib
 import http.client
 import json
@@ -54,6 +56,7 @@ import os
 import shutil
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,6 +69,7 @@ from . import work_dirs
 
 log = logging.getLogger("h3_motion_context")
 
+STAGING = ".nexus-"         # working folders in output/, nexus_pipeline's too
 ANY, HERE, DONE = "any", "here", "done"     # where a shot can be made
 MASTER = "This PC"
 
@@ -81,6 +85,8 @@ TIMEOUT = 20.0              # seconds one request may take
 ASK = 9.0                   # seconds the panel's list of GPUs may take
 TRIES = 3                   # times a shot may come back because of a change
 ANSWER_MAX = 64 << 20       # bytes of an answer that is not a file
+# a disk of this PC that takes nothing more, whoever makes the shot
+FULL = (errno.ENOSPC, errno.EDQUOT, errno.EROFS)
 
 # what is taken over from a worker's answer, and as what
 TAKE = {"seed": int, "steps": int, "sampler": str, "frames": int,
@@ -136,6 +142,18 @@ def plain(data, keys):
             if type(v) is kind:
                 out[k] = v[:400] if kind is str else v
     return out
+
+
+def _let_go(error):
+    """An error keeps every frame it came through, and those keep the shot's
+    tensors: empties them. The error still says where it happened."""
+    left, seen = [error], set()
+    while left:
+        e = left.pop()
+        if e is not None and id(e) not in seen:
+            seen.add(id(e))
+            traceback.clear_frames(e.__traceback__)
+            left += [e.__cause__, e.__context__]
 
 
 # ---------------------------------------------------------------------------
@@ -228,15 +246,19 @@ class Client:
                     code, "it answered with error %d" % code)
 
     def call(self, path, data=None, timeout=None, **query):
-        """once(), tried again until the worker counts as lost."""
-        since = time.monotonic()
+        """once(), tried again until the worker counts as lost. The time
+        counts from the first failure: one lost upload alone can take longer
+        than that."""
+        since = None
         while True:
             if self.stop.is_set():
                 raise Stopped()
             try:
                 return self.once(path, data, timeout, **query)
             except NoAnswer:
-                if time.monotonic() - since >= self.patience:
+                now = time.monotonic()
+                since = now if since is None else since
+                if now - since >= self.patience:
                     raise Lost("it does not answer any more") from None
             self.stop.wait(POLL)
 
@@ -681,6 +703,7 @@ class _Shot:
     def __init__(self, row):
         self.row, self.state = row, "waiting"   # running, done, skipped
         self.where = None
+        self.goes_on = False    # the shot before it is there to go on from
         self.failed = []        # the GPUs it failed on, and
         self.why = None         # the last error
         self.first = False      # the user wants it again now
@@ -724,6 +747,8 @@ class Farm:
     def run(self):
         from . import mv_render as R
         R._stop_check()
+        R._aside("clear out old working folders", lambda: work_dirs.sweep(
+            view.output_dir(), STAGING))
         self._gather()
         try:
             while True:
@@ -937,11 +962,16 @@ class Farm:
             left.append(s)
             if len(left) > 1 or s.state != "waiting":
                 continue
-            if any(o.state == "skipped" for o in self.shots) \
-                    and self.job.blocked(s.row):
-                s.state = "skipped"
-                left.pop()
-                continue
+            # Only a skip in its own run can stop it. Asked once: it reads
+            # the whole project, and the shots before this one are settled.
+            if not s.goes_on:
+                if any(o.state == "skipped" and o.row["chain"]
+                       == s.row["chain"] for o in self.shots) \
+                        and self.job.blocked(s.row):
+                    s.state = "skipped"
+                    left.pop()
+                    continue
+                s.goes_on = True
             if s.where is None:
                 s.where = self._where(s) if self._shared() else HERE
                 if s.where == DONE:
@@ -1058,7 +1088,7 @@ class Farm:
 
     def _back(self, this):
         """Nobody's fault: the shot is handed out again."""
-        this.shot.where = None
+        this.shot.where, this.shot.goes_on = None, False
         self._end(this, "waiting")
 
     def _fail(self, this, error):
@@ -1066,13 +1096,16 @@ class Farm:
         if self.error is None:
             self.error = (this.shot, error)
 
-    def _strike(self, this, error, text):
+    def _strike(self, this, error, text, ours=False):
+        """ours: it was this PC's own trouble, which says nothing about the
+        GPU."""
         shot, gpu = this.shot, this.gpu
+        _let_go(error)          # it is kept until the job is over
         log.warning("[Music Video] %s failed on %s: %s",
                     self.job.label(shot.row), gpu.name, text)
         shot.failed.append(gpu)
         shot.why = error
-        gpu.strikes += 1
+        gpu.strikes += not ours
         if gpu.strikes >= 2 and gpu is not self.master:
             self._leave_out(gpu, "two shots in a row failed there: %s"
                             % text[:300])
@@ -1195,7 +1228,7 @@ class Farm:
                 root = view.output_dir()
                 os.makedirs(root, exist_ok=True)
                 # outside Nexus/, where no chain can see it
-                staging = work_dirs.make(root, ".nexus-")
+                staging = work_dirs.make(root, STAGING)
                 parcel = self.job.pack(this.shot.row, self.lock, staging)
                 parcel.use(gpu)
                 files = parcel.seal()
@@ -1250,6 +1283,19 @@ class Farm:
             with self.lock:
                 self._leave_out(gpu, str(e))
                 self._back(this)
+        except OSError as e:
+            # Client turns the network's errors into its own, so this is a
+            # file here. Another program may hold it for a moment, but a full
+            # disk is as full for the next GPU.
+            error = RuntimeError(
+                "[Music Video] %s was sent to %s, but this PC could not read "
+                "or save its files: %s" % (self.job.label(this.shot.row),
+                                           gpu.name, e))
+            with self.lock:
+                if e.errno in FULL:
+                    self._fail(this, error)
+                else:
+                    self._strike(this, error, str(error), ours=True)
         except Exception as e:
             text = str(e) or type(e).__name__
             with self.lock:

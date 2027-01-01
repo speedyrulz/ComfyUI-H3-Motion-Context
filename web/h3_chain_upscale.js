@@ -112,6 +112,7 @@ const CSS = `
 .h3cu-hide{display:none!important;}
 .h3cu-off{opacity:.42;}
 .h3cu-off button,.h3cu-off select,.h3cu-off input,.h3cu-off .h3cu-drag{pointer-events:none;}
+.h3cu [role=button]:focus-visible{outline:2px solid #c5d4ee;outline-offset:2px;border-radius:2px;}
 .h3cu-adv{opacity:.8;cursor:pointer;user-select:none;font-size:11px;}
 .h3cu-err{color:#e0a08f;opacity:1;}
 .h3cu-warn{color:#e3c27a;opacity:1;}
@@ -874,7 +875,10 @@ function segmented(node, name, labels) {
   });
   node._h3cu.paints.push(() => {
     const now = value(node, name);
-    for (const [v, b] of buttons) b.classList.toggle("on", v === now);
+    for (const [v, b] of buttons) {
+      b.classList.toggle("on", v === now);
+      b.setAttribute("aria-pressed", String(v === now));
+    }
   });
   return box;
 }
@@ -889,6 +893,7 @@ function toggle(node, name, labels = ["on", "off"]) {
   node._h3cu.paints.push(() => {
     const on = !!value(node, name);
     b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
     b.textContent = on ? labels[0] : labels[1];
   });
   return b;
@@ -920,10 +925,11 @@ function numberBox(node, name) {
   if (o.max != null) input.max = o.max;
   input.step = NUMBER_STEP[name] ?? 1;
   input.onchange = () => {
-    let v = Number(input.value);
+    let v = input.value === "" ? NaN : Number(input.value);     // Number("") is 0
     if (!Number.isFinite(v)) v = value(node, name);
     if (o.min != null) v = Math.max(o.min, v);
     if (o.max != null) v = Math.min(o.max, v);
+    input.value = v;          // what is used, also while the box has the focus
     setValue(node, name, v);
     changed(node);
   };
@@ -956,8 +962,25 @@ function row(label, ...controls) {
   const r = el("div", "h3cu-row");
   const l = el("label", null, label);
   if (controls[0]?.title) l.title = controls[0].title;
+  for (const c of controls) {
+    c.setAttribute("aria-label", label);
+    if (c.tagName === "DIV") c.setAttribute("role", "group");
+  }
   r.append(l, ...controls);
   return r;
+}
+
+// a title that is clicked to open or fold something, for the keyboard too
+function foldable(title) {
+  title.tabIndex = 0;
+  title.setAttribute("role", "button");
+  title.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    e.stopPropagation();
+    title.click();
+  });
+  return title;
 }
 
 // A settings card. Its header shows the title, a one line summary of what
@@ -968,9 +991,14 @@ function section(node, key, title, switchName, summary) {
   const head = el("div", "h3cu-head");
   const caret = el("span", "c");
   const sum = el("span", "s");
-  head.append(caret, el("span", "t", title), sum);
+  const name = foldable(el("span", "t", title));
+  head.append(caret, name, sum);
   const body = el("div", "h3cu-body");
-  if (switchName) head.append(toggle(node, switchName));
+  if (switchName) {
+    const onOff = toggle(node, switchName);
+    onOff.setAttribute("aria-label", title);
+    head.append(onOff);
+  }
   sec.append(head, body);
   head.onclick = () => {
     const folded = node.properties.h3cu_folded ||= {};
@@ -983,6 +1011,7 @@ function section(node, key, title, switchName, summary) {
     const off = switchName ? value(node, switchName) === false : false;
     body.classList.toggle("hide", shut);
     body.classList.toggle("h3cu-off", off);
+    name.setAttribute("aria-expanded", String(!shut));
     caret.textContent = shut ? "▸" : "▾";
     const text = summary ? summary(node) : "";
     sum.textContent = text;
@@ -997,7 +1026,7 @@ function isFolded(node, key) {
 }
 
 function advanced(node, body, ...rows) {
-  const flip = el("div", "h3cu-adv");
+  const flip = foldable(el("div", "h3cu-adv"));
   const box = el("div", "h3cu-body");
   box.style.padding = "0";
   box.append(...rows);
@@ -1010,6 +1039,7 @@ function advanced(node, body, ...rows) {
   node._h3cu.paints.push(() => {
     const shut = node.properties?.h3cu_folded?.advanced !== false;
     box.classList.toggle("hide", shut);
+    flip.setAttribute("aria-expanded", String(!shut));
     flip.textContent = shut ? "▸ Advanced" : "▾ Advanced";
   });
   body.append(flip, box);
@@ -2469,6 +2499,7 @@ function buildPlayer(node) {
   const tSeek = el("input", "seek");
   tSeek.type = "range"; tSeek.min = "0"; tSeek.max = "1000"; tSeek.step = "1";
   tSeek.value = "0";
+  tSeek.setAttribute("aria-label", "Position in the video");
   tSeek.title = "Drag to move through the video. The marks are the joins: click one to watch it.";
   ui.marks = el("div", "h3cu-marks h3cu-hide");
   seekBox.append(tSeek, ui.marks);
@@ -2476,6 +2507,7 @@ function buildPlayer(node) {
   const tMute = el("button");
   const tVol = el("input", "vol");
   tVol.type = "range"; tVol.min = "0"; tVol.max = "1"; tVol.step = "0.05";
+  tVol.setAttribute("aria-label", "Volume");
   tVol.title = "Volume.";
   ui.transport = { row: tRow, play: tPlay, seek: tSeek, time: tTime,
                    mute: tMute, vol: tVol, seeking: false };
@@ -2668,6 +2700,7 @@ function build(node) {
 
   // chain picker, with the output size beside it
   ui.chainSel = tip(el("select"), "chain_folder");
+  ui.chainSel.setAttribute("aria-label", "Chain folder");
   ui.chainSel.style.flex = "1";
   ui.chainSel.onfocus = () => loadChains(node);
   ui.chainSel.onchange = () => {

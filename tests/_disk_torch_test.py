@@ -213,6 +213,97 @@ def test_tiled_upscale_is_seamless_on_a_fake_model():
         assert worst < 0.08, "seam error %.4f" % worst
 
 
+def out_of_memory_errors():
+    yield torch.cuda.OutOfMemoryError("CUDA out of memory")
+    if hasattr(torch, "AcceleratorError") and hasattr(nodes.mm, "is_oom"):
+        yield torch.AcceleratorError("CUDA error: out of memory")
+
+
+def test_upscale_retries_smaller_on_every_out_of_memory_error():
+    video = make_latent()
+    for error in (*out_of_memory_errors(), RuntimeError("a real bug")):
+        tried = []
+
+        def model(x, scale, target_size):
+            tried.append(x.shape[-1])
+            if x.shape[-1] > 20:
+                raise error
+            return F.interpolate(x, size=target_size)
+
+        module = SimpleNamespace(
+            load_upscale_model=lambda *a: model,
+            unload_upscale_model=lambda *a: None,
+            _make_norm_tensors=lambda device, dtype: (
+                torch.zeros(1, dtype=dtype), torch.ones(1, dtype=dtype)))
+        with patch.object(nodes, "_upscaler_module", lambda: module), \
+                patch.object(nodes.mm, "get_torch_device",
+                             lambda: torch.device("cpu")), \
+                patch.object(nodes.mm, "get_free_memory",
+                             lambda device: 8 << 30), \
+                patch.object(nodes.mm, "soft_empty_cache", lambda: None), \
+                patch.object(pkg, "vram", SimpleNamespace(
+                    keeping=lambda: False,
+                    free_vram_keep_ram=lambda: None), create=True):
+            try:
+                out = nodes.upscale_video(video, "u", 2.0)
+            except RuntimeError as got:
+                assert got is error and "a real bug" in str(got), \
+                    "not retried: %r" % got
+                assert len(tried) == 1, "another error is not retried"
+            else:
+                assert out.shape == (1, 24, 37, 48, 80) and tried[0] > 20
+
+
+def test_sol_vae_out_of_memory_names_the_other_vae():
+    for error in out_of_memory_errors():
+        model = FakeSolVAE()
+
+        def fail(z):
+            raise error
+        model.post_quant_conv = fail
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                run_disk(model, make_latent(), folder, 0)
+            except RuntimeError as got:
+                assert "Load the standard H3 video VAE" in str(got), got
+            else:
+                raise AssertionError("no error")
+
+
+def test_saving_frames_a_few_at_a_time():
+    """Only a few frames are turned into pictures at once, and the decoder's
+    own frames stay as they are: it blends them into the next part."""
+    model = FakeVAE()
+    held = []
+
+    def finalize(x):
+        held.append(int(x.shape[2]))
+        return x            # the decoder's own memory
+    model._finalize_pixels = finalize
+    torch.manual_seed(2)
+    part = torch.rand(1, 3, 17, 32, 64) * 1.2 - 0.1
+    part[0, 0, 6, 3, 5] = float("nan")
+    part[0, 1, 9, 3, 5] = float("inf")
+    before = part.clone()
+    want = torch.nan_to_num(part, nan=0.0, posinf=1.0, neginf=0.0)
+    want = want.mul(255).add(0.5).clamp(0, 255).to(torch.uint8)
+    want = want[0].permute(1, 2, 3, 0).numpy()
+    for skip, total in ((0, 117), (106, 117), (100, 112), (117, 117)):
+        with tempfile.TemporaryDirectory() as folder, \
+                nodes.concurrent.futures.ThreadPoolExecutor(2) as pool:
+            count = min(17, total - 100)
+            assert nodes._save_frames(pool, model, part, 100, total, skip,
+                                      folder, 22) == count
+            first = max(skip, 100)
+            assert sorted(os.listdir(folder)) == [
+                "%08d.png" % (i - 22) for i in range(first, 100 + count)]
+            for i in range(first, 100 + count):
+                assert np.array_equal(np.asarray(Image.open(
+                    nodes._frame_path(folder, i - 22))), want[i - 100]), i
+    assert torch.equal(torch.nan_to_num(part), torch.nan_to_num(before))
+    assert max(held) <= 4, "%d frames copied at once" % max(held)
+
+
 def test_node_ids():
     assert set(nodes.NODE_CLASS_MAPPINGS) == {"MiniMaxH3DiskDecode"}
 

@@ -4,7 +4,8 @@ Fakes ComfyUI's modules and tensor ops (numpy-backed) and drives the node
 exactly as a graph would: a 124-frame clip at 480x864 held from the
 previous clip's latent. Checks the held picture and sound bit for bit,
 the noise masks, the Geiru drop and its sound release, the voice
-reference, the keyframes it keeps and drops, Trim, and Save/Load.
+reference, the keyframes it keeps and drops, Trim, Save/Load and what
+ComfyUI's cache is told about them, and the Seam Probe.
 """
 
 import sys
@@ -377,6 +378,53 @@ def main():
     else:
         raise AssertionError("mismatched latent did not refuse")
 
+    # a plain video latent has no sound. A plain tensor can unbind too, but
+    # along its batch, which is not a picture and a sound
+    class Plain(T):
+        is_nested = False
+
+        def unbind(self):
+            return [T(x) for x in self.a]
+    for batch in (1, 2):
+        plain = {"samples": Plain(np.zeros((batch, 16, latent_t, h, w),
+                                           dtype=np.float32))}
+        for what, call in (
+                ("latent", lambda: node.apply(
+                    [["c", {}]], plain, "22", context_latent=prev)),
+                ("context_latent", lambda: node.apply(
+                    [["c", {}]], target, "22", context_latent=plain)),
+                ("Save Latent", lambda:
+                    nodes.MiniMaxH3MotionContextSaveLatent().save(
+                        plain, "plain/clip", clip_index=1))):
+            try:
+                call()
+            except ValueError as e:
+                assert "expected a MiniMax H3 AV latent" in str(e), \
+                    (what, batch, str(e))
+            else:
+                raise AssertionError("%s took a latent without sound" % what)
+    print("video-only latent: refused by name, never split along its batch")
+
+    # a batch of another size than the previous clip's: its first clip is
+    # held, picture and sound. Batches of the same size keep their own.
+    def batch_of(values):
+        n = len(values)
+        fill = np.array(values, dtype=np.float32)
+        return {"samples": Nested([
+            T(np.ones((n, 16, latent_t, 2, 2), dtype=np.float32)
+              * fill[:, None, None, None, None]),
+            T(np.ones((n, 32, 2, audio_t), dtype=np.float32)
+              * fill[:, None, None, None])])}
+    for before, now, want in (((3, 4), (0,), [3]), ((3,), (0, 0), [3, 3]),
+                              ((3, 4, 5), (0, 0), [3, 3]),
+                              ((3, 4), (0, 0), [3, 4])):
+        _, _, got, _ = node.apply([["c", {}]], batch_of(now), "22",
+                                  context_latent=batch_of(before))
+        v, a = streams(got)
+        assert [float(x) for x in v[:, 0, 0, 0, 0]] == want, (before, now)
+        assert (a[..., 0] == 3).all(), (before, now)
+    print("batches: a previous clip made as a batch of 2 holds its first")
+
     # nothing wired: first clip of a chain. Pass the conditioning
     # through and report trim_frames 0 so Trim is a no-op.
     cond = [["c", {"untouched": True}]]
@@ -503,6 +551,18 @@ def main():
     assert loader.IS_CHANGED("h3_context", clip_index=0) == "disabled"
     empty = loader.load("h3_context", clip_index=0)[0]
     assert empty is None
+    # a wired input is None when ComfyUI asks, so the file is not known:
+    # never another chain's file from the default folder, never an error.
+    # Index 0 still reads no file whatever the path is.
+    for wired in ({"latent_path": None, "clip_index": 1},
+                  {"latent_path": "h3_context", "clip_index": None},
+                  {"latent_path": "h3_context", "clip_index": 1,
+                   "folder": None}):
+        _save(prev, "h3_context/clip", clip_index=1)
+        key = loader.IS_CHANGED(**wired)
+        assert key != key, (wired, key)
+    assert loader.IS_CHANGED(None, clip_index=0) == "disabled"
+    os.remove(os.path.join(outdir, "h3_context", "clip_00001.safetensors"))
     print("save/load roundtrip: file loaded and held, "
           "index 0 is first-clip/no-context")
 
@@ -583,8 +643,22 @@ def main():
                     pass
                 else:
                     raise AssertionError("Chain ignored failed " + operation)
+        # Save's answer for ComfyUI's cache: the same until slots are gone,
+        # so only then does an unchanged graph write its file again
+        def saved_as(prefix=os.path.relpath(td, outdir) + "/clip"):
+            return saver.IS_CHANGED(latent=None, filename_prefix=prefix,
+                                    clip_index=1, graph=None, unique_id="9")
+        before, others = saved_as(), [saved_as("b/clip"), saved_as(None)]
+        _save(prevA, "h3_context/clip", clip_index=2)
+        assert saved_as() == before
         n = nodes._clear_clip_slots(td)
         assert n == 2, n
+        after = saved_as()
+        assert after != before and after == saved_as()
+        # another chain's clips stay as they are: written again, they would
+        # put its finished upscales out of date
+        assert [saved_as("b/clip"), saved_as(None)] == others
+        assert nodes._clear_clip_slots(td) == 0 and saved_as() == after
         assert not nodes._clip_slot_exists(td, 1)
         assert os.path.exists(os.path.join(td, "keep_me.txt"))
         assert os.path.exists(os.path.join(td, "hero_take.safetensors"))
@@ -717,6 +791,56 @@ def main():
     nodes._write_safetensors = real_write
     print("record: Save Latent stores the conditioning and the LoRAs, "
           "notes LoRAs it cannot read, and refuses what it cannot store")
+
+    # the Seam Probe, on a clip that carries the previous one on exactly
+    # from where Motion Context holds it: 17 frames before its real end with
+    # Geiru drop on
+    sr = 32000
+    noise = np.random.default_rng(0).standard_normal(sr * 12)
+    song = np.convolve(noise, np.ones(8) / 8, "same")
+
+    class AudioVAE:
+        audio_sample_rate = sr
+
+        def decode(self, audio):
+            n = int(audio.shape[-1]) * sr // 40
+            return song[None, None, :n]
+    probe = probe_node.MiniMaxH3MotionContextSeamProbe()
+
+    def report(ends_at, **kw):
+        first = round((ends_at - 22) / 24 * sr)
+        b = {"waveform": song[None, None, first:first + 5 * sr],
+             "sample_rate": sr}
+        got = probe.probe(b, 22, clip_a_latent=prev, audio_vae=AudioVAE(),
+                          **kw)["result"]
+        assert got[0] is b, "the sound passes through"
+        return got[1]
+    for said in (report(124), report(124, geiru_drop=0),
+                 report(107, geiru_drop=17)):
+        assert "clean continuation" in said, said
+        assert "broadband   0.0" in said, said
+    assert "clip A: 107 frames" in report(107, geiru_drop=17)
+    off = report(107)
+    assert "not being continued" in off, off
+    # what it says to check has to be there to be checked
+    assert "context_audio" not in off and "context_latent" in off, off
+    # loud and then quiet beats: the volume matches, the bed does not
+    t = np.arange(sr // 2) // (sr // 20) % 2
+    beat = np.where(t == 0, 1.0, 0.0)
+    said = "\n".join(probe._level(beat + 0.3 * (t == 1), beat, sr, 0))
+    assert "the bed underneath restarts" in said, said
+    assert "audio into Motion Context" not in said, said
+    spec = probe_node.MiniMaxH3MotionContextSeamProbe.INPUT_TYPES()
+    assert list(spec["optional"])[-1] == "geiru_drop"
+    assert spec["optional"]["geiru_drop"][1]["forceInput"] is True
+    short = {"samples": [prev["samples"].parts[0][:, :, :5],
+                         prev["samples"].parts[1][..., :28]]}
+    got = probe.probe({"waveform": song[None, None], "sample_rate": sr}, 22,
+                      clip_a_latent=short, audio_vae=AudioVAE(),
+                      geiru_drop=17)["result"][1]
+    assert "too short for a Geiru drop" in got, got
+    print("seam probe: a clean continuation reads as one with Geiru drop on "
+          "and off")
 
     print("smoke test passed")
 

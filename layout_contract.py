@@ -72,9 +72,6 @@ def _check():
     text_len, latent_t, lh, lw, audio_t = 7, 7, 22, 38, 16
     fr = mm.FRAME_RESCALE
 
-    if hasattr(mm.PackedLayout.__init__, "__wrapped__"):
-        pass  # reported by ensure(); the checks below decide either way
-
     def build(keyframes=None, refs=None):
         return mm.PackedLayout(text_len, latent_t, lh, lw, audio_t,
                                keyframes=keyframes, refs=refs)

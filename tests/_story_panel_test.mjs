@@ -20,7 +20,7 @@ async function test() {
   const check = (ok, msg) => { if (!ok) throw Error(msg); };
   const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   const calls = [];
-  let refuse = 0;
+  let refuse = 0, offline = "", broken = 0;
   const VIEW = {
     chain: "h3_context/clip", kind: "chain", plan: "TITLE: Booth\nCHARACTERS:\n- Natalie", planned: 0,
     beats: [{ n: 1, text: "She sits.", locked: false }, { n: 2, text: "She tells him.", locked: true }],
@@ -37,6 +37,8 @@ async function test() {
     const body = opts.body && typeof opts.body === "string" ? JSON.parse(opts.body) : {};
     calls.push({ path, body });
     let result = {};
+    if (offline && path.endsWith(offline)) throw new TypeError("Failed to fetch");
+    if (broken && path.endsWith("/story/edit")) return { ok: false, status: broken, json: async () => ({ error: "no" }) };
     if (refuse && path.endsWith("/story/edit")) { refuse--; return { ok: false, status: 409, json: async () => ({ error: "busy" }) }; }
     if (path.endsWith("/story/state")) result = stateView;
     else if (path.endsWith("/story/describe")) result = { ...stateView, started: true };
@@ -632,6 +634,61 @@ async function test() {
   check(calls.filter((c) => c.path.endsWith("/story/state")).length === before + 1
         && root.querySelectorAll(".st-clip").length === 2, "reloaded after the run");
   stateView = VIEW;
+  // an edit ComfyUI couldn't be reached for stays in its box until it's saved
+  const press = async (act) => { root.querySelector(`[data-act="${act}"]`).click(); await tick(80); };
+  const promptBox = () => root.querySelector('[data-prompt="1"]');
+  const edited = () => calls.filter((c) => c.path.endsWith("/story/edit"));
+  const write = async (text) => { promptBox().value = text; promptBox().dispatchEvent(new Event("change")); await tick(60); };
+  await press("refresh");
+  offline = "/story/edit";
+  await write("typed for ten minutes");
+  check(st().includes("Not saved: Failed to fetch") && st().includes("kept"), st());
+  await press("refresh");
+  check(promptBox().value === "typed for ten minutes", "Refresh keeps it");
+  const wrote = () => calls.filter((c) => c.path.endsWith("/story/write")).length, hadWritten = wrote();
+  await press("write");
+  check(wrote() === hadWritten && st().includes("Not saved"), "nothing is written from the old prompt");
+  // another story is on screen: it's neither shown nor saved there
+  stateView = { ...VIEW, chain: "h3_context/other" };
+  offline = "";
+  const sent = edited().length;
+  await press("refresh");
+  check(promptBox().value === VIEW.clips[0].prompt && edited().length === sent, "an edit stays with its own story");
+  stateView = VIEW;
+  api.dispatchEvent(new CustomEvent("reconnected"));
+  await tick(600);
+  check(edited().length === sent + 1 && edited().at(-1).body.text === "typed for ten minutes", "saved once ComfyUI is back");
+  await press("refresh");
+  check(edited().length === sent + 1, "once only");
+  // one the server refuses is let go, as before
+  broken = 400;
+  await write("refused");
+  check(st() === "Not saved: no", st());
+  broken = 0;
+  await press("refresh");
+  check(promptBox().value === VIEW.clips[0].prompt, "the old prompt is back after a refusal");
+  // going back to the old words takes a waiting edit back too
+  offline = "/story/edit";
+  await write("a mistake");
+  await write(VIEW.clips[0].prompt);
+  offline = "";
+  await press("refresh");
+  check(edited().at(-1).body.text === VIEW.clips[0].prompt, "the last words are the ones saved");
+  // every field has a name
+  const nameless = [...root.querySelectorAll("input,select,textarea")].filter((f) => !f.labels?.length && !f.getAttribute("aria-label"));
+  check(!nameless.length, `fields without a name: ${nameless.map((f) => f.outerHTML.slice(0, 80))}`);
+  // the LLM setup can't be read: said, and read again with Refresh
+  offline = "/nexus/llm";
+  const third = Object.assign(new nodeType(), { ...node, id: 14, widgets: [], onRemoved: undefined });
+  nodeType.prototype.onNodeCreated.call(third);
+  await tick(100);
+  const llm = third.w.el.querySelector("[data-llm]");
+  check(llm.textContent.includes("Could not read the LLM setup: Failed to fetch") && !llm.textContent.includes("Loading"), llm.textContent);
+  offline = "";
+  third.w.el.querySelector('[data-act="refresh"]').click();
+  await tick(100);
+  check(llm.querySelector('[data-l="model"]'), "read again with Refresh");
+  third.onRemoved();
   // restore from a saved workflow
   node.w.setValue(JSON.stringify({ version: 1, story: { idea: "saved idea", clips: 4 } }));
   await tick(150);

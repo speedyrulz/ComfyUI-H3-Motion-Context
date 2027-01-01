@@ -122,9 +122,10 @@ def resolve(rel, dirs=None):
     if not rel:
         return None
     for d in (llm_dirs() if dirs is None else dirs):
-        root = os.path.realpath(d)
-        p = os.path.realpath(os.path.join(root, rel))
-        if p != root and p.startswith(root + os.sep) and os.path.isfile(p):
+        # links aren't followed: one put there to a model on another drive is fine
+        root = os.path.abspath(d)
+        p = os.path.abspath(os.path.join(root, rel))
+        if p != root and p.startswith(root.rstrip(os.sep) + os.sep) and os.path.isfile(p):
             return p
     return None
 
@@ -167,7 +168,7 @@ def server_problem(path):
                 "(llama-server.exe on Windows).")
     real = os.path.realpath(path)
     for d in _upload_dirs():
-        if real == d or real.startswith(d + os.sep):
+        if real == d or real.startswith(d.rstrip(os.sep) + os.sep):
             return ("Nexus does not run programs from ComfyUI's input, "
                     "output, temp or user folders.")
     return None
@@ -375,8 +376,21 @@ class _Stay(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _near(host):
+    """Whether a request goes to this computer or the local network: an
+    address there, or a name without a dot or ending in .local."""
+    name = (urllib.parse.urlsplit("//" + host).hostname or "").rstrip(".")
+    try:
+        return not ipaddress.ip_address(name).is_global
+    except ValueError:
+        return "." not in name or name.endswith((".local", ".localhost"))
+
+
 def _open(req, timeout):
-    return urllib.request.build_opener(_HttpHandler, _HttpsHandler, _Stay).open(
+    """A proxy set for the internet isn't asked for what is near: it can't
+    reach this computer's own server, and would read the prompt and the key."""
+    direct = [urllib.request.ProxyHandler({})] if _near(req.host) else []
+    return urllib.request.build_opener(_HttpHandler, _HttpsHandler, _Stay, *direct).open(
         req, timeout=timeout)
 
 
@@ -790,14 +804,18 @@ def start(exe, model, mmproj="", ctx=CTX_DEFAULT, gpu_layers="auto",
             if status == 200:
                 log.info("[Nexus] LLM ready in %.1fs", time.time() - t0)
                 return run.url
-        except (urllib.error.URLError, OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             pass
         if time.time() - t0 > timeout:
             stop()
             raise RuntimeError("The LLM took longer than %d seconds to "
                                "load and was stopped." % int(timeout))
         if on_wait:
-            on_wait(time.time() - t0)
+            try:
+                on_wait(time.time() - t0)
+            except BaseException:       # stopped: half loaded, it only refuses the next request
+                stop()
+                raise
         time.sleep(0.5)
 
 
@@ -823,7 +841,7 @@ def basalt(cfg):
         status, body = _get(_own_url(cfg).rstrip("/") + "/health", timeout=1.5,
                             api_key=cfg.get("api_key", ""))
         told = json.loads(body.decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     return told if isinstance(told, dict) and told.get("service") == "basalt" else None
 
@@ -860,7 +878,7 @@ def free_own_server(cfg, wait=UNLOAD_WAIT):
                 continue
             problem = {409: "it is busy with a request", 401: "it did not accept the API key",
                        404: "its controls are on another port (--web-port)"}.get(e.code, "error %s" % e.code)
-        except (urllib.error.URLError, OSError, ValueError, AttributeError) as e:
+        except (OSError, ValueError, AttributeError, http.client.HTTPException) as e:
             problem = e
         log.warning("[Nexus] Basalt kept its model loaded: %s. The render has less memory.", problem)
         return False
@@ -979,7 +997,9 @@ def image_part(png_bytes, mime="image/png"):
 
 def clean_reply(text):
     """The model's answer without thinking blocks or a wrapping code fence."""
-    text = _THINK.sub("", text or "")
+    # an emoji can come in two halves, which can't be saved until they are joined
+    text = (text or "").encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    text = _THINK.sub("", text)
     if "</think>" in text.lower():      # an opening tag the template ate
         text = re.split(r"</think>", text, flags=re.I)[-1]
     text = text.strip()
@@ -1015,7 +1035,7 @@ def is_ollama(url, api_key=""):
             _OLLAMA[url] = isinstance(told, dict) and set(told) == {"version"}
         except (urllib.error.HTTPError, ValueError):
             _OLLAMA[url] = False
-        except (urllib.error.URLError, OSError):
+        except (OSError, http.client.HTTPException):
             return False
     return _OLLAMA[url]
 
@@ -1110,6 +1130,9 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
         raise RuntimeError("The LLM sent an answer Nexus could not read.")
     except (urllib.error.URLError, OSError) as e:
         raise RuntimeError("Could not reach the LLM at %s (%s)." % (url, e))
+    except http.client.HTTPException:   # its text is what came back, so it isn't shown
+        raise RuntimeError("What answers at %s broke off, or doesn't speak plain http. Is this "
+                           "an LLM server's address?" % url)
     if timings is not None and isinstance(data, dict) and isinstance(data.get("timings"), dict):
         timings.update(data["timings"])
     try:

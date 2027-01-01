@@ -810,6 +810,38 @@ def sweep_checks(folder):
           "mine" in listed and "_worker" not in listed, listed)
 
 
+def piece_checks(folder):
+    """A big piece comes in as many small ones. Joining them anew each time
+    would hold up the worker's own page."""
+    import asyncio
+    W, todo, got = install(os.path.join(folder, "pieces"))("mv_worker"), {}, []
+    from aiohttp import web
+    routes = types.SimpleNamespace(
+        get=lambda path: lambda f: f,
+        post=lambda path: lambda f: todo.update({path: f}))
+
+    async def off(work, *args):
+        got.append(args)
+        return len(args[3])
+    W.register(routes, "", off)
+    data = os.urandom(W.CHUNK // 64) * 64
+    left = [data[k:k + 2048] for k in range(0, len(data), 2048)][::-1]
+
+    async def read(n):
+        return left.pop() if left else b""
+    request = types.SimpleNamespace(
+        headers={}, content_length=len(data),
+        content=types.SimpleNamespace(read=read),
+        query={"hash": "a" * 64, "at": "0", "size": str(len(data))})
+    t = time.process_time()
+    out = asyncio.run(todo["/worker/blob"](request))
+    t = time.process_time() - t
+    check("the pieces of a file are put together, without copying all of it "
+          "for each", isinstance(out, web.Response) and out.status == 200
+          and got[0][:3] == ("a" * 64, 0, len(data)) and got[0][3] == data
+          and t < 0.5, "%.2f s" % t)
+
+
 def name_checks(folder):
     root = os.path.join(folder, "names")
     load = install(root)
@@ -844,6 +876,7 @@ def main():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         name_checks(folder)
         sweep_checks(folder)
+        piece_checks(folder)
         w = Worker(os.path.join(folder, "worker"))
         try:
             route_checks(w)

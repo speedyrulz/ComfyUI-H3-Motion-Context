@@ -10,6 +10,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import types
 from unittest.mock import patch
 
@@ -100,7 +101,11 @@ def track(seconds, rate=RATE):
 def write_audio(path, wave, codec, rate=RATE, fmt="fltp"):
     with av.open(path, "w") as c:
         s = c.add_stream(codec, rate=rate, layout="stereo")
-        rs = av.AudioResampler(format=s.format, layout="stereo", rate=rate)
+        if codec == "libmp3lame":
+            # the LAME in PyAV 19.2 overruns its buffer at the end
+            s.codec_context.options = {"reservoir": "0"}
+        rs = av.AudioResampler(format=s.codec_context.format,
+                               layout="stereo", rate=rate)
         f = av.AudioFrame.from_ndarray(np.ascontiguousarray(wave),
                                        format="fltp", layout="stereo")
         f.sample_rate = rate
@@ -235,6 +240,88 @@ def file_checks(S, root):
     check("End before Start means the end of the file",
           S.clean({"song": "a", "song_start": 5, "song_end": 3})["end"] is None
           and S.clean({"song": "a", "song_start": float("nan")})["start"] == 0)
+
+
+def damage_checks(S, root):
+    """One bad spot, or a download cut short, doesn't cost the whole song."""
+    inp = os.path.join(root, "input")
+    for name in ("a.mp3", "a.m4a", "a.flac"):
+        whole = S.decode(name)[0].shape[1]
+        with open(os.path.join(inp, name), "rb") as f:
+            data = bytearray(f.read())
+        mid = len(data) // 2
+        if name == "a.flac":
+            data = data[:mid]
+        else:
+            data[mid:mid + 600] = bytes(range(7, 207)) * 3
+        bad = "bad_" + name
+        with open(os.path.join(inp, bad), "wb") as f:
+            f.write(data)
+        with patch.object(S.log, "warning") as warned:
+            try:
+                got = S.decode(bad)[0].shape[1]
+            except Exception as e:
+                got = repr(e)
+        least = whole * (0.45 if name == "a.flac" else 0.95)
+        said = [c[0][0] % c[0][1:] for c in warned.call_args_list]
+        check("%s: what is not damaged still plays" % bad,
+              isinstance(got, int) and least < got < whole, (got, whole))
+        check("%s: the log names the file" % bad,
+              len(said) == 1 and bad in said[0], said)
+    with patch.object(S.log, "warning") as warned:
+        S.decode("a.mp3")
+    check("nothing is said about a good file", not warned.called)
+
+
+def two_panels_checks(S, root):
+    """The same track asked for by several panels at once."""
+    play = os.path.join(root, "temp", S.PLAY_SUB)
+    wave = track(4)
+    gate = threading.Barrier(4)
+    real, errors = os.replace, []
+
+    def replace(src, dst):
+        # every panel has written its copy before the first one is put in place
+        try:
+            gate.wait(5)
+        except threading.BrokenBarrierError:
+            pass
+        real(src, dst)
+
+    def one():
+        try:
+            S._play_copy(wave, RATE, "twice")
+        except Exception as e:
+            errors.append(repr(e))
+    with patch.object(S.os, "replace", replace):
+        threads = [threading.Thread(target=one) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    check("four panels can open the same track at once", not errors, errors)
+    made = os.path.join(play, "song_twice.wav")
+
+    def busy(src, dst):
+        with open(made, "wb") as f:       # another panel was first
+            f.write(b"first")
+        raise PermissionError(13, "in use")
+    os.remove(made)
+    with patch.object(S.os, "replace", busy):
+        err = raises(OSError, S._play_copy, wave, RATE, "twice")
+    with open(made, "rb") as f:
+        kept = f.read()
+    check("a copy already being played is used as it is",
+          err == "" and kept == b"first", err)
+
+    def refused(src, dst):
+        raise PermissionError(13, "no room here")
+    with patch.object(S.os, "replace", refused):
+        err = raises(OSError, S._play_copy, wave, RATE, "never")
+    check("a copy that can't be made is an error, and nothing is left behind",
+          "no room" in err and not [n for n in os.listdir(play)
+                                    if n.endswith(".part")],
+          (err, os.listdir(play)))
 
 
 def sync_checks(S, root):
@@ -464,6 +551,8 @@ def main(root):
     import nxsong_pkg.upscale_plan as plan
     timeline_checks(S, plan)
     file_checks(S, root)
+    damage_checks(S, root)
+    two_panels_checks(S, root)
     sync_checks(S, root)
     lock_checks(S)
     movie_checks(S, view, root)

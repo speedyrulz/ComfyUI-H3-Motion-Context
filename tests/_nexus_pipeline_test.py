@@ -7,6 +7,7 @@ the save and its record, the trim. No torch.
 """
 
 import os
+import struct
 import sys
 import tempfile
 import types
@@ -1086,12 +1087,102 @@ def refs_checks(R):
         reds = [int(round(float(f[:, :, 0].mean()) / 8)) for f in got]
         check("a 24 fps MKV (millisecond time stamps) reads every frame once, in order, into one array",
               got.dtype == np.uint8 and got.shape == (24, 16, 32, 3) and reds == list(range(24)), str(reds))
+        reference_checks(R, root)
     except ImportError:
         print("SKIP reference MKV check: PyAV or numpy missing")
     p12 = pick([k / 12.0 for k in range(60)], 40)
     check("12 fps becomes 24: no frame left out, none shown more than twice",
           len(p12) == 40 and sorted(set(p12)) == list(range(p12[-1] + 1))
           and max(p12.count(k) for k in set(p12)) == 2, str(p12[:8]))
+
+
+def reference_checks(R, root):
+    """Whole reference videos, as H3 gets them."""
+    import av
+    import numpy as np
+
+    class Frames(np.ndarray):
+        """An array with the two tensor methods decode_video uses."""
+
+        def float(self):
+            return self.astype(np.float32)
+
+        def div_(self, by):
+            self /= by
+            return self
+
+    path = os.path.join(root, "ref.mp4")
+    half = np.zeros((32, 48, 3), np.uint8)
+    half[16:, :24] = 255
+
+    def film(count):
+        with av.open(path, "w") as c:
+            s = c.add_stream("libx264", rate=24)
+            cc = s.codec_context
+            cc.width, cc.height, cc.pix_fmt = 48, 32, "yuv420p"
+            for _ in range(count):
+                c.mux(s.encode(av.VideoFrame.from_ndarray(half, format="rgb24")))
+            c.mux(s.encode(None))
+    torch = types.ModuleType("torch")
+    torch.from_numpy = lambda a: a.view(Frames)
+    fp = sys.modules["folder_paths"]
+    was, fp.get_input_directory = fp.get_input_directory, lambda: root
+    try:
+        with patch.dict(sys.modules, {"torch": torch}):
+            got = {}
+            for n in (56, 73, 107, 158, 55, 123):
+                film(n)
+                got[n] = R.decode_video("ref.mp4", 362, want_audio=False)[0].shape[0]
+            check("a reference video of a length H3 takes is used to its last frame, others to the step below",
+                  got == {56: 56, 73: 73, 107: 107, 158: 158, 55: 39, 123: 107}, str(got))
+            # a phone held upright: stored on its side, with a note to turn it
+            with open(path, "rb") as f:
+                data = bytearray(f.read())
+            at, one = data.index(b"tkhd") + 44, 1 << 16
+            data[at:at + 36] = struct.pack(">9i", 0, one, 0, -one, 0, 0, 0, 0, 1 << 30)
+            with open(path, "wb") as f:
+                f.write(data)
+            pic = R.decode_video("ref.mp4", 22, want_audio=False)[0][3]
+            h, w = pic.shape[:2]
+            lit = [float(pic[h * y // 4, w * x // 4, 0]) > 0.5 for y, x in ((1, 1), (1, 3), (3, 1), (3, 3))]
+            check("a phone's reference video reaches H3 upright",
+                  pic.shape == (48, 32, 3) and lit == [True, False, False, False], str((pic.shape, lit)))
+            fp.get_input_directory = lambda: os.path.splitdrive(root)[0] + os.sep
+            check("an input folder that is a whole drive works",
+                  R.input_path(os.path.relpath(path, fp.get_input_directory())) == os.path.realpath(path))
+    finally:
+        fp.get_input_directory = was
+
+
+def length_checks(P):
+    """A clip too short for its hold is refused before anything is loaded."""
+    def stops(**kw):
+        try:
+            P.check_sampling(P.settings(base(**kw)))
+        except ValueError as e:
+            return str(e)
+        return ""
+    got = stops(clip_index=2, frames=39, context_length=22, geiru_drop=True)
+    check("too short for the hold: says what to do", "39 frames" in got and "a hold of 22 and Geiru drop on" in got
+          and "90 frames" in got, got)
+    # Motion Context's own rule, on its audio grid: the held sound has to be
+    # under half the clip's
+    def steps(n):
+        return int(round(n * 5 / 3))
+    wrong = [(f, h, d) for f in range(5, 260, 17) for h in (5, 22, 39, 56) for d in (0, 17)
+             if bool(stops(clip_index=2, frames=f, context_length=h, geiru_drop=bool(d)))
+             != (steps(h + d) * 2 >= steps(f))]
+    check("refused exactly when Motion Context would", not wrong, str(wrong))
+    check("clip 1 needs more than Geiru drop takes", "22 frames" in stops(frames=5, geiru_drop=True)
+          and not stops(frames=22, geiru_drop=True) and not stops(frames=5)
+          and not stops(frames=5, geiru_drop=True, song="a.wav"))
+    del CALLS[:]
+    try:
+        P.make_clip(base(clip_index=2, frames=39, geiru_drop=True, seed=4242), graph={})
+        err = ""
+    except ValueError as e:
+        err = str(e)
+    check("a run that can't work loads nothing", "too short" in err and not CALLS, str((err, CALLS[:3])))
 
 
 def plan_checks(P):
@@ -1653,6 +1744,7 @@ def main(output):
     key_checks(P, M)
     adapter_checks(P)
     run_checks(P, R)
+    length_checks(P)
     publication_checks(P)
     memory_checks(P)
     between_steps_checks(P)

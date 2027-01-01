@@ -446,6 +446,19 @@ def _labels(spans, vocal, sound, energy, words):
 
 # ----------------------------------------------------------------- analyse
 
+def vocal_spans(mix, rate, stem=None, words=None):
+    """[[start, end]] of the singing: the analysis' "vocal"."""
+    duration = np.shape(mix)[-1] / float(rate) if rate else 0.0
+    vocal = []
+    if stem is not None:
+        vocal = vocal_activity(stem, rate, mix=mix)
+    if words:
+        told = [(w["start"], w["end"]) for w in words]
+        vocal = merge_spans([tuple(v) for v in vocal] + told, 0.35)
+    return [[round(float(max(0.0, s)), 3), round(float(min(duration, e)), 3)]
+            for s, e in vocal if min(duration, e) > max(0.0, s)]
+
+
 def analyse(mix, rate, stem=None, words=None):
     """The analysis dict of the build spec. `mix` and `stem` are (2, samples)
     at `rate`; `words` are lyric words with start and end."""
@@ -453,15 +466,7 @@ def analyse(mix, rate, stem=None, words=None):
     full = _mono(mix)
     duration = len(full) / float(rate) if rate else 0.0
     words = list(words or [])
-
-    vocal = []
-    if stem is not None:
-        vocal = vocal_activity(stem, rate, mix=mix)
-    if words:
-        told = [(w["start"], w["end"]) for w in words]
-        vocal = merge_spans([tuple(v) for v in vocal] + told, 0.35)
-    vocal = [[round(float(max(0.0, s)), 3), round(float(min(duration, e)), 3)]
-             for s, e in vocal if min(duration, e) > max(0.0, s)]
+    vocal = vocal_spans(mix, rate, stem, words)
 
     x = resample(full, rate, SR) if len(full) else full
     beats, downs, tempo = [], [], 0.0

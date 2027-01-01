@@ -190,6 +190,33 @@ def main():
     check("video ending: 5 frames over the last 2 s", len(ve["jpgs"]) == 5
           and ve["notes"][-1].endswith("the last frame"), ve["notes"])
 
+    # only the frames that are shown are made into pictures
+    made, real_open = [], src.open_media
+
+    class Counted:
+        def __init__(self, path):
+            self.box = real_open(path)
+            self.streams = self.box.streams
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.box.close()
+
+        def decode(self, stream):
+            for f in self.box.decode(stream):
+                yield types.SimpleNamespace(to_image=lambda f=f: made.append(1) or f.to_image())
+    src.open_media = Counted
+    again = src.video_ending(vpath)
+    src.open_media = real_open
+    check("reading an ending makes 5 pictures, not one of every frame", len(made) == 5 and again == ve, len(made))
+    whole = os.path.splitdrive(vdir)[0] + os.sep
+    real_dirs, src._media_dirs = src._media_dirs, lambda: [whole]
+    check("an output folder that is a whole drive", src.newest_output({"1": {"class_type": "SaveVideo", "inputs": {
+        "filename_prefix": os.path.relpath(os.path.join(vdir, "clip"), whole)}}}, since) == ("video", vpath))
+    src._media_dirs = real_dirs
+
     # ---- reference videos and sounds ----
     import shutil
     shutil.copy(vpath, os.path.join(INP, "dance.mp4"))
@@ -231,7 +258,7 @@ def main():
     fake = FakeLLM()
 
     class LLM(FakeLLM):
-        def __init__(self, think_any=False, on_step=None, check=None, make_room=False):
+        def __init__(self, think_any=False, on_step=None, check=None):
             self.__dict__ = fake.__dict__
 
         def done(self):
@@ -462,6 +489,56 @@ def main():
     check("no vision file said before clip 1", "vision file" in refused(graph(1), blind))
     check("no VAE said before clip 1", "VAE" in refused(no_vae, sees) and not refused(no_vae, sees, vae="VAE"))
     check("a single clip needs neither", refused(no_vae, blind, json.dumps({"story": {"idea": "x", "clips": 1}})) == "")
+
+    # ---- a write or Describe refused before it starts ----
+    # the LLM the last write left loaded is stopped by its timer or by the next
+    # run, and by nothing else
+    loaded, room = [True], []
+    stop_was, node.stop_llm = node.stop_llm, loaded.clear
+    LLM.can_see, LLM.make_room = False, False
+    LLM.ask = lambda self, *a, **k: room.append(self.make_room) or FakeLLM.ask(self, *a, **k)
+    LLM.done = lambda self: loaded.clear()
+    fresh = node.Where(graph(1, "h3_context/refused"), node.parse_ui(nui), "9")
+
+    def refuse_write(what):
+        loaded[:] = [True]
+        node._keep_warm()
+        try:
+            what()
+            check("it was refused", False)
+        except (RuntimeError, OSError):
+            pass
+        node.before_a_run({})
+        return loaded
+    check("a write refused for its setup: the next run still stops the LLM", not refuse_write(
+        lambda: node.write(fresh, eng.new_story(), 1, warm=True)), loaded)
+    del LLM.can_see
+
+    def full_disk(data, k):
+        raise OSError("disk full")
+    fresh.keep = full_disk
+    check("nor when the story can't be kept", not refuse_write(
+        lambda: node.write(fresh, eng.new_story(), 1, warm=True)), loaded)
+    del fresh.keep
+
+    class NoLLM:
+        def __init__(self, **k):
+            raise RuntimeError("the setup can't be read")
+    node.StoryLLM = NoLLM
+    check("nor when the LLM's setup can't be read", not refuse_write(
+        lambda: node.write(fresh, eng.new_story(), 1, warm=True)), loaded)
+    check("nor for a Describe", not refuse_write(lambda: node.describe(fresh, "natalie.png")), loaded)
+    node.StoryLLM = LLM
+    node._keep_warm()
+    node.write(fresh, eng.new_story(), 1, warm=True)
+    check("an LLM left loaded needs no room made", room and not any(room), room)
+    node._not_warm()
+    room.clear()
+    node.write(fresh, eng.new_story(), 1)
+    check("one that isn't does", all(room) and room and node._WARM["timer"] is None, room)
+    LLM.done, node.stop_llm = (lambda self: None), stop_was
+    del LLM.ask, LLM.make_room
+    fake.__dict__.pop("make_room", None)
 
     # ---- a failed run keeps its finished steps ----
     ask = FakeLLM.ask

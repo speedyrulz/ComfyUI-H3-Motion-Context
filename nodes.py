@@ -111,7 +111,9 @@ def _streams_from_latent(latent):
     dimension off both streams. unbind() returns the pair.
     """
     samples = latent["samples"]
-    if hasattr(samples, "unbind"):
+    # a plain tensor can unbind too, but along its batch: that is a latent
+    # without sound, not a pair
+    if hasattr(samples, "unbind") and getattr(samples, "is_nested", True):
         parts = list(samples.unbind())
     elif isinstance(samples, (tuple, list)):
         parts = list(samples)
@@ -480,6 +482,8 @@ class MiniMaxH3MotionContext:
                          "decides how this clip's sound starts",
                          dropped_audio)
 
+        if p.shape[0] != v.shape[0]:
+            p = p[:1]  # a batch of another size: its first clip, as the sound
         held = v.clone()
         held[:, :, :steps] = p[:, :, start:].to(device=v.device,
                                                  dtype=v.dtype)
@@ -905,6 +909,11 @@ def _clip_slot_exists(latent_path, clip_index=1):
 _CHAIN_SLOT_FILE = re.compile(
     r"(?:_\d{5}|_\d{5}_|_clip\d{3})\.safetensors(?:\.tmp)?$"
 )
+_CLEARED = {}  # folder: slots cleared since ComfyUI started, for Save's IS_CHANGED
+
+
+def _cleared_key(folder):
+    return os.path.normcase(os.path.realpath(folder))
 
 
 def _clear_clip_slots(latent_path, *, missing_ok=True):
@@ -924,6 +933,8 @@ def _clear_clip_slots(latent_path, *, missing_ok=True):
             gc.collect()
             os.remove(fp)
         removed += 1
+        key = _cleared_key(folder)
+        _CLEARED[key] = _CLEARED.get(key, 0) + 1
     if removed:
         _LOG.info("h3_motion_context: cleared %d chain slot(s) from %s",
                   removed, folder)
@@ -1079,6 +1090,22 @@ class MiniMaxH3MotionContextSaveLatent:
                    "the prompt, the LoRAs, any upscale protection and, "
                    "when wired, the conditioning, for Chain Upscale.")
 
+    @classmethod
+    def IS_CHANGED(cls, filename_prefix=None, **kwargs):
+        # after Clear latents the same graph has to write its file again.
+        # Without this ComfyUI answers it from its cache and saves nothing,
+        # and the chain stops at a clip that is not there. Only for the
+        # folder that was cleared: a clip of another chain written again
+        # would count as new, and its finished upscale as out of date.
+        if not _CLEARED or not isinstance(filename_prefix, str):
+            return 0
+        try:
+            folder = folder_paths.get_save_image_path(
+                filename_prefix, folder_paths.get_output_directory())[0]
+        except Exception:
+            return 0            # save() says what is wrong with it
+        return _CLEARED.get(_cleared_key(folder), 0)
+
     def save(self, latent, filename_prefix, clip_index=0, pin_frames=None,
              prompt=None, geiru_drop=None, conditioning=None, graph=None,
              unique_id=None, loras=None):
@@ -1227,7 +1254,8 @@ class MiniMaxH3MotionContextLoadLatent:
     on the current slot (use it instead of ComfyUI's Run), Chain is
     Approve on a loop (at 0/1 with no clip 1 yet it generates that
     first), Reset sets Load 0 / Save 1, Clear latents deletes numbered
-    slots. All three nodes must sit in the same canvas group.
+    slots. With more than one pair in the workflow, put all three nodes in
+    one canvas group.
 
     At 0 there is no previous clip: the loader returns nothing and Motion
     Context passes the conditioning through. First clip of a chain is
@@ -1302,9 +1330,12 @@ class MiniMaxH3MotionContextLoadLatent:
         # the path string stays constant while the file behind it changes
         # (an overwritten slot), so cache on the resolved file identity
         # instead, otherwise ComfyUI would happily serve a stale latent
-        # forever. Index 0 never reads a file.
-        if int(clip_index) <= 0:
+        # forever. Index 0 never reads a file. A wired input is None here,
+        # so which file it means is not known yet: never cache.
+        if clip_index is not None and int(clip_index) <= 0:
             return "disabled"
+        if None in (latent_path, clip_index, folder):
+            return float("NaN")
         try:
             p = _resolve_latent_path(latent_path, clip_index, folder)
             return "%s:%d:owned" % (p, os.stat(p).st_mtime_ns) + (
@@ -1356,8 +1387,9 @@ class MiniMaxH3MotionContextLoadLatent:
 class MiniMaxH3MotionContextChain:
     """Approve, Run/Re-roll, auto-chain, reset indices, or clear slots.
 
-    Load, Save, and this node must sit in the same canvas group or the
-    buttons do nothing. Chain is Approve on a loop. At Load 0 / Save 1
+    With one Load and one Save in the workflow it finds them by itself.
+    With more, Load, Save and this node must sit in the same canvas group
+    or the buttons do nothing. Chain is Approve on a loop. At Load 0 / Save 1
     with no clip 1 on disk it generates that first clip instead of
     advancing into a missing file. segments > 0 stops Chain after that
     many clips; 0 keeps going until Stop. Reset only sets 0/1. Clear
@@ -1382,7 +1414,9 @@ class MiniMaxH3MotionContextChain:
     OUTPUT_NODE = True
     CATEGORY = "conditioning/minimax"
     DESCRIPTION = ("Buttons that move a chain forward one clip at a time. "
-                   "Load, Save and this node must sit in the same group.")
+                   "With one Load and one Save in the workflow it finds them "
+                   "by itself. With more, put this node, its Load and its "
+                   "Save in one group.")
 
     def noop(self, segments=0):
         return ()

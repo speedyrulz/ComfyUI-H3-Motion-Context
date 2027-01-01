@@ -9,6 +9,7 @@ import random
 import statistics
 import sys
 import tempfile
+import time
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,6 +57,9 @@ def main():
     check("lines and rows", [l["text"] for l in lines] == ["Ana: Hello there, my friend", "Oh yeah"]
           and rows == ["[Verse]", None, "", "-", None] and lines[0]["was"] == 10.5 and lines[1]["was"] is None, (lines, rows))
     check("the name isn't sung", [w.strip() for w in lines[0]["words"]] == ["Hello", "there,", "my", "friend"])
+    lines, _ = ly.read_lyrics("[00:12.00]Woke up at 6:15 in the morning")
+    check("a time in the lyrics is sung too", [w.strip() for w in lines[0]["words"]][:3] == ["Woke", "up", "at"]
+          and len(lines[0]["words"]) >= 7, lines)
     lines, rows = ly.read_lyrics("[00:20][00:05]Again\n[00:10]Once")
     check("a line with two times is sung twice, in order", [(l["text"], l["was"]) for l in lines]
           == [("Again", 5), ("Once", 10), ("Again", 20)])
@@ -243,6 +247,59 @@ def main():
     os.remove(os.path.join(deep, "model-00002-of-00002.safetensors"))
     open(os.path.join(deep, "model-00002-of-00002.safetensors"), "w").close()
     check("an empty file is no model", not ly.ready() and deep in ly.state()["lacks"], ly.state())
+
+    # ---- H3 Music Video's copy of the same model ----
+    from nxlyr_pkg import mv_models
+    lyrics = mv_models.MODELS["lyrics"]
+    mine = mv_models.folder("lyrics")
+    os.makedirs(mine)
+    for f in lyrics["files"]:
+        with open(os.path.join(mine, f["name"]), "wb") as out:
+            out.truncate(f["size"] if f["size"] < 1e8 else 0)
+    check("a download still going on isn't used", not ly.ready())
+    was, lyrics["files"] = lyrics["files"], [dict(f, size=min(f["size"], 5)) for f in lyrics["files"]]
+    for f in lyrics["files"]:
+        with open(os.path.join(mine, f["name"]), "wb") as out:
+            out.truncate(f["size"])
+    check("once whole it is, so nothing is downloaded twice", ly.found() == mine and ly.state()["ready"]
+          and not ly.state()["lacks"], ly.state())
+    lyrics["files"] = was
+    asked = []
+    sys.modules["huggingface_hub"] = types.SimpleNamespace(snapshot_download=lambda *a, **k: asked.append((a, k)))
+    was_log, ly.log = ly.log, types.SimpleNamespace(info=lambda *a: None, exception=lambda *a: None)
+    ly.start_download()
+    for _ in range(200):
+        if not ly.GETTING["on"]:
+            break
+        time.sleep(0.01)
+    ly.log = was_log
+    check("the download is the one H3 Music Video checks, not whatever is there today", asked and asked[0][0] == (ly.REPO,)
+          and "/%s/resolve/%s/" % (ly.REPO, asked[0][1].get("revision")) in lyrics["files"][0]["url"], asked)
+
+    # ---- a track with a damaged spot ----
+    try:
+        import av
+        import numpy as np
+    except ImportError:
+        print("SKIP a damaged track: needs PyAV and numpy")
+    else:
+        path = os.path.join(_tmp, "song.mp3")
+        wave = (np.sin(np.arange(44100 * 3) / 30.0) * 9000).astype(np.int16)
+        with av.open(path, "w") as box:
+            out = box.add_stream("mp3", rate=44100, layout="mono")
+            frame = av.AudioFrame.from_ndarray(wave[None], format="s16p", layout="mono")
+            frame.sample_rate = 44100
+            box.mux(out.encode(frame))
+            box.mux(out.encode())
+        whole = len(ly.load_sound(path))
+        with open(path, "r+b") as f:
+            f.seek(os.path.getsize(path) // 2)
+            f.write(b"\x5a" * 600)
+        try:
+            left = len(ly.load_sound(path))
+        except Exception as e:
+            left = repr(e)
+        check("a damaged spot is skipped, not the song", isinstance(left, int) and 0.9 * whole < left <= whole, (whole, left))
     print("Lyrics checks: %s" % ("%d failed" % bad if bad else "all passed"))
     return bad
 
