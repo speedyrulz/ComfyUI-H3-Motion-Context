@@ -2296,6 +2296,28 @@ Rendering in between clears away the videos of shots that left the list.
 
 </details>
 
+<details><summary>When a shot fails</summary>
+
+One bad shot does not end the job. The other shots are made, and at the end the
+panel says which failed and why.
+
+- Shots that **carry on** from a failed one wait for it, also when an older video
+  of it is still there: they would have to be made again after it. In a song with
+  few cuts that can be most of the song.
+- A failed shot is marked **Failed** on the Render step until it is made. Hover
+  the mark for the reason.
+- **To try again,** press the same button. A shot that still has an older video
+  that fits is not missing, so for that one use its own button, or the one for
+  changed shots.
+- The job does stop when the disk is full, and after 5 failed shots in a row: then
+  something else is wrong, such as the model or the memory.
+- The movie needs every shot, and names those that are missing.
+- Upscaling works the same way. An upscale queued behind the render does every
+  shot that has a video that fits, also the older one of a shot that just
+  failed. That upscale is made again once the shot is.
+
+</details>
+
 ### Several GPUs at once
 
 **Render** and **Upscale finished shots** can share their shots between several
@@ -2406,7 +2428,9 @@ next shot. Delete both folders yourself on a worker you stop using.
   be used, this PC does all the work.
 - A worker that is busy with work of its own gets no shot until it is free.
 - A shot that fails is tried once on another card. If it fails there too, or
-  there is no other card, the job stops with the error.
+  no other card can be used at that moment, it is left out and the rest is made:
+  see "When a shot fails" under [How shots are made](#how-shots-are-made). A shot
+  that failed on two cards does not count against either of them.
 - A worker that stops answering (for a minute, two for a cloud worker), or makes
   no progress for half an hour, is out for the rest of the job, and its shot goes
   to another card.
