@@ -394,14 +394,30 @@ def _open(req, timeout):
         req, timeout=timeout)
 
 
-def _said(e):
+# a key with stars in place of its middle, as some services repeat it
+_MASKED = re.compile(r"(?<![\w.-])[\w.-]*\*{3,}[\w*-]*(?:\.[\w*-]+)*")
+
+
+def hide_key(text, key):
+    """A server's message without the API key, should it repeat it. To be
+    done before the message is cut: a key across the cut isn't found."""
+    if not key:
+        return text
+    found = re.escape(key)
+    if len(key) < 8:            # "1" or "x" would be all over the message
+        found = r"(?<![\w-])(?<!\w\.)%s(?![\w-]|\.\w)" % found
+    text = re.sub(found, lambda m: "(your key)", text)
+    return _MASKED.sub("(your key)", text)
+
+
+def _said(e, key=""):
     """The error message in an OpenAI-style error answer, or "". Nothing
     else of what came back is shown: it may not be an LLM server at all."""
     try:
         told = json.loads(e.read(65536).decode("utf-8", "replace"))
         told = told.get("error", told)
         told = told.get("message") if isinstance(told, dict) else told
-        return " ".join(told.split())[:400] if isinstance(told, str) else ""
+        return hide_key(" ".join(told.split()), key)[:400] if isinstance(told, str) else ""
     except Exception:
         return ""
 
@@ -989,6 +1005,10 @@ class CutOff(RuntimeError):
     """The answer ran into its length limit."""
 
 
+class NoWords(RuntimeError):
+    """The answer came, with nothing in it."""
+
+
 def image_part(png_bytes, mime="image/png"):
     data = base64.b64encode(png_bytes).decode("ascii")
     return {"type": "image_url",
@@ -1047,7 +1067,7 @@ SAMPLING = ("top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
 def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
          temperature=TEMPERATURE, model="", timeout=CHAT_TIMEOUT,
          sampling=None, thinking=False, seed=None, labels=None, timings=None,
-         api_key="", service="", cancelled=None, tell=None):
+         api_key="", service="", cancelled=None, tell=None, waits=None):
     """One request to an OpenAI-style chat server. Returns the reply text.
     timings: a dict to fill with llama-server's own count of the tokens read
     and written and how fast; left empty by servers that don't say.
@@ -1057,16 +1077,17 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
     one text per picture, sent right before it (for pictures in order).
     service: config()'s, "" for the llama-server Nexus runs. An online one
     gets its own kind of request, without the sampling and the seed, and
-    ends early once cancelled() says so. tell hears how it is going."""
+    ends early once cancelled() says so. tell hears how it is going. waits:
+    online.chat()'s."""
     if _is_online(service):
         reply = clean_reply(online.chat(
             service, url, system, user, images=images, labels=labels,
             max_tokens=max_tokens, model=model, timeout=timeout, thinking=thinking,
             timings=timings, api_key=api_key, cut_off=CutOff,
-            cancelled=cancelled, tell=tell))
+            cancelled=cancelled, tell=tell, waits=waits))
         if not reply:
-            raise RuntimeError("%s sent back an empty answer. Try again, or use another "
-                               "model." % online.SERVICES[service]["name"])
+            raise NoWords("%s sent back an empty answer. Try again, or use another "
+                          "model." % online.SERVICES[service]["name"])
         return reply
     if images and labels:
         content = []
@@ -1112,7 +1133,7 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
         if 300 <= e.code < 400:
             raise RuntimeError("The server at %s sends requests on to another "
                                "address. Type that one instead." % url)
-        detail = _said(e)
+        detail = _said(e, api_key)
         if images and ("image" in detail.lower() or "mmproj" in detail.lower()
                        or "multimodal" in detail.lower()):
             raise RuntimeError("This model cannot see pictures. Pick a "
@@ -1153,8 +1174,8 @@ def chat(url, system, user, images=(), max_tokens=MAX_TOKENS,
         raise RuntimeError("The LLM sent an answer Nexus could not read.")
     reply = clean_reply(reply)
     if not reply:
-        raise RuntimeError("The LLM sent back an empty answer. A bigger "
-                           "context size or another model may help.")
+        raise NoWords("The LLM sent back an empty answer. A bigger "
+                      "context size or another model may help.")
     return reply
 
 

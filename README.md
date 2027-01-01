@@ -1861,6 +1861,20 @@ Qwen3.6 35B A3B works the same way and handles the job too.
 Whatever you run yourself, give it a context of 24576 or more. Story needs a
 model that can see pictures.
 
+**Test** tells you whether your setup works. It is beside Refresh in Nexus's
+Enhancer section, and in the Story node's LLM section. It uses what is saved,
+asks one short question, then shows the LLM one small red picture.
+
+- An online service or a wrong file name answers in seconds. Your own model
+  files take as long as the model takes to load. It is unloaded after, unless it
+  was loaded before. **Stop** ends the test.
+- Online, it normally sends two very short requests, which cost a small fraction
+  of a cent.
+- It loads the model with the Enhancer's context size. Story uses at least 24576,
+  so on a card that is nearly full Story can still be too tight.
+- It can't run during a render or while Story writes, and it stops when a render
+  starts.
+
 <details><summary>Why it has to be a capable model</summary>
 
 The prompting process is complex enough to need a capable model to run
@@ -2681,6 +2695,7 @@ python tests/_nexus_store_test.py    # Nexus: presets and settings files
 python tests/_nexus_view_test.py     # Nexus: takes, players, movies
 python tests/_nexus_online_test.py   # Nexus: online services and Ollama, against a stand-in
 python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM server
+python tests/_nexus_llm_test.py      # Nexus: the LLM's Test button, and API keys kept out of messages
 python tests/_nexus_story_test.py    # Nexus: Story on Nexus's own settings, takes included
 python tests/_story_engine_test.py   # Story: plan, dialogue, checks and a whole chain, against a stand-in LLM
 python tests/_story_sources_test.py  # Story: reading the workflow, clip endings and the node (needs torch, PyAV, safetensors)

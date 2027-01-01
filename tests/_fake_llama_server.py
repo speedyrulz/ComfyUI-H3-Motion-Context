@@ -5,7 +5,7 @@ answers /health once "loaded", and answers /v1/chat/completions with a
 JSON summary of what it was sent, so the test can check the request.
 A model file whose name holds "crash" makes it exit while loading. One with
 "slow" takes 3 seconds, and answers 503 to everything until then, as the
-real one does.
+real one does. Asked for the color of a picture it says red.
 """
 
 import json
@@ -27,7 +27,7 @@ MODEL = arg("-m")
 PORT = int(arg("--port", "0"))
 MMPROJ = arg("--mmproj")
 if "crash" in MODEL:
-    print("error: failed to load model", flush=True)
+    print("error: failed to load model '%s'" % MODEL, flush=True)
     sys.exit(3)
 print("loading %s" % MODEL, flush=True)
 time.sleep(0.3)
@@ -74,6 +74,8 @@ class H(BaseHTTPRequestHandler):
                  "images": images, "system": msgs[0]["content"][:60], "user": text,
                  "max_tokens": req.get("max_tokens"), "thinking": req.get("chat_template_kwargs")}
         content = "<think>planning</think>\n" + json.dumps(reply)
+        if images and "What color" in text:
+            content = "Red."
         self._send(200, {"choices": [{"message": {"role": "assistant", "content": content}}]})
 
 

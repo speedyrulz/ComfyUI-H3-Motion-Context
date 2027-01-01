@@ -37,8 +37,10 @@ import io
 import logging
 import os
 import re
+import time
 
 from . import nexus_llm as llm
+from . import nexus_online as online
 from . import nexus_presets as store
 from .safe_paths import open_media, open_picture
 from .story_engine import made_up_refs, refs_rejected
@@ -412,3 +414,114 @@ def caption(path, st, user_root, on_wait=None, role=None, watch=None):
                     max_tokens=llm.answer_room(cfg, CAPTION_TOKENS, False),
                     temperature=0.2, model=model, api_key=cfg["api_key"],
                     service=cfg["service"], cancelled=watch.gone.is_set, tell=watch.hear)
+
+
+# ---------------------------------------------------------------------------
+# Testing the LLM setup
+# ---------------------------------------------------------------------------
+
+TEST_TOKENS = 256
+TEST_SECONDS = 60.0         # for an online service; your own may load first
+TEST_SYSTEM = "You answer in one short English sentence."
+TEST_WORDS = "Say that you are ready."
+TEST_COLOR = "What color is this picture? Answer with one word."
+
+
+def _test_picture():
+    """A plain red PNG. A smaller one is refused by some models."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (256, 256), (255, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_llm(user_root, watch, busy):
+    """Whether the saved LLM setup works, with one short question and one
+    small picture: {"text", "warning", "seconds"}. busy: whether a render
+    started. A setup that doesn't work is a RuntimeError, in words."""
+    cfg = llm_config(user_root)
+    local, service = not cfg["own_server"], cfg["service"]
+    away = service in online.SERVICES
+    name = "llama-server" if local else online.SERVICES[service]["name"] if away else "Your server"
+
+    def check(_seconds=None):
+        watch.check()
+        if busy():
+            raise RuntimeError("A render started, so the test was stopped.")
+
+    before = (llm.running() or {}).get("url")
+    told = llm.basalt(cfg)
+    mine = set()                # the llama-servers this test started
+
+    def ask(words, picture=None):
+        """(the answer or None when it had no end or no words, seconds)"""
+        check()
+        seeing = picture is not None
+        model = (cfg["caption_model"] if seeing else "") or cfg["model"]
+        if local:
+            watch.hear("loading %s" % os.path.basename(model))
+        url = llm.server_url(cfg, seeing, check)
+        if local and url != before:
+            mine.add(url)
+        check()
+        watch.hear("asking about a picture" if seeing else "asking a short question")
+        more = dict(waits=(), timeout=TEST_SECONDS) if away else {}
+        began = time.time()
+        try:
+            said = llm.chat(url, TEST_SYSTEM, words, images=[picture] if seeing else (),
+                            max_tokens=TEST_TOKENS, model="" if local else model,
+                            temperature=0.2 if seeing else cfg["temperature"],
+                            sampling=None if seeing else cfg["sampling"],
+                            api_key=cfg["api_key"], service=service,
+                            cancelled=watch.gone.is_set, tell=watch.hear, **more)
+        except llm.CutOff:          # one that always thinks: it works
+            said = None
+        except online.TooSlow:
+            raise RuntimeError("%s did not answer in time. It may only be busy: try again "
+                               "later." % name) from None
+        except RuntimeError as e:
+            # some say it as an error instead of cutting the answer off
+            if "output limit was reached" not in str(e) \
+                    and not (seeing and isinstance(e, llm.NoWords)):
+                raise
+            said = None
+        return said, time.time() - began
+
+    try:
+        took = ask(TEST_WORDS)[1]
+        sees, warning = "", ""
+        if local and not cfg["mmproj"]:
+            warning = "No vision file picked, so Describe is off."
+        else:
+            try:
+                color = ask(TEST_COLOR, _test_picture())[0]
+                sees = " and can see pictures"
+                if color is None:
+                    sees = " and accepted the picture"
+                elif not re.search(r"\bred\b", color, re.I):
+                    sees, warning = "", ("It answered, but did not recognise the test picture, "
+                                         "so Describe may not work.")
+            except (RuntimeError, ValueError, OSError) as e:
+                check()             # a Stop or a render isn't the model's fault
+                warning = "The picture test failed, so Describe may not work. %s" % e
+    except (RuntimeError, ValueError, OSError):
+        check()
+        raise
+    finally:
+        # only what this test loaded, and never under someone else's work:
+        # your own server may answer long after Stop
+        if local:
+            if (llm.running() or {}).get("url") in mine:
+                llm.stop()
+        elif told and not (told.get("loaded") or told.get("loading")) \
+                and not watch.gone.is_set() and not busy():
+            llm.free_own_server(cfg)
+    model = os.path.basename(cfg["model"]) if local else cfg["model"]
+    second = os.path.basename(cfg["caption_model"]) if local else ""
+    if sees and second and second != model:
+        sees = ", and %s%s" % (second, sees[4:])
+    text = "%s %s answered in %.1f s%s%s." % (
+        "Text works." if warning else "Works.", name, took, " with %s" % model if model else "", sees)
+    if service == llm.OWN and not told:
+        text += " Nexus leaves the model loaded on your server."
+    return {"text": text, "warning": warning, "seconds": round(took, 1)}

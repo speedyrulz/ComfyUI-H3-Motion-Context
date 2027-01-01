@@ -22,7 +22,7 @@ import { openFileMenu } from "./h3_file_menu.js";
 import { VIEWER_CSS, createLive, createLowViewer, createUpViewer, keyPress, overlayHost } from "./h3_nexus_viewer.js";
 import { HELP, HELP_CSS, helpHTML, helpText } from "./h3_nexus_help.js";
 import { LYRICS_CSS, createLyrics } from "./h3_nexus_lyrics.js";
-import { DEFAULTS as STORY, LOOKS, THEME_VARS, LLM_SOURCES, LLM_TIPS, OWN_NOTE, SENT_NOTE, SERVICES, createStoryPanel, dragTaller, findModels, flagProblem, mixNote, onLlm, onLook, pickNote, post as storyPost, serviceKey, serviceOf, shareLlm, shareLook, sourceOf, sourcePatch, themeVars } from "./h3_story_panel.js";
+import { DEFAULTS as STORY, LOOKS, THEME_VARS, LLM_SOURCES, LLM_TIPS, OWN_NOTE, SENT_NOTE, SERVICES, createStoryPanel, dragTaller, findModels, flagProblem, keySaved, mixNote, onLlm, onLook, pickNote, post as storyPost, serviceKey, serviceOf, shareLlm, shareLook, sourceOf, sourcePatch, TEST_TIP, testLlm, testShown, themeVars } from "./h3_story_panel.js";
 
 const NODE_ID = "MiniMaxH3MotionContextNexus";
 const WIDGET = "nexus_ui";
@@ -733,6 +733,14 @@ async function flushPrefs() {
   } while (prefsTimer || pending !== prefsWrite);
   if (prefsError) throw new Error(`Could not save settings: ${prefsError.message}`);
 }
+// An API key being saved, or null: it resolves to what went wrong, or "".
+// What asks the LLM that is saved waits for it too.
+let keySave = null;
+async function flushLLM() {
+  const fault = await keySave;
+  if (fault) throw new Error(fault);
+  await flushPrefs();
+}
 function setPrefs(patch) {
   PREFS = mergePrefs(PREFS, patch);
   if (!PREFS_LOADED) PREFS_DIRTY = mergePrefs(PREFS_DIRTY, patch);
@@ -975,7 +983,7 @@ app.registerExtension({
         typed: () => lyrics.draw(),
         song: () => !!st.song,
         locked: () => rendering() ? "Wait for the render to finish."
-          : enhBusy ? enhAbout === LYRICS ? "Wait for Time lyrics to finish." : "The LLM is busy with a description or the enhancer." : "",
+          : enhBusy ? enhAbout === LYRICS ? "Wait for Time lyrics to finish." : enhAbout === TEST ? "Wait for the LLM test to finish." : "The LLM is busy with a description or the enhancer." : "",
         problem: () => !llmReady() ? "Pick the LLM under Enhancer first."
           : !canVision() ? "Pick a vision file (mmproj) under Enhancer: every clip after the first is written from how the last one ended." : "",
         ask: async (path, more = {}) => {
@@ -4495,6 +4503,8 @@ app.registerExtension({
       let LLM = null;               // model files, llama-server, what is loaded, the prompt library
       const LYRICS = " lyrics";     // enhAbout while Time lyrics listens
       const TIMING = "Time lyrics is using the graphics card. Wait for it to finish, or press Stop beside it.";
+      const TEST = " test";         // enhAbout while the LLM is tested
+      let tested = null;            // what the last test said (testLlm)
       let enhBusy = "";             // what the LLM is doing right now
       let enhMsg = "", enhErr = false;
       let enhAbout = "";            // the reference being described, or the last one, by its label
@@ -4705,6 +4715,8 @@ app.registerExtension({
       let enhRedraw = false;       // the box is being replaced: its blur is not the user's
       const renderEnh = () => {
         enhRedraw = false;
+        const test = scope.querySelector("[data-llmtest]");
+        if (test) test.disabled = !!enhBusy;
         if (!enhBox) return;
         const k = enhKind();
         const why = rendering() ? "Wait for the render to finish." : !llmReady() ? "Set up the LLM under Enhancer first." : "";
@@ -4913,6 +4925,40 @@ app.registerExtension({
               <input class="nx-in num" type="number" data-ln="online_max_tokens" value="${esc(C.online_max_tokens ?? "")}" min="256" max="131072" step="256" placeholder="Auto"/></div>
             <span class="nx-note">${SENT_NOTE}</span>`;
       };
+      const testBody = () => {
+        if (enhBusy && enhAbout === TEST) return nowLine();
+        const t = enhBusy ? null : testShown(tested, LC());
+        return !t ? "" : `<div class="nx-msg${t.err ? " err" : ""}" data-llmtested>${esc(t.err || t.msg)}</div>${t.warn ? `<span class="nx-warn" data-llmtestwarn>${esc(t.warn)}</span>` : ""}`;
+      };
+      // a box being typed in is saved first. It keeps the focus while the
+      // button is pressed: leaving it draws the section again, and the click
+      // would be lost with the old button
+      const afterBox = (b, go) => {
+        b?.addEventListener("mousedown", (e) => e.preventDefault());
+        b?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const box = document.activeElement;
+          if (box !== b && panes().some((p) => p.contains(box))) box.blur();
+          go();
+        });
+      };
+      const testNow = async () => {
+        if (enhBusy) return;
+        const show = () => { renderEnh(); renderRefs(); story.sync(); if (open.enhancer) renderRail(); };
+        enhBusy = "Testing the LLM"; enhAbout = TEST; enhErr = false; enhMsg = "";
+        followLLM(); show();
+        tested = await testLlm(null, LC, async () => {
+          await flushLLM();
+          if (llmStopping) throw new Error("Stopped.");
+        });
+        enhBusy = "";
+        if (removed) return;
+        const told = "running" in tested;
+        if (LLM && told) LLM.running = tested.running;
+        show();
+        // a failed or stopped test may have ended the model loaded before
+        if (!told) loadLLM();
+      };
       const enhBody = () => {
         const L = LLM || {};
         const C = LC();
@@ -4963,8 +5009,10 @@ app.registerExtension({
           <div class="nx-row" style="align-items:center">
             <span class="nx-note" style="flex:1">${run ? `Loaded: ${esc(leaf(run.model))}${run.mmproj ? " with vision" : ""}. It stops by itself before each render.` : own || away ? "" : "Not loaded."}</span>
             ${run ? `<button class="nx-btn sm" data-llmstop>Unload</button>` : ""}
+            <button class="nx-btn sm" data-llmtest title="${TEST_TIP}">Test</button>
             <button class="nx-btn sm" data-llmrefresh title="Look again for models and llama-server">Refresh</button>
           </div>
+          ${testBody()}
           <span class="nx-note">This setup is kept on this computer and shared by every Nexus and Story node. Workflows and presets never carry it.</span>`;
       };
       const bindLLM = () => {
@@ -4989,27 +5037,35 @@ app.registerExtension({
             }
           };
         });
-        scope.querySelector("[data-svcmodels]")?.addEventListener("click", async (e) => {
-          e.stopPropagation();
+        bindNow(scope);
+        afterBox(scope.querySelector("[data-llmtest]"), testNow);
+        afterBox(scope.querySelector("[data-svcmodels]"), async () => {
           const key = svcKey();
           svcModels = { key, list: [], msg: "", busy: true };
           renderRail();
           try {
-            await flushPrefs();      // it asks the service that is saved
+            await flushLLM();        // it asks the service that is saved
             svcModels = await findModels(key);
           } catch (err) { svcModels = { key, list: [], msg: err.message, busy: false }; }
           if (!removed) renderRail();
         });
         // the key goes straight to the server and is never kept in the page
-        const saveKey = async (key) => {
+        const saveKey = (key) => {
+          const mine = keySave = storeKey(key, keySave).finally(() => { if (keySave === mine) keySave = null; });
+        };
+        const storeKey = async (key, earlier) => {
+          let fault = "";
+          await earlier;
           try {
             await flushPrefs();      // it is saved for the address set now
             const p = await post("/prefs", { llm: { api_key: key } });
             PREFS = mergePrefs(PREFS, { llm: { api_key_set: !!p?.llm?.api_key_set } });
+            keySaved();
             errorText = "";
             tellPrefs();
-          } catch (err) { errorText = err.message; }
+          } catch (err) { errorText = fault = err.message; }
           renderRail(); renderStrip();
+          return fault;
         };
         $$("[data-lkey]").forEach((el) => {
           stop(el);
