@@ -4953,8 +4953,11 @@ app.registerExtension({
         });
         enhBusy = "";
         if (removed) return;
-        if (LLM && "running" in tested) LLM.running = tested.running;
+        const told = "running" in tested;
+        if (LLM && told) LLM.running = tested.running;
         show();
+        // a failed or stopped test may have ended the model loaded before
+        if (!told) loadLLM();
       };
       const enhBody = () => {
         const L = LLM || {};

@@ -68,7 +68,7 @@ async function test(app, api) {
   };
   const saved = [];
   const history = {};
-  let finishTest = null, slowKey = 0;
+  let finishTest = null, slowKey = 0, loadedNow = null;
   let progressNow = "", storyView = null, finishCaption, videos, picked = 1, finishStatus, sigmaAsk = "";
   api.apiURL = (path) => path;
   api.fetchApi = async (path, options = {}) => {
@@ -109,7 +109,7 @@ async function test(app, api) {
     }
     else if (path.endsWith("/tile_plan")) data = { error: "mock" };
     else if (path.endsWith("/presets")) data = [{ id: "p", name: "Demo", config: { crf: 21 } }];
-    else if (path.endsWith("/llm")) data = { models: ["tiny.gguf"], mmproj: ["vision.gguf"] };
+    else if (path.endsWith("/llm")) data = { models: ["tiny.gguf"], mmproj: ["vision.gguf"], running: loadedNow };
     else if (path.includes("/story/")) data = storyView;
     else if (path.endsWith("/caption")) data = await new Promise((resolve) => { finishCaption = resolve; });
     else if (path.endsWith("/prefs") && body.llm?.api_key && slowKey) await new Promise((r) => setTimeout(r, slowKey));
@@ -540,6 +540,25 @@ async function test(app, api) {
     check(sentTo("/llm/models").length === lists + 1, "then it asks");
     slowKey = 0;
     b.field("[data-llmown='0']").click();
+    await wait(400);
+    // which model is loaded, after a test that ended the one before
+    loadedNow = { model: "tiny.gguf" };
+    await tryIt(true, { text: "Works.", running: loadedNow });
+    check(b.field("[data-llmstop]"), "the loaded model is shown");
+    loadedNow = null;
+    await tryIt(false, { error: "It stopped while loading." });
+    await wait(50);
+    check(!b.field("[data-llmstop]") && testSays() === "It stopped while loading.", "not loaded any more, and the failure stays");
+    loadedNow = { model: "tiny.gguf" };
+    await tryIt(true, { text: "Works.", running: loadedNow });
+    loadedNow = null;
+    testBtn().click(); await wait(50);
+    b.field('[data-lpt="thinking"]').click();
+    await wait(400);
+    finishTest([true, { text: "Works.", running: null }]);
+    await wait(50);
+    check(!b.field("[data-llmstop]") && /changed during the test/.test(testSays()), "nor after a setup changed meanwhile");
+    b.field('[data-lpt="thinking"]').click();
     await wait(400);
   }
   // Supply a real image to the browser without needing an encoded movie.
