@@ -20,7 +20,7 @@ async function test() {
   const check = (ok, msg) => { if (!ok) throw Error(msg); };
   const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   const calls = [];
-  let refuse = 0, offline = "", broken = 0;
+  let refuse = 0, offline = "", broken = 0, slow = 0, finishTest = null;
   const VIEW = {
     chain: "h3_context/clip", kind: "chain", plan: "TITLE: Booth\nCHARACTERS:\n- Natalie", planned: 0,
     beats: [{ n: 1, text: "She sits.", locked: false }, { n: 2, text: "She tells him.", locked: true }],
@@ -45,12 +45,18 @@ async function test() {
     else if (path.endsWith("/story/write")) result = { ...VIEW, started: true, busy: true, step: "Starting" };
     else if (path.endsWith("/story/edit")) result = { ...VIEW, note: "Saved." };
     else if (path.endsWith("/nexus/prefs") && opts.method === "POST") {
+      if (slow) await tick(slow);
       const { api_key, ...llm } = body.llm || {};      // the key is kept apart and never sent back
       prefs = { ...prefs, ...body, llm: { ...prefs.llm, ...llm, ...(api_key === undefined ? {} : { api_key_set: !!api_key }) } };
       result = prefs;
     }
     else if (path.endsWith("/nexus/prefs")) result = prefs;
     else if (path.endsWith("/nexus/llm/models")) result = { models: [{ id: "a/one", note: "free, sees pictures", free: true, sees: true }, { id: "b/two", note: "text only", free: false, sees: false }] };
+    else if (path.endsWith("/nexus/llm/now")) result = { now: "loading qwen.gguf, 5 s" };
+    else if (path.endsWith("/nexus/llm/test")) {
+      const [ok, answer] = await new Promise((r) => { finishTest = r; });
+      return { ok, status: ok ? 200 : 400, json: async () => answer };
+    }
     else if (path.endsWith("/nexus/llm")) result = { models: ["qwen.gguf", "gemma.gguf"], mmproj: ["mmproj-qwen.gguf"], flags_ok: ["-fa", "-t"] };
     return { ok: true, json: async () => result };
   };
@@ -435,6 +441,64 @@ async function test() {
   remove.click(); await tick(50);
   check(llmSaves().at(-1).api_key === "" && !L("[data-lkeydel]") && L('[data-l="online_max_tokens"]').value === "8000", "Remove works, then it's drawn again");
   check(!/online|sk-|openrouter/.test(node.w.getValue()), "none of it is in the workflow");
+  // Test: what was just typed is saved first, and the first click counts
+  // a click as a mouse makes it: a box being typed in is left, which saves
+  // it, unless the button keeps it; a button drawn again meanwhile loses it
+  const mouse = (find, box, text) => {
+    box.focus(); box.value = text;
+    box.addEventListener("blur", () => box.dispatchEvent(new Event("change", { bubbles: true })), { once: true });
+    const b = find();
+    b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    if (b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }))) box.blur();
+    b.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    if (b.isConnected) b.click();
+  };
+  const tests = () => calls.filter((c) => c.path.endsWith("/nexus/llm/test")).length;
+  const testBtn = () => L("[data-llmtest]"), testSays = () => L("[data-llmtested]").textContent;
+  slow = 150;
+  mouse(testBtn, L("[data-lkey]"), "sk-new");
+  await tick(50);
+  check(tests() === 0 && testBtn().textContent === "Stop" && testSays() === "Testing the LLM", "the test waits for the key's save");
+  await tick(300);
+  slow = 0;
+  const keysThen = calls.map((c) => c.path.endsWith("/llm/test") ? "test" : c.body.llm?.api_key).filter(Boolean);
+  check(keysThen.slice(-2).join() === "sk-new,test" && tests() === 1 && JSON.stringify(calls.find((c) => c.path.endsWith("/llm/test")).body) === "{}", `the key goes first (${keysThen})`);
+  await tick(1100);
+  check(testSays() === "Testing the LLM (loading qwen.gguf, 5 s)", `how it goes is shown (${testSays()})`);
+  emit({ writing: true });
+  check(!testBtn().disabled, "Stop stays on while a clip is being written");
+  emit({ done: true });
+  testBtn().dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+  check(!calls.some((c) => c.path.endsWith("/llm/cancel")), "a double click isn't Test and Stop");
+  testBtn().click(); await tick();
+  check(calls.at(-1).path.endsWith("/llm/cancel") && testBtn().disabled && testSays() === "Stopping...", "Stop is passed on");
+  finishTest([false, { error: "Stopped." }]); await tick();
+  check(testSays() === "Stopped." && !L(".st-warn[data-llmtested]") && testBtn().textContent === "Test" && !testBtn().disabled, "stopped, not failed");
+  const tryIt = async (...answer) => { testBtn().click(); await tick(); finishTest(answer); await tick(); };
+  await tryIt(true, { text: "Text works.", warning: "Pick a vision file under Enhancer." });
+  check(testSays() === "Text works." && L("[data-llmtestwarn]").textContent === "Pick a vision file under LLM.", "the answer and its warning, in this node's words");
+  await setLlm('[data-l="online_max_tokens"]', "7000");
+  check(testSays() === "" && !L("[data-llmtestwarn]"), "a changed setting clears it");
+  await tryIt(false, { error: "No such model." });
+  check(testSays() === "No such model." && L(".st-warn[data-llmtested]"), "a failure");
+  await setLlm("[data-lkey]", "sk-other");
+  check(testSays() === "", "so does another key");
+  testBtn().click(); await tick();
+  await setLlm('[data-l="online_max_tokens"]', "7100");
+  finishTest([true, { text: "Works." }]); await tick();
+  check(/changed during the test/.test(testSays()), "an answer about an older setup isn't shown");
+  offline = "/nexus/prefs";
+  const n = tests();
+  setLlm('[data-l="online_max_tokens"]', "7200"); testBtn().click(); await tick(50);
+  check(tests() === n && /Could not save the LLM setting/.test(testSays()), "nothing is tested when the save failed");
+  offline = "";
+  emit({ writing: true });
+  check(testBtn().disabled, "no test while a clip is being written");
+  await setLlm('[data-l="online_max_tokens"]', "7300");
+  check(testBtn().disabled, "nor after the section is drawn again");
+  emit({ done: true });
+  check(!testBtn().disabled, "then it's back");
+  L("[data-lkeydel]").click(); await tick(50);
   L('[data-llmown="0"]').click(); await tick(50);
   check(L('[data-l="mmproj"]') && prefs.llm.model_openrouter === "openrouter/free", "back to llama-server, the service's model kept");
   // typed dialogue: an empty line starts the next clip's

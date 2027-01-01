@@ -68,6 +68,7 @@ async function test(app, api) {
   };
   const saved = [];
   const history = {};
+  let finishTest = null, slowKey = 0;
   let progressNow = "", storyView = null, finishCaption, videos, picked = 1, finishStatus, sigmaAsk = "";
   api.apiURL = (path) => path;
   api.fetchApi = async (path, options = {}) => {
@@ -111,6 +112,11 @@ async function test(app, api) {
     else if (path.endsWith("/llm")) data = { models: ["tiny.gguf"], mmproj: ["vision.gguf"] };
     else if (path.includes("/story/")) data = storyView;
     else if (path.endsWith("/caption")) data = await new Promise((resolve) => { finishCaption = resolve; });
+    else if (path.endsWith("/prefs") && body.llm?.api_key && slowKey) await new Promise((r) => setTimeout(r, slowKey));
+    else if (path.endsWith("/llm/test")) {
+      const [ok, answer] = await new Promise((resolve) => { finishTest = resolve; });
+      return { ok, status: ok ? 200 : 400, json: async () => answer };
+    }
     else if (path.endsWith("/llm/now")) data = { now: progressNow };
     else if (path.endsWith("/enhance")) data = { text: "New text", kind: "ref" };
     return { ok: true, json: async () => data };
@@ -468,10 +474,74 @@ async function test(app, api) {
   await new Promise((r) => setTimeout(r, 400));
   check(calls.filter(([p]) => p.endsWith("/prefs")).at(-1)[1].llm.thinking === true, "Thinking is saved");
   b.field('[data-lpt="thinking"]').click();
+  check(b.field("[data-llmtest]").disabled, "no Test while the LLM describes");
   frame("replacement.png");
   finishCaption({ text: "Description of the original frame" });
   await tick();
   check(!b.state().start_note && b.state().start_image === "replacement.png", "discard caption for a replaced frame");
+  // Test, beside Refresh: what was just typed is saved first, and the first click counts
+  {
+    // a click as a mouse makes it: a box being typed in is left, which saves
+    // it, unless the button keeps it; a button drawn again meanwhile loses it
+    const mouse = (find, box, text) => {
+      box.focus(); box.value = text;
+      let first = null;
+      box.addEventListener("blur", () => { first = !find().disabled; box.dispatchEvent(new Event("change", { bubbles: true })); }, { once: true });
+      const b = find();
+      b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      if (b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }))) box.blur();
+      b.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      if (b.isConnected) b.click();
+      check(first, "the box is left before anything else happens");
+    };
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const testBtn = () => b.field("[data-llmtest]"), testSays = () => b.field("[data-llmtested]")?.textContent || "";
+    const sentTo = (end) => calls.filter(([p]) => p.endsWith(end));
+    check(!testBtn().disabled && testBtn().nextElementSibling.matches("[data-llmrefresh]"), "Test is back once the LLM is free");
+    b.field("[data-llmown='online']").click();
+    b.change("[data-lf=service]", "openrouter");
+    await wait(400);
+    slowKey = 200;
+    progressNow = "loading tiny.gguf, 5 s";
+    mouse(testBtn, b.field("[data-lkey]"), "sk-test");
+    await wait(50);
+    check(!sentTo("/llm/test").length && testBtn().disabled && b.field("[data-llmcancel]"), "the test waits for the key's save");
+    await wait(400);
+    const keysThen = calls.map(([p, d]) => p.endsWith("/llm/test") ? "test" : d.llm?.api_key).filter(Boolean);
+    check(keysThen.slice(-2).join() === "sk-test,test" && JSON.stringify(sentTo("/llm/test")[0][1]) === "{}", `the key goes first (${keysThen})`);
+    await wait(1100);
+    check(nowOf().length === 2 && nowOf().every((t) => t === "Testing the LLM (loading tiny.gguf, 5 s)"), `how it goes is shown (${nowOf()})`);
+    const stops = sentTo("/llm/cancel").length;
+    b.field(".nx-sec [data-llmcancel], [data-sec] [data-llmcancel]").click();
+    await tick();
+    check(sentTo("/llm/cancel").length === stops + 1 && nowOf().every((t) => t === "Stopping..."), "Stop is passed on");
+    finishTest([false, { error: "Stopped." }]);
+    await tick();
+    check(testSays() === "Stopped." && !b.field(".err[data-llmtested]") && !testBtn().disabled && !nowOf().length, "stopped, not failed");
+    const tryIt = async (...answer) => { testBtn().click(); await wait(50); finishTest(answer); await tick(); };
+    await tryIt(true, { text: "Text works.", warning: "It can't see.", running: null });
+    check(testSays() === "Text works." && b.field("[data-llmtestwarn]").textContent === "It can't see.", "the answer and its warning");
+    // a model typed in, then straight to Test
+    mouse(testBtn, b.field("[data-lf=model_openrouter]"), "d/four");
+    await wait(50);
+    check(!testSays() && sentTo("/prefs").at(-1)[1].llm.model_openrouter === "d/four" && calls.at(-1)[0].endsWith("/llm/test"), "the model is saved first, and the old answer is gone");
+    finishTest([false, { error: "No such model." }]);
+    await tick();
+    check(testSays() === "No such model." && b.field(".err[data-llmtested]"), "a failure");
+    b.change("[data-lkey]", "sk-again");
+    await wait(300);
+    check(!testSays(), "another key clears it");
+    // Find models waits for the key as well
+    const lists = sentTo("/llm/models").length;
+    mouse(() => b.field("[data-svcmodels]"), b.field("[data-lkey]"), "sk-find");
+    await wait(50);
+    check(sentTo("/llm/models").length === lists, "Find models waits for the key");
+    await wait(400);
+    check(sentTo("/llm/models").length === lists + 1, "then it asks");
+    slowKey = 0;
+    b.field("[data-llmown='0']").click();
+    await wait(400);
+  }
   // Supply a real image to the browser without needing an encoded movie.
   const posters = [];
   const image = document.createElement("canvas");
