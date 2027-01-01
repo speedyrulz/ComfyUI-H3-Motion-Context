@@ -77,6 +77,14 @@ class Controller {
   }
 }
 await app.ext.beforeRegisterNodeDef(Controller, { name: "MiniMaxH3MotionContextChain" });
+// a workflow opens: Chain is made first, its Load and Save come after
+graph._nodes.length = 0;
+const opened = new Controller(5);
+assert.match(opened.meta.textContent, /exactly one Load and one Save/);
+graph._nodes.push(load, save);
+app.ext.afterConfigureGraph?.();
+assert.equal(opened.meta.textContent, "Load 0 / Save 1");
+graph._nodes.splice(graph._nodes.indexOf(opened), 1);
 const one = new Controller(3), two = new Controller(4);
 let resolve;
 lookup = () => new Promise((r) => { resolve = r; });

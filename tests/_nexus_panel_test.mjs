@@ -1417,6 +1417,29 @@ async function test(app, api) {
     api.fetchApi = real;
     check(two.every((n) => !of(n).includes("Reading its settings") && of(n).includes("block mode")), "and both show them");
   }
+  {
+    // ---- an upscale that goes on with smaller tiles ----
+    videos = { clips: 1, states: [{ clip: 1, state: "stale" }], videos: { clips: {} } };
+    const n = await fresh(38);
+    queue.length = 0;
+    n.field("[data-upmain]").click();
+    await wait(60);
+    const [, id, graph] = queue.at(-1), ui = JSON.parse(graph[n.id].inputs.nexus_ui);
+    check(ui.job.kind === "upscale", "the run is an upscale");
+    emit("execution_start", { prompt_id: id });
+    emit("h3mc-nexus/status", { stage: "started", io_id: ui.io_id, request_id: ui.job.request_id, prompt_id: id });
+    const boxes = () => Object.fromEntries([...n.root.querySelectorAll(".nx-stagebox")].map((el) =>
+      [el.querySelector("b").textContent, [el.classList[1], el.querySelector("span").textContent].join(": ")]));
+    const stage = (text) => emit("h3mc.upscale", { node: n.id, stage: text });
+    const step = (value) => emit("progress", { node: n.id, prompt_id: id, value, max: 4 });
+    stage("upscaling 2x"); stage("refining"); step(1);
+    check(boxes().Refine === "live: step 1 of 4" && boxes().Upscale.startsWith("done"), "the refine counts its steps: " + JSON.stringify(boxes()));
+    stage("refining with smaller tiles, graphics memory ran out");
+    check(boxes().Refine.includes("smaller tiles") && boxes().Upscale.startsWith("done"), "out of memory: the note is under Refine: " + JSON.stringify(boxes()));
+    step(1);
+    check(boxes().Refine === "live: step 1 of 4" && boxes().Upscale.startsWith("done"), "and the steps count on: " + JSON.stringify(boxes()));
+    emit("execution_error", { prompt_id: id, node_id: String(n.id), exception_message: "x" });
+  }
   for (const n of nodes) n.onRemoved();
 }
 
