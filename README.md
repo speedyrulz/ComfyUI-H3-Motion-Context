@@ -1868,7 +1868,8 @@ asks one short question, then shows the LLM one small red picture.
   of a cent.
 - It loads the model with the Enhancer's context size. Story uses at least 24576,
   so on a card that is nearly full Story can still be too tight.
-- It waits for a render or Story to finish, and stops when a render starts.
+- It can't run during a render or while Story writes, and it stops when a render
+  starts.
 
 <details><summary>Why it has to be a capable model</summary>
 
