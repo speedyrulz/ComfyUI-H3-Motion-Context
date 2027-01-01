@@ -371,10 +371,52 @@ Some options need another pack:
   join is kept at full attention without any setup. **Memory** plans for an 8,
   16, 24 or 32 GB card.
 - **Presets** keep your models and settings, not your prompt or pictures.
+  - You can export them, and restore one you deleted. See
+    [Export and backups](#export-and-backups).
 - **Files** go in `output/Nexus/<chain folder>`.
   - Copies you save from a player go in `output/Nexus/kept`.
   - Pieces you cut with **Clip** go in `output/Nexus/cuts`.
   - Movies made from the scene bar go in `output/Nexus/movies`.
+
+</details>
+
+### Export and backups
+
+At the bottom of **Presets** in Nexus:
+
+- **Export** downloads one file, such as `Nexus setup 2027-01-31.json`, with your
+  presets, looks, system prompts (Story's too) and settings. Use it to move to
+  another PC, or to keep a copy off this one.
+- **Import** first shows what is in such a file, then asks:
+  - **Add to mine** adds what is new and changes nothing you have. Where yours is
+    different under the same name, the new one arrives as `Name (2)`.
+  - **Replace mine** makes your setup the file's. Yours is backed up first.
+- **Restore a backup** lists the backups Nexus makes by itself.
+  - **Bring back what is missing** brings back only what is not here now, such as
+    a preset you deleted.
+  - **Go back to this** makes everything as it was then.
+
+API keys are never in these files. On a new PC, type them once more.
+
+<details><summary>What is in the file, and when backups are made</summary>
+
+- A backup is made before the first change of a day, and before a delete, saving
+  over a preset or system prompt, an import or a restore. The newest 14 daily ones
+  and the newest 20 others are kept, in
+  `ComfyUI/user/h3_motion_context/nexus/backups`.
+- They are on the same disk, so they undo mistakes, not a dead drive. Export is
+  for that.
+- An exported file leaves out what belongs to one PC: where llama-server is,
+  server addresses, extra flags, GPU layers, which kind of LLM is picked, and any
+  folder or key in a plugin's settings. Set those up again on a new PC. A restored
+  backup brings all but the keys back.
+- It holds the names of your models and LoRAs, not the files. A preset can show a
+  model as missing on another PC.
+- A system prompt file that can't be read as UTF-8 text is not in it, and is
+  never changed or deleted by an import.
+- After **Replace mine** or **Go back to this**, reload any other open ComfyUI tab.
+  It still has the old settings, and would save them again.
+- The file says `"format": 1`. Later versions of this pack will go on reading it.
 
 </details>
 
