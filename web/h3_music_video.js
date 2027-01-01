@@ -1206,10 +1206,10 @@ function createPanel(node) {
   }
 
   // ---- Render ----
-  // while a job runs: the workers it does without
+  // while a job runs: the workers it does without at the moment
   function leftOut() {
     const list = ["render", "upscale"].includes(job?.kind) && Array.isArray(job.left_out) ? job.left_out : [];
-    return list.length ? `<p class="dim small why">Not used for this job: ${list.map((w) => `${esc(w.name)} (${esc(w.why)})`).join("; ")}</p>` : "";
+    return list.length ? `<p class="dim small why">Not used right now: ${list.map((w) => `${esc(w.name)} (${esc(w.why)})`).join("; ")}</p>` : "";
   }
   function gpuRow() {
     if (job) return leftOut();
