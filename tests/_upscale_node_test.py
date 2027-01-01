@@ -824,14 +824,24 @@ def stopped_decode_checks(up, run):
         made = up.plan.read_json(up._manifest_path(root, index))
         assert made["mp4_done"] and not any(
             k.startswith("frames_") for k in made), made
+        assert not os.path.exists(os.path.join(
+            up.plan.clip_dir(root, index), "decode.json"))
     for index in (1, 2):
         up.redo_clip("h3_context", index)
         stop(index, vae="standard")
         assert resumed_at(index, vae="sol") == 0, \
             "clip %d mixes two video VAEs" % index
+    # stopped while only its video is made again, a finished upscale keeps its
+    # record as it is: the time in it says when the upscale was made
+    record = up._manifest_path(root, 2)
+    was = up.plan.stamp(record)
+    shutil.rmtree(os.path.join(up.plan.clip_dir(root, 2), "frames"))
+    stop(2, crf=20)
+    assert up.plan.stamp(record) == was, "a stopped redo marks it as new"
+    assert resumed_at(2, crf=20) == 100
     # all its frames are there: only the video is made again, whatever VAE
     # is loaded now
-    assert resumed_at(2, vae="standard", crf=20) == 124
+    assert resumed_at(2, vae="standard", crf=22) == 124
     # frames from before the lead-in still go, once
     made = up.plan.read_json(up._manifest_path(root, 2))
     made.pop("decode")

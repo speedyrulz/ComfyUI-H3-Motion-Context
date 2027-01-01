@@ -952,6 +952,13 @@ def _keep_copy(low, root, which):
 _SOURCE_LOCK = threading.Lock()
 
 
+def _forget(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def _remove_tree(folder, action):
     """Deletes a folder. False when it was not there. When a file in it is
     locked (open in a player, say), the error names the folder and the step
@@ -2386,6 +2393,9 @@ class MiniMaxH3ChainUpscale:
         cdir = plan.clip_dir(root, index)
         os.makedirs(cdir, exist_ok=True)
         manifest_path = _manifest_path(root, index)
+        # about the frames of a stopped decode. Not in the manifest: its time
+        # says when the upscale was made, also to programs that share it
+        notes_path = os.path.join(cdir, "decode.json")
         source = plan.stamp(found[index])
         prev_latent = plan.clip_latent(root, index - 1) if joined else None
         previous = plan.stamp(prev_latent) if prev_latent else None
@@ -2512,6 +2522,7 @@ class MiniMaxH3ChainUpscale:
                 "latent_done": True, "settings": settings, "source": source,
                 "previous": previous, "blended": blended,
             }
+            _forget(notes_path)
             plan.write_json(manifest_path, manifest)
             mm.soft_empty_cache()
 
@@ -2522,13 +2533,14 @@ class MiniMaxH3ChainUpscale:
                     "result": (latent_path, None)}
 
         cold = joined and manifest.get("decode") not in DECODE_OK
-        if cold and manifest.get("frames_decode") != DECODE_METHOD:
+        notes = plan.read_json(notes_path)
+        if cold and notes.get("frames_decode") != DECODE_METHOD:
             # frames decoded before the lead-in are brighter at the start
             _remove_tree(frames_dir, "clearing cold-start frames")
             # the ones made from here on are not, so a decode that stops
             # partway carries on from them
-            manifest["frames_decode"] = DECODE_METHOD
-            plan.write_json(manifest_path, manifest)
+            notes["frames_decode"] = DECODE_METHOD
+            plan.write_json(notes_path, notes)
         if cold or not plan.mp4_valid(manifest, mp4_key, mp4_path):
             report("decoding to disk")
             # everything out of VRAM and RAM before the decode: with the
@@ -2543,15 +2555,15 @@ class MiniMaxH3ChainUpscale:
                 # one clip's frames all come from one video VAE: two would
                 # show as a jump in color or sharpness
                 vae_id = plan.video_vae_id(vae)
-                if manifest.get("frames_vae") not in (None, vae_id) \
+                if notes.get("frames_vae") not in (None, vae_id) \
                         and _remove_tree(frames_dir,
                                          "clearing another VAE's frames"):
                     _LOG.info("%s: clip %d: another video VAE than the "
                               "stopped decode's, starting it again", PREFIX,
                               index)
-                if manifest.get("frames_vae") != vae_id:
-                    manifest["frames_vae"] = vae_id
-                    plan.write_json(manifest_path, manifest)
+                if notes.get("frames_vae") != vae_id:
+                    notes["frames_vae"] = vae_id
+                    plan.write_json(notes_path, notes)
             os.makedirs(frames_dir, exist_ok=True)
             t_decode = time.perf_counter()
             frames, led = _decode_clip(
@@ -2636,9 +2648,6 @@ class MiniMaxH3ChainUpscale:
             if os.path.normcase(old) != os.path.normcase(mp4_path) \
                     and os.path.isfile(old):
                 os.remove(old)      # the same clip in its old container
-            # notes for a stopped decode only
-            manifest.pop("frames_decode", None)
-            manifest.pop("frames_vae", None)
             manifest.update({"mp4_done": True, "mp4_key": mp4_key,
                              "frames": int(frames),
                              "file": os.path.basename(mp4_path),
@@ -2651,6 +2660,7 @@ class MiniMaxH3ChainUpscale:
                              "decode": (DECODE_METHOD
                                         if led or not joined else "cold")})
             plan.write_json(manifest_path, manifest)
+            _forget(notes_path)
             if not keep_frames:
                 shutil.rmtree(frames_dir, ignore_errors=True)
         del video

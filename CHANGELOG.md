@@ -66,7 +66,7 @@ finished clips, shots and upscales stay finished. Workers need this version too.
   upload no longer puts a worker out, and a full disk here isn't blamed on the
   workers. A skipped shot no longer keeps a CPU core busy for the rest of the job.
 - The first Analyse is a few seconds faster.
-- Working folders a crash left in `output` (`.nexus-` and eight characters) are
+- Working folders a crash left in `output` (`.nexus-` and eight of 0-9 and a-f) are
   removed a week later, when the next render starts.
 
 **Upscaling**
