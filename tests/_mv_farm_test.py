@@ -459,16 +459,17 @@ def fail_checks(m, a, b):
     a.reset(), b.reset()
     a.set(fail={"prompt 1": 1, "prompt 2": 1})
     m.use(a, master=False)
-    m.job(error=True)
+    out = m.job()
     p = m.J.load_progress(m.id)
-    check("a shot that fails with nobody else to try it ends the job with "
-          "its error, which names the shot and the GPU",
-          "failed on GPU A" in str(m.error)
-          and "no memory left" in str(m.error)
-          and "Shot" in str(m.error)
-          and p["last_error"]["text"] == str(m.error)
-          and p["last_error"]["shot"] in ("s1", "s2")
-          and p["running"] is None, (m.error, p["last_error"]))
+    check("a shot that fails with nobody else to try it is left out, with "
+          "its reason, the shot and the GPU",
+          out["failed"] == [{"shot": "s1", "text": p["failed"]["s1"]["text"]}]
+          and out["notes"][0] == "Shot 1 failed on GPU A: the graphics card "
+          "has no memory left" and list(p["failed"]) == ["s1"]
+          and p["last_error"] is None and p["running"] is None, (out, p))
+    check("the second failure puts the worker out, and this PC makes that "
+          "shot", out["gpus"] == {"This PC": 1} and m.right("s2")
+          and "in a row" in out["notes"][-1], out)
 
     m.project([(0, CUT, {})])
     a.reset()
@@ -679,7 +680,7 @@ def left_checks(m, a):
 
 
 def error_waits_checks(m, a, b):
-    """An error lets the shots being made finish, and starts no other."""
+    """A shot that failed everywhere: the others are made all the same."""
     m.project(CUTS)
     a.reset(), b.reset()
     a.set(fail={"*": 0}, hold=["*"])
@@ -705,18 +706,226 @@ def error_waits_checks(m, a, b):
                 m.on = lambda e: None
                 go(e)
     m.on = both
-    m.job(error=True)
+    out = m.job()
     st = m.status()
-    done = [e["shot"] for e in m.events if e.get("stage") == "shot"
-            and e["state"] == "done"]
-    check("the job ends with an error after what was running is finished "
-          "and stored", m.error is not None and done and all(
-              st[s] == "done" for s in done)
-          and m.J.load_progress(m.id)["running"] is None, (m.error, st))
+    bad = [f["shot"] for f in out["failed"]]
+    check("a shot that failed on two GPUs is left out, and every other run "
+          "is finished", len(bad) == 1 and all(
+              (st[s] == "done") == (s not in bad + out["after"])
+              for s in RUNS) and out["after"] == {
+                  "s1": ["s2", "s3"], "s6": ["s7"]}.get(bad[0], [])
+          and m.J.load_progress(m.id)["running"] is None, (out, st))
     check("a worker where two shots in a row failed gets no more", any(
         "in a row" in x["why"] for x in m.events[-1]["left_out"])
         or sum(e[0] == "start" for e in a.set()["log"]) == 1,
         m.events[-1]["left_out"])
+
+
+def carry_on_checks(m, a, b):
+    """One bad shot does not end the night."""
+    bad = {}
+
+    def hook(what, st, send):
+        k = (what, st["user_prompt"])
+        if bad.get(k):
+            bad[k] -= 1
+            raise RuntimeError("out of memory here")
+    m.hook = hook
+
+    def failing(what, *shots, times=99):
+        bad.clear()
+        bad.update({(what, "prompt " + s[1:]): times for s in shots})
+
+    def listed():
+        return {k: v["kind"] for k, v in m.J.load_progress(m.id)[
+            "failed"].items()}
+    cleaned = []
+    m.R._clean_up = lambda: cleaned.append(1)
+
+    # one GPU, and a run that fails in its middle
+    m.project(CUTS)
+    m.use(master=None)
+    failing("render", "s2")
+    out = m.job()
+    check("one GPU: a bad shot and what carries on from it are left out, the "
+          "rest is made", out["made"] == ["s1", "s4", "s5", "s6", "s7"]
+          and out["failed"] == [{"shot": "s2", "text": "out of memory here"}]
+          and out["after"] == ["s3"] and out["skipped"] == [], out)
+    check("the notes say so", out["notes"] == [
+        "Shot 2 failed: out of memory here",
+        "Shot 3 carries on from a failed shot and waits.",
+        "Try again with the same button, or with the button on the shot."],
+        out["notes"])
+    said = [e for e in m.events if e["state"] == "failed"]
+    check("the panel hears of it at once", len(said) == 1
+          and (said[0]["stage"], said[0]["shot"], said[0]["error"])
+          == ("shot", "s2", "out of memory here"), said)
+    check("the memory is cleared after a failed shot too", len(cleaned) == 6,
+          cleaned)
+    said = raises(ValueError, m.M.build, m.id)
+    check("the movie is not made with a gap, and names it",
+          "Shots 2 and 3 not rendered" in said, said)
+    bad.clear()
+    m.J.set_failed(m.id, "gone", "render", "x")     # deleted in the list
+    out = m.job()
+    check("the next Render makes exactly the rest", out["made"]
+          == ["s2", "s3"] and listed() == {}
+          and set(m.status().values()) == {"done"}, out)
+
+    # two GPUs, two runs
+    m.project(CUTS)
+    a.reset()
+    a.set(fail={"prompt 1": 9, "prompt 6": 9})
+    failing("render", "s1", "s6")
+    m.use(a)
+    out = m.job()
+    check("two GPUs, two runs: each bad shot holds up its own run only",
+          out["made"] == ["s4", "s5"]
+          and [f["shot"] for f in out["failed"]] == ["s1", "s6"]
+          and out["after"] == ["s2", "s3", "s7"], out)
+    check("and no GPU is blamed for them", m.events[-1]["left_out"] == [],
+          m.events[-1]["left_out"])
+    a.reset()
+
+    # all of them were finished, and only look different now
+    m.project(CUTS)
+    m.use(master=None)
+    bad.clear()
+    m.job()
+    m.change(lambda p: [s.update(prompt=s["prompt"] + " again",
+                                 prompt_edited=True)
+                        for s in p["shots"] if s["id"] in ("s1", "s2", "s4")]
+             and None)
+    bad[("render", "prompt 1 again")] = 1
+    out = m.job(shots="changed")
+    check("a shot made again fails: what carries on from its old clip is not "
+          "made twice", out["made"] == ["s4"] and out["after"]
+          == ["s2", "s3"] and m.status()["s1"] == "look"
+          and m.status()["s3"] == "done" and listed() == {"s1": "render"},
+          (out, m.status()))
+    out = m.job("upscale")
+    check("an upscale of its old clip does not hide that", len(out["made"])
+          == 7 and listed() == {"s1": "render"}, listed())
+    m.job(shots="changed")
+    check("until it is rendered", listed() == {}
+          and set(m.status().values()) == {"done"}, listed())
+
+    # upscales
+    m.change(lambda p: p["settings"].update(upscale_steps=5))
+    failing("upscale", "s2", times=1)
+    bad[("upscale", "prompt 2 again")] = 1
+    out = m.job("upscale")
+    check("an upscale that fails: the same", out["made"]
+          == ["s1", "s4", "s5", "s6", "s7"] and out["after"] == ["s3"]
+          and out["skipped"] == [] and out["notes"] == [
+              "Shot 2 failed: out of memory here",
+              "Shot 3 carries on from a failed shot and waits.",
+              "Try again with the same button."]
+          and listed() == {"s2": "upscale"}, (out, listed()))
+    said = raises(ValueError, m.M.build, m.id, True)
+    check("the upscaled movie names them too", "Shots 2 and 3 not upscaled"
+          in said, said)
+    out = m.job("upscale")
+    check("the next one finishes them", len(out["made"]) == 7
+          and sum(e[3] == "latent" for e in m.log) == 2
+          and listed() == {}, (out, m.log))
+
+    # five in a row
+    single = [(60 * k, CUT, {}) for k in range(7)]
+    every = ["s%d" % k for k in range(1, 8)]
+    m.project(single)
+    failing("render", *every)
+    m.job(error=True)
+    p = m.J.load_progress(m.id)
+    check("five failures in a row stop the job", str(m.error)
+          == "[Music Video] 5 shots in a row failed, so the job stopped. The "
+          "last one: Shot 5 failed: out of memory here"
+          and len(p["failed"]) == 5 and p["last_error"]["shot"] == "s5"
+          and p["last_error"]["text"] == str(m.error), (m.error, p))
+    failing("render", *[s for s in every if s != "s4"])
+    out = m.job()
+    check("a finished shot in between starts the count again",
+          out["made"] == ["s4"] and len(out["failed"]) == 6, out)
+    failing("render", "s1", "s2")
+    m.job(shots=["s1", "s2"], error=True)
+    p = m.J.load_progress(m.id)
+    check("when not one shot is made the job ends with the first error",
+          str(m.error) == "out of memory here"
+          and p["last_error"]["shot"] == "s1" and len(p["failed"]) == 6,
+          (m.error, p))
+
+    # Stop keeps what is written down
+    m.project(single)
+    failing("render", "s1")
+    on(m, lambda e: e["stage"] == "shot" and e["shot"] == "s2",
+       lambda e: base.STOP.__setitem__(0, True))
+    m.job(error=True)
+    base.STOP[0] = False
+    check("Stop after a failure is a stop, and the failure stays listed",
+          type(m.error) is base.Interrupted and listed() == {"s1": "render"}
+          and m.J.load_progress(m.id)["last_error"] is None, m.error)
+
+    # a full disk, as what is behind another error
+    def full(what, st, send):
+        try:
+            raise OSError(errno.ENOSPC, "No space left")
+        except OSError as e:
+            raise RuntimeError("could not save") from e
+    m.project(single)
+    m.hook = full
+    m.job(error=True)
+    check("a full disk ends the job at once, also as a cause", str(m.error)
+          == "could not save" and list(listed()) == ["s1"], (m.error,
+                                                             listed()))
+    a.reset()
+    a.set(hold=["*"])
+    m.use(a)
+
+    def later(what, st, send):
+        a.until(lambda s: any(e[0] == "start" for e in s["log"]))
+        threading.Timer(0.2, a.set, kwargs={"hold": []}).start()
+        full(what, st, send)
+    m.hook = later
+    m.job(error=True)
+    st = m.status()
+    check("what is being made then is finished and stored, and no other "
+          "started", str(m.error) == "could not save"
+          and sorted(st.values()) == ["done"] + ["missing"] * 6, st)
+    m.hook = lambda what, st, send: None
+    m.R._clean_up = lambda: None
+    a.reset()
+
+    # the files of one shot cannot be gathered
+    m.project(single[:3])
+    m.use(a, master=False)
+    pack, held = m.R._Render.pack, []
+
+    class Tensor:
+        pass
+
+    def deeper():
+        latent = Tensor()
+        held.append(weakref.ref(latent))
+        raise ValueError("no such picture")
+
+    def torn(self, row, *args):
+        if row["id"] == "s2":
+            deeper()
+        return pack(self, row, *args)
+    alive = []
+
+    def look(e):
+        if e["shot"] == "s3" and not alive:
+            gc.collect()
+            alive.append([r() is not None for r in held])
+    m.R._Render.pack, m.on = torn, look
+    out = m.job()
+    m.R._Render.pack = pack
+    check("a shot that cannot be sent is left out alone, and lets go of its "
+          "memory", out["made"] == ["s1", "s3"] and alive == [[False]]
+          and out["notes"][0] == "Shot 2 failed: no such picture",
+          (out, alive))
+    a.reset()
 
 
 def lost_checks(m, a, folder):
@@ -1860,6 +2069,9 @@ def rule_checks(m):
         def where(self, row):
             return self.at
 
+        def label(self, row):
+            return row["id"]
+
         def model_before(self, row):
             return self.before
 
@@ -1869,6 +2081,8 @@ def rule_checks(m):
         job = Job()
         job.before, job.at = before and list(before), where
         f = F.Farm(job, {}, lambda **k: None)
+        f._project = lambda: types.SimpleNamespace(
+            set_failed=lambda *a: None, set_running=lambda *a: None)
         f.quants, f.takes_part, f.master.model = quants, takes_part, theirs
         for k, state in enumerate(states):
             g = F._Gpu("AB"[k], "local")
@@ -1890,6 +2104,7 @@ def rule_checks(m):
           F._Gpu("This PC").ready and not F._Gpu("A", "local").ready
           and not F._Gpu("A", None).ready)
     stuck, count = [], 0
+    F.log.disabled = True       # a traceback for each shot that is given up
     for states in itertools.product(("new", "idle", "busy", "out"), repeat=2):
         for part, before, where, failed, first in itertools.product(
                 (True, False), (None, own, theirs, ("other", 1)),
@@ -1899,7 +2114,9 @@ def rule_checks(m):
             shot = f.shots[0]
             shot.where = where
             if failed and not f._others(shot):
-                continue            # _over() ends the job with its error
+                if not f._over() or shot.state != "failed":
+                    stuck.append((states, part, "never given up"))
+                continue
             count += 1
             # a GPU that is not ready says so soon, or is out; one that is
             # busy is asked again. Everybody else takes the shot when asked.
@@ -1909,6 +2126,7 @@ def rule_checks(m):
             there = [g for g in f._others(shot) if g.ready and not g.busy]
             if not (idle or soon or come and not there):
                 stuck.append((states, part, before, where, failed, first))
+    F.log.disabled = False
     check("in none of %d states a shot waits for nobody" % count,
           count > 500 and not stuck, stuck[:3])
     for text, more, want in (
@@ -1943,9 +2161,71 @@ def rule_checks(m):
     every[1].model = ("sub/q4", 5)
     check("who may make it: a folder is written with either slash",
           takers(f, every) == [0, 1, 0])
+    # the last GPU for a shot that failed here is away for a moment only
+    f, every = farm(("out",), failed=(0,))
+    f.shots[0].why = RuntimeError("x")
+    check("a shot that failed is given up when the only other GPU is out: "
+          "the job never waits for it", f._over() and f.error is None
+          and f.shots[0].state == "failed" and f.bad == 1)
+    f, every = farm(("idle", "idle"))
+    every[1].strikes = 1        # from a shot before this one
+    for g in every[1:]:
+        this = F._Try(f.shots[0], g, 1, "")
+        f.running = [this]
+        with f.lock:
+            f._strike(this, RuntimeError("x"), "x")
+        if g is every[1]:
+            check("two failures in a row still put a worker out", g.out)
+    f.shots[0].failed, every[1].strikes = [every[1]], 0     # it made another
+    with f.lock:
+        f.running = [this]
+        f._strike(this, RuntimeError("x"), "x")
+    check("a shot that fails on a second GPU is no strike for either, and "
+          "none goes below zero", [g.strikes for g in every] == [0, 0, 0]
+          and not every[2].out, [g.strikes for g in every])
     Job.model_before = lambda self, row: 1 / 0
     check("a record that cannot be read counts as the project's model",
           takers(*farm(("idle", "idle"), before=own)) == [1, 0, 1])
+
+
+def wait_checks(m):
+    """A failed shot and its run, in every state of the shots before."""
+    import itertools
+    F = m.F
+
+    class Job:
+        kind, plan_id = "render", "p"
+        todo = [{"id": "%s%d" % (c, k), "chain": c, "clip": k,
+                 "first": k == 1, "sampled": 50}
+                for c in "xy" for k in (1, 2, 3)]
+
+        def where(self, row):
+            return F.ANY
+
+        def blocked(self, row):
+            return False            # an older clip is there to go on from
+    wrong = []
+    for x1, x2 in itertools.product(("done", "failed", "skipped"), repeat=2):
+        f = F.Farm(Job(), {}, lambda **k: None)
+        s = {x.row["id"]: x for x in f.shots}
+        s["x1"].state = x1
+        if x1 == "failed":
+            f._next(f.master)
+            fine = s["x2"].state == "skipped" and s["x2"].after
+        else:
+            s["x2"].state = x2
+            f._next(f.master)
+            fine = True
+        gone = "failed" in (x1, x2)
+        fine = fine and (s["x3"].state == "skipped") == s["x3"].after == gone
+        fine = fine and f._next(f.master) is s["y1" if gone else "x3"]
+        for k in ("y1", "y2", "y3") if gone else ():
+            s[k].state = "done"
+        if not fine or f._over() != gone:
+            wrong.append((x1, x2, {k: (v.state, v.after)
+                                   for k, v in s.items()}))
+    check("after a failed shot its run waits, other runs do not, and the job "
+          "ends", not wrong, wrong)
 
 
 def skip_checks(m):
@@ -2010,13 +2290,15 @@ def main():
                     (plain_checks, (a,)), (out_checks, (a, b)),
                     (login_checks, (a,)), (fail_checks, (a, b)),
                     (error_waits_checks, (a, b)),
+                    (carry_on_checks, (a, b)),
                     (memory_checks, (a,)), (disk_checks, (a, b)),
                     (patience_checks, ()), (left_checks, (a,)),
                     (lost_checks, (a, folder)), (queue_checks, (a,)),
                     (stop_checks, (a, b)), (drop_checks, (a,)),
                     (take_checks, (a,)), (song_checks, (a,)),
                     (upscale_checks, (a, b)), (card_checks, (a, b)),
-                    (rule_checks, ()), (skip_checks, ()), (quant_checks, (a, b)),
+                    (rule_checks, ()), (wait_checks, ()),
+                    (skip_checks, ()), (quant_checks, (a, b)),
                     (stay_checks, (a, b))):
                 if not only or part.__name__.split("_")[0] in only:
                     t = time.monotonic()

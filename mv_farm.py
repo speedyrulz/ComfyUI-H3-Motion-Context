@@ -40,10 +40,20 @@ asking takes the answer away. It tells the others with the event `stop`.
 
 WHAT GOES WRONG
 
-A shot that fails is tried once more, on another GPU; then the job ends with
-its error once the shots being made are finished. So it does at once when
-the disk of this PC is full: no other GPU would help. A worker that does not
-answer, or whose shot stands still, is left out and its shot goes back.
+A shot that fails is tried once more, on another GPU. If it fails there too,
+or nobody else is left right now, it is written down as failed and the job
+goes on without it: an absent worker is never waited for. What comes after it
+in its run waits for a later job, also when an older clip of it could be
+carried on from, since the next good take would make all of that old again.
+
+The job ends with an error, once the shots being made are finished, when the
+disk of this PC is full, which no other GPU would help, and when IN_A_ROW
+shots failed with none finished in between: then it is not the shots. (A
+library can report a full disk in words of its own; that ends the same way.)
+So it does when not one shot could be made.
+
+A worker that does not answer, or whose shot stands still, is left out and
+its shot goes back.
 """
 
 import base64
@@ -84,6 +94,7 @@ JOIN = 5.0                  # seconds Stop waits for the workers' threads
 TIMEOUT = 20.0              # seconds one request may take
 ASK = 9.0                   # seconds the panel's list of GPUs may take
 TRIES = 3                   # times a shot may come back because of a change
+IN_A_ROW = 5                # failed shots before the job stops
 ANSWER_MAX = 64 << 20       # bytes of an answer that is not a file
 # a disk of this PC that takes nothing more, whoever makes the shot
 FULL = (errno.ENOSPC, errno.EDQUOT, errno.EROFS)
@@ -128,6 +139,19 @@ class Changed(Exception):
 
 class Stopped(Exception):
     """The job is over."""
+
+
+def _full(error):
+    """Whether a disk of this PC that takes nothing more is behind it."""
+    left, seen = [error], set()
+    while left:
+        e = left.pop()
+        if e is not None and id(e) not in seen:
+            if isinstance(e, OSError) and e.errno in FULL:
+                return True
+            seen.add(id(e))
+            left += [e.__cause__, e.__context__]
+    return False
 
 
 def plain(data, keys):
@@ -689,11 +713,13 @@ class _Gpu:
 
 class _Shot:
     def __init__(self, row):
-        self.row, self.state = row, "waiting"   # running, done, skipped
+        # then running, and done, skipped or failed
+        self.row, self.state = row, "waiting"
         self.where = None
         self.goes_on = False    # the shot before it is there to go on from
         self.failed = []        # the GPUs it failed on, and
         self.why = None         # the last error
+        self.after = False      # skipped, because one before it failed
         self.first = False      # the user wants it again now
         self.back = 0
 
@@ -719,7 +745,8 @@ class Farm:
         self.shots = [_Shot(r) for r in job.todo]
         self.running = []
         self.attempt = 0
-        self.error = None       # (shot, exception)
+        self.error = None       # (shot, exception) that ends the job
+        self.bad = 0            # failed shots in a row
         self.left_out = []
         self.notes = []
         self.master = _Gpu(MASTER)
@@ -737,6 +764,9 @@ class Farm:
         R._stop_check()
         R._aside("clear out old working folders", lambda: work_dirs.sweep(
             view.output_dir(), STAGING))
+        R._aside("forget the last failures", self._project().clear_failed,
+                 self.job.plan_id, self.job.kind,
+                 [s.row["id"] for s in self.shots])
         self._gather()
         try:
             while True:
@@ -752,6 +782,9 @@ class Farm:
                 self._here(this)
         finally:
             self._close()
+        failed = [s for s in self.shots if s.state == "failed"]
+        if self.error is None and failed and not self._done():
+            self.error = (failed[0], failed[0].why)
         if self.error is not None:
             shot, error = self.error
             R._aside("save the error", self._project().set_error,
@@ -762,7 +795,10 @@ class Farm:
         return {"made": [s.row["id"] for s in self.shots
                          if s.state == "done"],
                 "skipped": [s.row["id"] for s in self.shots
-                            if s.state == "skipped"],
+                            if s.state == "skipped" and not s.after],
+                "failed": [{"shot": s.row["id"], "text": str(s.why)[:2000]}
+                           for s in failed],
+                "after": [s.row["id"] for s in self.shots if s.after],
                 "gpus": {g.name: g.made for g in every if g.made},
                 "notes": self.notes + ["%s was not used: %s." % (
                     x["name"], x["why"].rstrip(".")) for x in self.left_out]}
@@ -936,23 +972,29 @@ class Farm:
             return True
         for s in self.shots:
             if s.state == "waiting" and s.failed and not self._others(s):
-                self.error = (s, s.why)     # the other GPU is gone by now
-                return True
-        return all(s.state in ("done", "skipped") for s in self.shots)
+                self._gave_up(s, s.why)     # the other GPU is gone by now
+        return self.error is not None or all(
+            s.state in ("done", "skipped", "failed") for s in self.shots)
 
     def _next(self, gpu):
         """The shot this GPU should make now, or None."""
         chains, ready = {}, []
         for s in self.shots:
             left = chains.setdefault(s.row["chain"], [])
-            if s.state in ("done", "skipped"):
+            if s.state in ("done", "skipped", "failed"):
                 continue
             left.append(s)
             if len(left) > 1 or s.state != "waiting":
                 continue
-            # Only a skip in its own run can stop it. Asked once: it reads
-            # the whole project, and the shots before this one are settled.
+            # Only what was left out in its own run can stop it. Asked once:
+            # blocked() reads the whole project, and the shots before this
+            # one are settled.
             if not s.goes_on:
+                if any(o.state == "failed" and o.row["chain"]
+                       == s.row["chain"] for o in self.shots):
+                    s.state, s.after = "skipped", True
+                    left.pop()
+                    continue
                 if any(o.state == "skipped" and o.row["chain"]
                        == s.row["chain"] for o in self.shots) \
                         and self.job.blocked(s.row):
@@ -1054,8 +1096,13 @@ class Farm:
 
     def _finish(self, this, result):
         this.gpu.made += 1
-        this.gpu.strikes = 0
+        this.gpu.strikes = self.bad = 0
         self._end(this, "done")
+        if self.job.kind == "upscale":      # a render's is gone with save_made
+            from . import mv_render as R
+            R._aside("forget that the shot failed",
+                     self._project().clear_failed, self.job.plan_id,
+                     self.job.kind, [this.shot.row["id"]])
         self._tell(this, stage="shot", state="done", result=result,
                    note=self.job.label(this.shot.row),
                    seconds=round(time.monotonic() - this.since, 1))
@@ -1079,10 +1126,32 @@ class Farm:
         this.shot.where, this.shot.goes_on = None, False
         self._end(this, "waiting")
 
-    def _fail(self, this, error):
+    def _gave_up(self, shot, error):
+        """The shot is not made in this job. The others go on, unless too
+        many failed."""
+        from . import mv_render as R
+        vram.forget_frames(error)   # it is kept until the job is over
+        name, text = self.job.label(shot.row), str(error)[:2000]
+        log.warning("[Music Video] %s failed and is left out of this job.",
+                    name, exc_info=error)
+        shot.state, shot.why = "failed", error
+        self.bad += 1
+        if not self.closed:
+            R._aside("note the failed shot", self._project().set_failed,
+                     self.job.plan_id, shot.row["id"], self.job.kind, text)
+        if self.bad >= IN_A_ROW and self.error is None:
+            self.error = (shot, RuntimeError(
+                "[Music Video] %d shots in a row failed, so the job stopped. "
+                "The last one: %s" % (self.bad, R.failure(name, text))))
+
+    def _fail(self, this, error, whole=False):
+        """whole: no other shot could be made either."""
         self._end(this, "failed")
-        if self.error is None:
+        if whole and self.error is None:
             self.error = (this.shot, error)
+        self._gave_up(this.shot, error)
+        self._tell(this, stage="shot", state="failed", error=str(error)[:2000],
+                   note=self.job.label(this.shot.row))
 
     def _strike(self, this, error, text, ours=False):
         """ours: it was this PC's own trouble, which says nothing about the
@@ -1094,6 +1163,9 @@ class Farm:
         shot.failed.append(gpu)
         shot.why = error
         gpu.strikes += not ours
+        if len(shot.failed) > 1:    # then it is the shot, not the GPUs
+            for g in shot.failed:
+                g.strikes = max(0, g.strikes - 1)
         if gpu.strikes >= 2 and gpu is not self.master:
             self._leave_out(gpu, "two shots in a row failed there: %s"
                             % text[:300])
@@ -1131,9 +1203,10 @@ class Farm:
             raise                   # Stop; _close does the rest
         except Exception as e:
             with self.lock:
-                self._strike(this, e, str(e))
-            if self.error is not None and self.error[1] is e:
-                return
+                if _full(e):
+                    self._fail(this, e, whole=True)
+                else:
+                    self._strike(this, e, str(e))
         else:
             with self.lock:
                 self._finish(this, result)
@@ -1223,7 +1296,7 @@ class Farm:
             except Exception as e:
                 # this PC's own trouble: another GPU would not help
                 with self.lock:
-                    self._fail(this, e)
+                    self._fail(this, e, whole=_full(e))
                 return
             client.send_files(files)
             self._same_song(gpu, parcel)
@@ -1280,8 +1353,8 @@ class Farm:
                 "or save its files: %s" % (self.job.label(this.shot.row),
                                            gpu.name, e))
             with self.lock:
-                if e.errno in FULL:
-                    self._fail(this, error)
+                if _full(e):
+                    self._fail(this, error, whole=True)
                 else:
                     self._strike(this, error, str(error), ours=True)
         except Exception as e:
@@ -1392,5 +1465,7 @@ class Farm:
 
 def run(job, ctx, send):
     """Makes the shots of a job (mv_render._Render or _Upscale) on every GPU
-    that can be used. -> {"made", "skipped", "gpus", "notes"}."""
+    that can be used. -> {"made", "skipped": those the user gave up, "failed":
+    [{"shot", "text"}], "after": those that carry on from a failed one,
+    "gpus", "notes"}."""
     return Farm(job, ctx, send).run()
