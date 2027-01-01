@@ -545,6 +545,12 @@ def node_checks():
           and final()["error"] == "shot 1 broke"
           and P.progress["p-000001"]["last_error"]["text"] == "shot 1 broke"
           and P.progress["p-000001"]["running"] is None)
+    RENDER["raise"] = MemoryError()
+    check("an error without words is sent and saved by its kind",
+          raises(lambda: run("render", revision=1), MemoryError) is not None
+          and final()["state"] == "error" and final()["error"]
+          == P.progress["p-000001"]["last_error"]["text"] == "MemoryError",
+          final())
     RENDER["raise"] = Interrupt()
     check("Stop is raised again, and not saved as an error",
           raises(lambda: run("render", revision=1), Interrupt) is not None
