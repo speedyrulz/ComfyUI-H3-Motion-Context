@@ -8,6 +8,25 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.13.0 - 2027-01-01
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**H3 Music Video**
+
+- One bad shot no longer ends the night. The other shots are finished, and at the end
+  the panel says which failed and why. Upscaling works the same way.
+- Failed shots have a **Failed** mark with the reason, also after a restart. Press the
+  same button to try them again, or the button on one shot.
+- Shots that carry on from a failed one wait for it, so nothing is made twice. In a
+  song with few cuts that can be most of the song.
+- The job still stops when the disk is full, and after 5 failed shots in a row. The
+  Render step says why until the next job starts.
+- Several GPUs: a shot that fails on two cards no longer counts against them, so a
+  good worker stays in.
+- An error without a message of its own no longer ends as "Rendering finished."
+
 ## 1.12.0 - 2027-01-01
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
