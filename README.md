@@ -239,7 +239,9 @@ and pick this pack's name.
 
 In `H3 Starter v1.0.json`, pick your four models, write the prompt and press
 **Run/Re-roll** on the Chain node. For the next clip, change the prompt and press
-**Approve**. Its note has the rest.
+**Approve**. The models are at
+[Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3). Its note
+names the files and has the rest.
 
 In `H3-Motion-Context v1.0 Ref2va.json` and `H3-Motion-Context v1.0 fl2va.json`,
 the prompt comes from the **H3 Motion Context Story** node, which needs an LLM

@@ -313,6 +313,43 @@ def model_names(flow):
             if str(x).endswith(MODEL_FILES)}
 
 
+# what makes a clip carry on from the one before, and what the next clip and
+# an upscale need saved: (from, output, to, input). Without one of these the
+# canvas still runs, with no error.
+CARRY = "MiniMaxH3MotionContext"
+STARTER_WIRES = (
+    (CARRY + "LoadLatent", "LATENT", CARRY, "context_latent"),
+    (CARRY, "latent", "SamplerCustomAdvanced", "latent_image"),
+    (CARRY, "conditioning", "BasicGuider", "conditioning"),
+    (CARRY, "trim_frames", CARRY + "Trim", "trim_frames"),
+    (CARRY, "trim_frames", CARRY + "SaveLatent", "pin_frames"),
+    (CARRY, "geiru_drop", CARRY + "Trim", "geiru_drop"),
+    (CARRY, "geiru_drop", CARRY + "SaveLatent", "geiru_drop"),
+    ("SamplerCustomAdvanced", "output", CARRY + "SaveLatent", "latent"),
+    ("MiniMaxH3ImageToVideo", "positive", CARRY + "SaveLatent",
+     "conditioning"))
+
+
+def wires(flow):
+    """link id -> (from, output, to, input), by name."""
+    nodes = {n["id"]: n for n in flow["nodes"]}
+    return {x[0]: (nodes[x[1]]["type"], nodes[x[1]]["outputs"][x[2]]["name"],
+                   nodes[x[3]]["type"], nodes[x[3]]["inputs"][x[4]]["name"])
+            for x in flow["links"] if x[1] in nodes and x[3] in nodes}
+
+
+def cut(flow, wire):
+    """Take a wire out the way ComfyUI does: both ends forget it too."""
+    for x in [k for k, w in wires(flow).items() if w == wire]:
+        flow["links"] = [k for k in flow["links"] if k[0] != x]
+        for n in flow["nodes"]:
+            for slot in n["inputs"]:
+                if slot["link"] == x:
+                    slot["link"] = None
+            for slot in n["outputs"]:
+                slot["links"] = [k for k in slot["links"] or [] if k != x]
+
+
 def starter_faults(flow, known_models):
     """What keeps the starter a starter: it opens without another pack, one
     prompt box drives it, and its first run makes clip 1."""
@@ -347,11 +384,33 @@ def starter_faults(flow, known_models):
         yield "Load isn't at 0"
     if first("MiniMaxH3MotionContextSaveLatent", "clip_index") != [1]:
         yield "Save isn't at 1"
+    there = set(wires(flow).values())
+    for wire in STARTER_WIRES:
+        if wire not in there:
+            yield "%s %s doesn't reach %s %s" % wire
+    # the files it names are the normal model, not a turbo one
+    if [n["widgets_values"][1] for n in of("BasicScheduler")] != [STEPS]:
+        yield "the steps aren't Nexus's %d" % STEPS
     names = model_names(flow)
     if len(names) != 4:
         yield "%d models" % len(names)
-    for x in sorted(names - known_models):
-        yield "%s isn't a model of the fl2va file" % x
+    # upper and lower case can differ: only the starter has to match the
+    # download, and the fl2va file names its author's own copy
+    known = {x.lower() for x in known_models}
+    for x in sorted(names):
+        if x.lower() not in known:
+            yield "%s isn't a model of the fl2va file" % x
+    # ComfyUI offers a missing model by this list, and then wants the exact
+    # name, capitals too
+    notes = "".join(str(n["widgets_values"][0]) for n in of("MarkdownNote"))
+    for n in flow["nodes"]:
+        for x in model_names({"nodes": [n]}):
+            if not any(m["name"] == x and m["url"].endswith(
+                    "/%s/%s" % (m["directory"], x))
+                    for m in n["properties"].get("models", [])):
+                yield "%s has no download of that exact name" % x
+            if "`%s`" % x not in notes:
+                yield "the note doesn't name %s" % x
 
 
 def broken(faults, flow, breaks):
@@ -365,6 +424,7 @@ def broken(faults, flow, breaks):
 
 TMP = tempfile.TemporaryDirectory()
 NODES = load_pack()
+STEPS = sys.modules["h3docs.nexus_registry"].SAMPLING["steps"]
 workflows = sorted(glob.glob(os.path.join(HERE, "example_workflows", "*.json")))
 check("there are example workflows", [] if workflows else ["none"])
 for path in workflows:
@@ -430,6 +490,17 @@ def node(flow, kind):
     return next(n for n in flow["nodes"] if n["type"] == kind)
 
 
+def rename_model(flow, name):
+    """Another file in every place the starter names it."""
+    loader = node(flow, "UNETLoader")
+    old = loader["widgets_values"][0]
+    loader["widgets_values"][0] = name
+    for m in loader["properties"]["models"]:
+        m.update(name=name, url=m["url"].replace(old, name))
+    note = node(flow, "MarkdownNote")
+    note["widgets_values"] = [note["widgets_values"][0].replace(old, name)]
+
+
 starter = example("H3 Starter v1.0.json")
 full = example("H3-Motion-Context v1.0 fl2va.json")
 MODELS = model_names(full)
@@ -481,7 +552,8 @@ check("the starter check sees a file that isn't a starter", broken(
             i for i in node(f, SAVE)["inputs"]
             if i["name"] == "prompt").update(link=None),
         "a Story node": lambda f: f["nodes"].append(
-            {"type": "MiniMaxH3MotionContextStory", "properties": {}}),
+            {"id": 99, "type": "MiniMaxH3MotionContextStory",
+             "properties": {}}),
         "a subgraph": lambda f: f.update(definitions=full["definitions"]),
         "a fixed seed": lambda f: node(
             f, "RandomNoise").update(widgets_values=[42, "fixed"]),
@@ -489,11 +561,22 @@ check("the starter check sees a file that isn't a starter", broken(
             f, LOAD)["widgets_values"].__setitem__(1, 1),
         "Save at 2": lambda f: node(
             f, SAVE)["widgets_values"].__setitem__(1, 2),
-        "another model": lambda f: node(
+        "another model": lambda f: rename_model(f, "mine.safetensors"),
+        "a model name in other capitals": lambda f: node(
             f, "UNETLoader")["widgets_values"].__setitem__(
-                0, "mine.safetensors"),
+                0, "MiniMax_H3_fl2va_pruned_int8_convrot.safetensors"),
+        "a model without a download": lambda f: node(
+            f, "CLIPLoader")["properties"].pop("models"),
+        "a note with another name": lambda f: node(
+            f, "MarkdownNote").update(widgets_values=["nothing"]),
+        "a turbo model's steps": lambda f: node(
+            f, "BasicScheduler")["widgets_values"].__setitem__(1, 8),
         "a model is missing": lambda f: f["nodes"].remove(
             node(f, "VAELoader"))}))
+check("the starter check sees a wire that is gone", broken(
+    starter_check, starter, {
+        "%s %s to %s %s" % wire: lambda f, wire=wire: cut(f, wire)
+        for wire in STARTER_WIRES}))
 TMP.cleanup()
 
 if FAILS:
