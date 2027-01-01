@@ -276,7 +276,7 @@ export const HELP = [
   },
   {
     id: "enhancer", group: "Story and prompts", title: "Setting up an LLM",
-    keys: "enhancer enhance llm llama llama.cpp llama-server gguf model setup install own server lm studio koboldcpp basalt ollama online service api key openrouter chatgpt openai gemini claude thinking cut off",
+    keys: "enhancer enhance llm llama llama.cpp llama-server gguf model setup install own server lm studio koboldcpp basalt ollama online service api key openrouter chatgpt openai gemini claude thinking cut off test check works",
     body: [
       "You only need an LLM for Enhance, Describe and Story. Everything else works without one. You have three choices under [Enhancer](enhancer).",
       { h: "Let Nexus run it" },
@@ -293,6 +293,8 @@ export const HELP = [
       { h: "Use an online service" },
       "Pick **Online service** for OpenRouter, ChatGPT, Gemini or Claude. You need an API key from that company, and a ChatGPT or Claude subscription isn't one. Your prompts and reference pictures get sent to them, and most of them charge for it.",
       "Your keys are saved on this computer. They never go into a workflow, so it's safe to share yours.",
+      { h: "Check that it works" },
+      "Press **Test** under [Enhancer](enhancer). It asks the LLM one short question and shows it one small picture, then says what works. With your own model files it loads the model first, so give it a moment.",
       { tip: "Leave **Thinking** off to start with, because it's a lot slower. If answers get cut off on your own server, raise **Longest answer**." },
     ],
   },
