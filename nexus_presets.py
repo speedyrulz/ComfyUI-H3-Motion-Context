@@ -20,7 +20,9 @@ program or call an address.
 Writes go to a temporary file first and then replace the real one, so a
 crash halfway through a save cannot leave a half-written file behind. A file
 that can't be read right now is never saved over, and a damaged one is kept
-beside the new one (presets.json.damaged-20270131-175959).
+beside the new one (presets.json.damaged-20270131-175959). Before the first
+change of a day, and before anything is deleted or saved over, nexus_setup.py
+keeps a backup in backups/.
 """
 
 import json
@@ -148,12 +150,12 @@ def _replace(tmp, path, tries=5):
             time.sleep(0.05 * (i + 1))
 
 
-def _write(path, data):
+def _write_text(path, text, newline=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            f.write(text)
         _replace(tmp, path)
     except Exception:
         try:
@@ -161,6 +163,16 @@ def _write(path, data):
         except OSError:
             pass
         raise
+
+
+def _write(path, data):
+    _write_text(path, json.dumps(data, indent=2))
+
+
+def _keep(folder, before=False):
+    """A backup of what is saved now (nexus_setup.py)."""
+    from . import nexus_setup
+    nexus_setup.keep(folder, before)
 
 
 def clean_name(name):
@@ -186,7 +198,9 @@ def list_presets(folder, read=_read):
 
 
 def _to_change(folder):
-    """The presets, to change and save again."""
+    """The presets, to change and save again. The day's backup comes first,
+    while a damaged file is still in place: it is never backed up as empty."""
+    _keep(folder)
     return list_presets(folder, _read_to_save)
 
 
@@ -207,6 +221,8 @@ def save_preset(folder, name, config):
         "config": strip_session(config),
     }
     if idx is not None:
+        if presets[idx].get("config") != entry["config"]:
+            _keep(folder, before=True)
         presets[idx] = entry
     else:
         presets.insert(0, entry)
@@ -233,6 +249,7 @@ def delete_preset(folder, preset_id):
     presets = _to_change(folder)
     kept = [p for p in presets if p["id"] != preset_id]
     if len(kept) != len(presets):
+        _keep(folder, before=True)
         _save_all(folder, kept)
     return len(presets) - len(kept)
 
@@ -478,10 +495,13 @@ def load_prefs(folder, read=_read):
     return _tell_key(folder, clean_prefs(read(os.path.join(folder, PREFS_FILE), {})))
 
 
-def save_prefs(folder, data):
+def save_prefs(folder, data, backup=True):
     """Save what changed over what is saved. The LLM setup is merged one
-    setting at a time, so changing one never clears the others."""
+    setting at a time, so changing one never clears the others. backup:
+    False when the caller has made one."""
     data = dict(data) if isinstance(data, dict) else {}
+    if backup:
+        _keep(folder)
     old = load_prefs(folder, _read_to_save)
     key = None
     if isinstance(data.get("llm"), dict):
@@ -490,6 +510,9 @@ def save_prefs(folder, data):
     else:
         data.pop("llm", None)
     prefs = clean_prefs(dict(old, **data))
+    looks = {t["id"] for t in prefs["themes"]}
+    if backup and any(t["id"] not in looks for t in old["themes"]):
+        _keep(folder, before=True)      # one of your looks is being deleted
     if key is not None:
         save_key(folder, llm_address(prefs["llm"]), key, _key_addresses(prefs["llm"]))
     _write(os.path.join(folder, PREFS_FILE), prefs)

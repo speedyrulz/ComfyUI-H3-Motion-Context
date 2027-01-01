@@ -8,6 +8,29 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.14.0 - 2027-01-01
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**H3 Motion Context Nexus: export and backups**
+
+- **Export**, at the bottom of Presets, downloads one file with your presets, looks,
+  system prompts (Story's too) and settings. Use it to move to another PC or to keep a
+  copy.
+- **Import** first shows what is in such a file. **Add to mine** never overwrites
+  anything: where yours is different, the new one arrives as "Name (2)". **Replace
+  mine** backs up your setup first. Story prompts and settings only come with Replace.
+- **Restore a backup** brings back a preset you deleted, or your whole setup as it was.
+  Nexus makes a backup by itself on days you change something, and before you delete or
+  save over something, import or restore.
+- A damaged presets or settings file can be restored from a backup.
+- The API keys you type under Enhancer are never in these files, so type them once more
+  on a new PC. An exported file also leaves out where llama-server is, server addresses,
+  extra flags, and folders and keys in a plugin's settings.
+- Share an exported file, not a backup: a backup keeps a key you typed into a plugin's
+  own field.
+
 ## 1.13.0 - 2027-01-01
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
