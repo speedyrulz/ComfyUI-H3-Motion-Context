@@ -1287,6 +1287,123 @@ async function test(app, api) {
     check(bad.root.textContent.includes("unreadable") && !bad.root.textContent.includes("No presets yet"), "presets that can't be read aren't called missing");
   }
   {
+    // ---- export, import and backups ----
+    const n = await fresh(38, {}, { presets: true });
+    const press = async (act) => { n.field(`[data-setup="${act}"]`).click(); await wait(60); };
+    const says = () => n.field("[data-setmsg]")?.textContent || "", sum = () => n.field("[data-setsum]")?.textContent || "";
+    const asked = () => calls.filter(([p]) => p.endsWith("/setup/import")).map(([, d]) => d);
+    const NAME = `<img src=x onerror="window.failure='a name ran'">`;
+    const sumUp = { new: 2, here: 1, different: [NAME], skipped: 4, full: 3, behind: { story: 1, settings: true }, left_out: 0, inside: { presets: 12, prompts: 3, story: 0, looks: 2, settings: true } };
+    let fault = "", holdImport = null, done = {}, half = false;
+    const setupReal = api.fetchApi;
+    api.fetchApi = async (path, options = {}) => {
+      if (half && path.endsWith("/prefs") && !options.method) return { ok: true, json: async () => ({ ...PREFS, font_px: 19, llm: PREFS.llm }) };
+      if (!path.includes("/setup/")) return setupReal(path, options);
+      const d = JSON.parse(options.body || "{}");
+      calls.push([path, d]);
+      const ok = (data) => ({ ok: true, json: async () => data });
+      if (path.endsWith("/export")) return { ok: true, text: async () => '{"kind": "h3-nexus-setup"}', headers: new Headers({ "X-Nexus-Left-Out": "2" }) };
+      if (path.endsWith("/backups")) return ok({ backups: [{ name: "before-20270131-175959.json", when: "2027-01-31 17:59:59", day: false }, { name: "day-20270131.json", when: "2027-01-31", day: true }] });
+      if (fault) return { ok: false, status: 400, json: async () => ({ error: fault }) };
+      if (!d.sure) return ok(sumUp);
+      if (half) return { ok: false, status: 500, json: async () => ({ error: "Only part of it was saved" }) };
+      if (holdImport) await holdImport;
+      return ok({ ...sumUp, ...done, backup: "2027-01-31 18:00:00", prefs: { ...PREFS, look: "mint", llm: { ...PREFS.llm, model: "theirs.gguf" } } });
+    };
+    // Export waits for a key that is being saved, then downloads the file
+    let down = null;
+    const click = HTMLAnchorElement.prototype.click, makeURL = URL.createObjectURL;
+    let blob = null;
+    URL.createObjectURL = (b) => { blob = b; return makeURL.call(URL, b); };
+    HTMLAnchorElement.prototype.click = function () { down = this.download; };
+    slowKey = 200;
+    setPrefs({ llm: { online: false, own_server: true, url: "http://box:8080" } });
+    await wait(20);
+    const own = await fresh(39, {}, { enhancer: true });
+    own.change("[data-lkey]", "sk-new");
+    await press("export");
+    check(!down && says() === "Making the file...", "Export waits for the key: " + says());
+    await wait(400);
+    check(/^Nexus setup \d{4}-\d\d-\d\d\.json$/.test(down) && await blob.text() === '{"kind": "h3-nexus-setup"}', "Export downloads the file: " + down);
+    check(says().includes("2 system prompt files can't be read and are not in it"), "and says what is not in it: " + says());
+    slowKey = 0;
+    HTMLAnchorElement.prototype.click = click; URL.createObjectURL = makeURL;
+    // Import first shows what is inside
+    const give = async (text) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([text], NAME, { type: "application/json" }));
+      const box = n.field("[data-setfile]");
+      box.files = dt.files;
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+      await wait(60);
+    };
+    await give("the file");
+    check(sum().includes("12 presets, 3 system prompts, 2 looks, settings") && sum().includes("New: 2. Already here: 1") && !asked().at(-1).sure, "what the file holds: " + sum());
+    check(sum().includes("No room to add 3 looks") && sum().includes("Can't be used here: 1."), "looks without room are told apart: " + sum());
+    const ONLY = "Only Replace mine brings what is different in: 1 Story prompt and settings.";
+    check(sum().includes(ONLY), "what Add leaves alone: " + sum());
+    check(sum().includes(NAME) && !n.field("[data-setsum] img") && !window.failure, "names from a file are text");
+    await press("cancel");
+    check(!sum() && !n.field('[data-setup="add"]') && asked().length === 1, "Cancel changes nothing");
+    fault = "This is not a Nexus setup file, or it is damaged.";
+    await give("rubbish");
+    check(says() === fault && !n.field('[data-setup="add"]') && n.field("[data-setmsg]").classList.contains("err"), "a file that can't be used says so");
+    fault = "";
+    await give("the file");
+    await press("add");
+    check(asked().at(-1).mode === "add" && asked().at(-1).sure === true && asked().at(-1).text === "the file" && says().startsWith("Added: 2.")
+      && says().includes("backup of 2027-01-31 18:00:00") && says().includes(ONLY), "Add to mine: " + says());
+    for (const [what, all] of [[{ new: 0, skipped: 0, full: 0 }, false], [{ new: 0, skipped: 1, full: 1, behind: {} }, false], [{ new: 0, skipped: 0, full: 0, behind: {} }, true]]) {
+      done = what;
+      await give("the file");
+      await press("add");
+      check(says().includes("it is all here") === all && says().includes("Nothing was added.") === !all, "it is all here only when it is: " + says());
+    }
+    done = {};
+    // Replace: a change of a moment ago is saved first, and the new settings show
+    await give("the file");
+    const told = [], off = onLlm((llm) => told.push(llm));
+    setPrefs({ font_px: 16 });
+    let go;
+    holdImport = new Promise((resolve) => { go = resolve; });
+    await press("replace");
+    const order = calls.map(([p, d]) => p.endsWith("/prefs") && d.font_px === 16 ? "save" : p.endsWith("/setup/import") && d.sure ? "import" : "").filter(Boolean);
+    check(order.slice(-2).join() === "save,import", "Replace waits for the settings being saved: " + order);
+    check(n.field('[data-setup="add"]').disabled && n.field('[data-setup="export"]').disabled, "one at a time");
+    go(); holdImport = null;
+    await wait(60);
+    check(says().includes("Reload any other open ComfyUI tab, and type your API keys under Enhancer."), "what to do after Replace: " + says());
+    check(PREFS.look === "mint" && n.root.dataset.look === "mint" && PREFS.llm.model === "theirs.gguf" && told.at(-1)?.model === "theirs.gguf", "the new settings show, in Story nodes too");
+    off();
+    await wait(400);
+    check(!calls.slice(calls.findLastIndex(([p, d]) => p.endsWith("/setup/import") && d.sure)).some(([p]) => p.endsWith("/prefs")), "and no old ones are saved over them");
+    // a Replace that stops after the settings were written
+    half = true;
+    await give("the file");
+    await press("replace");
+    half = false;
+    check(says() === "Only part of it was saved" && PREFS.font_px === 19, "a Replace that stops halfway shows the settings there are now: " + PREFS.font_px);
+    setPrefs({ font_px_full: 12 });
+    await wait(400);
+    check(calls.filter(([p, d]) => p.endsWith("/prefs") && d.font_px_full).at(-1)[1].font_px === 19, "and the next change doesn't save the old ones over them");
+    // a backup
+    await press("restore");
+    const pick = n.field("[data-setpick]");
+    check([...pick.options].map((o) => o.textContent).join("|") === "Pick a backup...|2027-01-31 17:59:59, before a change|Start of 2027-01-31", "the backups are listed");
+    pick.value = "day-20270131.json";
+    pick.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(60);
+    check(asked().at(-1).backup === "day-20270131.json" && !asked().at(-1).sure && sum().includes("Missing here: 2") && n.field("[data-setpick]").value === "day-20270131.json", "a backup shows what it holds: " + sum());
+    await press("missing");
+    check(asked().at(-1).mode === "missing" && asked().at(-1).sure && says().startsWith("Added: 2.") && says().includes("Only Go back to this brings"), "Bring back what is missing: " + says());
+    await press("restore");
+    n.change("[data-setpick]", "day-20270131.json");
+    await wait(60);
+    await press("replace");
+    check(asked().at(-1).mode === "replace" && asked().at(-1).backup === "day-20270131.json" && !says().includes("API keys"), "Go back to this: " + says());
+    api.fetchApi = real;
+  }
+  {
     // ---- two nodes with the same plugin open ----
     delete SCHEMAS[G];
     const of = (n) => n.field(`[data-sec="plug_${G}"]`).parentElement.textContent;
