@@ -154,6 +154,11 @@ def _full(error):
     return False
 
 
+def _text(error):
+    """What an error says; some say nothing but their kind."""
+    return (str(error) or type(error).__name__)[:2000]
+
+
 def plain(data, keys):
     """The known values of an answer, each only when it is of its kind."""
     out = {}
@@ -789,14 +794,14 @@ class Farm:
             shot, error = self.error
             R._aside("save the error", self._project().set_error,
                      self.job.plan_id, {"shot": shot.row["id"],
-                                        "text": str(error)[:2000]})
+                                        "text": _text(error)})
             raise error
         every = [self.master] + self.workers
         return {"made": [s.row["id"] for s in self.shots
                          if s.state == "done"],
                 "skipped": [s.row["id"] for s in self.shots
                             if s.state == "skipped" and not s.after],
-                "failed": [{"shot": s.row["id"], "text": str(s.why)[:2000]}
+                "failed": [{"shot": s.row["id"], "text": _text(s.why)}
                            for s in failed],
                 "after": [s.row["id"] for s in self.shots if s.after],
                 "gpus": {g.name: g.made for g in every if g.made},
@@ -1131,7 +1136,7 @@ class Farm:
         many failed."""
         from . import mv_render as R
         vram.forget_frames(error)   # it is kept until the job is over
-        name, text = self.job.label(shot.row), str(error)[:2000]
+        name, text = self.job.label(shot.row), _text(error)
         log.warning("[Music Video] %s failed and is left out of this job.",
                     name, exc_info=error)
         shot.state, shot.why = "failed", error
@@ -1150,7 +1155,7 @@ class Farm:
         if whole and self.error is None:
             self.error = (this.shot, error)
         self._gave_up(this.shot, error)
-        self._tell(this, stage="shot", state="failed", error=str(error)[:2000],
+        self._tell(this, stage="shot", state="failed", error=_text(error),
                    note=self.job.label(this.shot.row))
 
     def _strike(self, this, error, text, ours=False):

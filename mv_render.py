@@ -152,7 +152,7 @@ def failure(name, text):
     """"Shot 3 failed: why", from an error that may say that itself."""
     text = text.replace("[Music Video] ", "", 1).strip()
     return text if text.startswith(name + " failed") \
-        else "%s failed: %s" % (name, text or "no reason given")
+        else "%s failed: %s" % (name, text)
 
 
 def _trouble(rows, out, more=""):

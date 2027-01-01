@@ -854,6 +854,15 @@ def carry_on_checks(m, a, b):
           and p["last_error"]["shot"] == "s1" and len(p["failed"]) == 6,
           (m.error, p))
 
+    def silent(what, st, send):
+        raise MemoryError()
+    m.hook = silent
+    m.job(shots=["s1"], error=True)
+    m.hook = hook
+    p = m.J.load_progress(m.id)
+    check("an error without words is named by its kind", p["failed"]["s1"][
+        "text"] == p["last_error"]["text"] == "MemoryError", p["failed"])
+
     # Stop keeps what is written down
     m.project(single)
     failing("render", "s1")
