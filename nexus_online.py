@@ -208,6 +208,17 @@ class _Refused(Exception):
         self.silent = False
 
 
+class TooSlow(RuntimeError):
+    """No answer came in the time there was."""
+
+
+def _clean(no, key):
+    """The refusal without the API key, then cut to a length that fits."""
+    from .nexus_llm import hide_key
+    no.said, no.who = hide_key(no.said, key)[:600], hide_key(no.who, key)[:60]
+    return no
+
+
 # Claude names its errors inside an answer instead of numbering them
 _NAMED = {"overloaded_error": 529, "rate_limit_error": 429, "api_error": 500, "timeout_error": 504,
           "authentication_error": 401, "permission_error": 403, "billing_error": 402,
@@ -232,7 +243,7 @@ def _refusal(told, code=None, wait=None):
     if wait is None:                    # Gemini says it in words
         m = re.search(r"retry in ([\d.]+) ?s", said)
         wait = float(m.group(1)) if m and m.group(1).count(".") < 2 and m.group(1) != "." else None
-    return _Refused(code, said, wait, who[:60])
+    return _Refused(code, said, wait, who)
 
 
 def _http_refusal(e):
@@ -248,16 +259,17 @@ def _http_refusal(e):
 
 
 def _error_text(told):
+    """What an error answer says, whole: _clean cuts it."""
     if isinstance(told, list) and told:         # Gemini wraps it in a list
         told = told[0]
     err = told.get("error", told) if isinstance(told, dict) else told
     if not isinstance(err, dict):
-        return " ".join(err.split())[:600] if isinstance(err, str) else ""
+        return " ".join(err.split()) if isinstance(err, str) else ""
     parts = [err.get("message")]
     more = err.get("metadata")
     if isinstance(more, dict):
         parts.append(more.get("raw"))
-    return " ".join(" ".join(p for p in parts if isinstance(p, str)).split())[:600]
+    return " ".join(" ".join(p for p in parts if isinstance(p, str)).split())
 
 
 def _explain(sid, no, model, key, images, tried=1):
@@ -429,16 +441,18 @@ def _answer(sid, data, timings):
 
 def chat(sid, url, system, user, images=(), labels=None, max_tokens=4096, model="",
          timeout=600.0, thinking=False, timings=None, api_key="", cut_off=RuntimeError,
-         cancelled=None, tell=None):
+         cancelled=None, tell=None, waits=None):
     """One request to a service. Returns the reply text, uncleaned. cut_off:
     the error to raise when the answer ran into its length limit. cancelled:
     asked now and then whether the user stopped it. tell: hears in a few
-    words what is going on.
+    words what is going on. waits: the seconds before each time a busy
+    service is asked again, () for never; None for WAITS.
 
     The answer is read while it is written: a service, or something on the
     way there, may give up on a request that stays silent until a long
     answer is done. One that is busy or breaks off is asked again."""
     name = SERVICES[sid]["name"]
+    waits = WAITS if waits is None else waits
     claude, thinking = sid == "claude", bool(thinking)
     learned = (url, model, thinking)
     with _LOCK:
@@ -454,12 +468,13 @@ def chat(sid, url, system, user, images=(), labels=None, max_tokens=4096, model=
     changes, asked, silent = 0, 1, 0
     while True:
         _check(cancelled)
-        tell("waiting for %s%s" % (name, ", try %d of %d" % (asked, len(WAITS) + 1) if asked > 1 else ""))
+        tell("waiting for %s%s" % (name, ", try %d of %d" % (asked, len(waits) + 1) if asked > 1 else ""))
         body = _body(sid, system, user, images, labels, model, how)
         try:
             data = _ask(sid, name, url, where, api_key, body, timeout, cancelled, tell,
                         SILENCE[thinking])
         except _Refused as no:
+            _clean(no, api_key)
             new = _change(how, no.said) if no.code in (400, 422) and changes < TRIES - 1 else None
             if new is not None:
                 changes += 1
@@ -475,11 +490,13 @@ def chat(sid, url, system, user, images=(), labels=None, max_tokens=4096, model=
                     _LEARNED[learned] = how
             silent += no.silent
             # one that says nothing takes minutes to give up on: once more only
-            if asked > len(WAITS) or silent > 1 or not _worth_retrying(sid, no):
-                raise RuntimeError(_explain(sid, no, model, api_key, images, asked)) from None
-            wait = max(WAITS[asked - 1], no.wait or 0)
+            if asked > len(waits) or silent > 1 or not _worth_retrying(sid, no):
+                late = no.silent or no.wait == float("inf")
+                raise (TooSlow if late else RuntimeError)(
+                    _explain(sid, no, model, api_key, images, asked)) from None
+            wait = max(waits[asked - 1], no.wait or 0)
             log.info("[Nexus] %s is busy for %s (error %s: %s). Asking again in %d s, try %d of %d.",
-                     no.who or name, model, no.code, no.said[:200], round(wait), asked + 1, len(WAITS) + 1)
+                     no.who or name, model, no.code, no.said[:200], round(wait), asked + 1, len(waits) + 1)
             tell("%s is busy, asking again in %d s" % (no.who or name, round(wait)))
             _pause(wait, cancelled)
             asked += 1
@@ -503,9 +520,9 @@ def chat(sid, url, system, user, images=(), labels=None, max_tokens=4096, model=
 def _ask(sid, name, url, where, api_key, body, timeout, cancelled, tell, silence):
     """Send one request and read its answer, or _Refused."""
     from . import nexus_llm as llm
+    wait = min(timeout, silence) if body.get("stream") else timeout
     try:
-        with llm._open(_request(sid, where, api_key, body),
-                       min(timeout, silence) if body.get("stream") else timeout) as r:
+        with llm._open(_request(sid, where, api_key, body), wait) as r:
             data = _read(sid, r, timeout, cancelled, llm.ANSWER_BYTES, tell)
     except urllib.error.HTTPError as e:
         if 300 <= e.code < 400:
@@ -515,7 +532,7 @@ def _ask(sid, name, url, where, api_key, body, timeout, cancelled, tell, silence
     except ValueError:
         raise RuntimeError("%s sent an answer Nexus could not read." % name) from None
     except TimeoutError:
-        raise _silent("No answer came for %d seconds" % silence) from None
+        raise _silent("No answer came for %d seconds" % wait) from None
     except (ConnectionResetError, http.client.HTTPException) as e:
         raise _Refused(504, "no answer (%s)" % (str(e) or e.__class__.__name__)) from None
     except (urllib.error.URLError, OSError) as e:
@@ -548,7 +565,7 @@ def models(sid, url, api_key=""):
     except urllib.error.HTTPError as e:
         if e.code in (404, 405):
             raise RuntimeError("%s doesn't list its models. Type the name instead." % name) from None
-        raise RuntimeError(_explain(sid, _http_refusal(e), "its list of models", api_key, ())) from None
+        raise RuntimeError(_explain(sid, _clean(_http_refusal(e), api_key), "its list of models", api_key, ())) from None
     except ValueError:
         raise RuntimeError("%s sent a list Nexus could not read." % name) from None
     except (urllib.error.URLError, OSError) as e:
