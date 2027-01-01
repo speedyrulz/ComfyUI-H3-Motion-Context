@@ -2009,6 +2009,11 @@ app.registerExtension({
 
       // Export, Import and Restore a backup, under the presets
       const some = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+      // what Add and Bring back leave alone, where yours is different
+      const behind = (b, upload) => {
+        const what = [b.story && some(b.story, "Story prompt"), b.settings && "settings"].filter(Boolean).join(" and ");
+        return what ? ` Only ${upload ? "Replace mine" : "Go back to this"} brings what is different in: ${what}.` : "";
+      };
       const setupBody = () => {
         const btn = (act, label, title, cls = "") =>
           `<button class="nx-btn sm${cls}" data-setup="${act}" title="${esc(title)}"${setupBusy ? " disabled" : ""}>${label}</button>`;
@@ -2027,7 +2032,8 @@ app.registerExtension({
           box += `<div class="nx-note" data-setsum><b>${esc(upload ? setup.name : "This backup")}</b>: ${esc(holds)}.
               ${upload ? `New: ${s.new}. Already here: ${s.here}.` : `Missing here: ${s.new}.`}
               ${s.different.length ? `Add gives these a number, because yours are different: ${esc(s.different.slice(0, 8).join(", "))}${more > 0 ? ` and ${more} more` : ""}.` : ""}
-              ${s.skipped ? `Can't be used here: ${s.skipped}.` : ""}</div>
+              ${s.full ? `No room to add ${some(s.full, "look")}: 24 is the most.` : ""}
+              ${s.skipped > s.full ? `Can't be used here: ${s.skipped - s.full}.` : ""}${esc(behind(s.behind, upload))}</div>
             <div class="nx-row">${upload
               ? btn("add", "Add to mine", "Adds what is new and changes nothing you have", " primary") + btn("replace", "Replace mine", "Your presets, looks, system prompts and settings become the file's. Yours are backed up first.", " danger")
               : btn("missing", "Bring back what is missing", "Only presets, system prompts and looks whose names are not here now", " primary") + btn("replace", "Go back to this", "Everything becomes as it was in this backup. What you have now is backed up first.", " danger")}</div>`;
@@ -2038,7 +2044,7 @@ app.registerExtension({
           ${box}
           ${setup ? `<div class="nx-row">${btn("cancel", "Cancel", "Change nothing")}</div>` : ""}
           ${setupBusy || setupMsg ? `<div class="nx-msg${setupErr ? " err" : ""}" data-setmsg>${esc(setupBusy || setupMsg)}</div>` : ""}
-          <div class="nx-note">API keys are never in the file or the backups.</div>`;
+          <div class="nx-note">API keys you type under Enhancer are never in the file or the backups. Share an exported file, not a backup: a backup keeps what you typed into a plugin, a key too.</div>`;
       };
 
       let themeEd = null;           // your own look being made or changed
@@ -5408,14 +5414,23 @@ app.registerExtension({
         const { text, backup } = setup, upload = text !== undefined;
         let d;
         try { d = await post("/setup/import", { ...(upload ? { text } : { backup }), mode, sure: true }); }
-        catch (e) { await loadPresets(); loadLLM(); throw e; }
+        catch (e) {
+          // it can have stopped after the settings: read them again, or the
+          // next change here would save the old ones over them
+          PREFS_LOADED = false;
+          await loadPrefs(); await loadPresets(); loadLLM();
+          throw e;
+        }
         setup = null; presetName = ""; confirmDel = null; renaming = null;
         PREFS = mergePrefs(PREFS, d.prefs);
         tellPrefs();
         await loadPresets(); loadLLM();
         const rest = `${d.skipped ? ` Left out: ${d.skipped}.` : ""}${d.left_out ? `${unread(d.left_out)} and stayed as ${d.left_out === 1 ? "it was" : "they were"}.` : ""}${
           d.backup ? ` What you had is in the backup of ${d.backup}.` : ""}`;
-        if (mode !== "replace") return `${d.new ? `Added: ${d.new}.` : "Nothing to add, it is all here."}${rest}`;
+        if (mode !== "replace") {
+          const not = behind(d.behind, upload);
+          return `${d.new ? `Added: ${d.new}.` : d.skipped || not ? "Nothing was added." : "Nothing to add, it is all here."}${rest}${not}`;
+        }
         return `Done.${rest} Reload any other open ComfyUI tab${upload ? ", and type your API keys under Enhancer" : ""}.`;
       });
       const setupDo = (act) => {
