@@ -232,16 +232,23 @@ and pick this pack's name.
 
 | Workflow | What it makes |
 |---|---|
+| `H3 Starter v1.0.json` | A chain from one typed prompt. It needs no other pack and no LLM. Start here. |
 | `H3-Motion-Context v1.0 Ref2va.json` | A chain from reference pictures. |
 | `H3-Motion-Context v1.0 fl2va.json` | A chain from a first frame, a last frame or both. |
 | `H3 Music Video v1.1.json` | A music video. It needs no other pack to open. |
 
-In the first two files, the prompt comes from the **H3 Motion Context Story** node,
-which needs an LLM that can see pictures: [which one](#which-llm). To write the
-prompts yourself, follow "Where the prompt goes" in the workflow's Quick Start
-note.
+In `H3 Starter v1.0.json`, pick your four models, write the prompt and press
+**Run/Re-roll** on the Chain node. For the next clip, change the prompt and press
+**Approve**. The models are at
+[Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3). Its note
+names the files and has the rest.
 
-Those two also use nodes from other packs:
+In `H3-Motion-Context v1.0 Ref2va.json` and `H3-Motion-Context v1.0 fl2va.json`,
+the prompt comes from the **H3 Motion Context Story** node, which needs an LLM
+that can see pictures: [which one](#which-llm). To write the prompts yourself,
+follow "Where the prompt goes" in the workflow's Quick Start note.
+
+The Ref2va and fl2va files also use nodes from other packs:
 
 | Pack | For | Without it |
 |---|---|---|
@@ -252,8 +259,10 @@ Those two also use nodes from other packs:
 | Video Oasis preview | playing the low-res clip | put a Save Video node in its place |
 
 ComfyUI Manager can install the first two and CRT-Nodes. The upscale needs its own
-pack and model: see [Requirements](#requirements). Both files were saved with
-ComfyUI 0.48.0, so an older one can lack some of their nodes.
+pack and model: see [Requirements](#requirements).
+
+The Ref2va and fl2va files were saved with ComfyUI 0.48.0 and the starter with
+0.50.0, so an older one can lack some of their nodes.
 
 ## Nexus, the all-in-one node
 

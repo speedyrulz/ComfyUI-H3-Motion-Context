@@ -489,6 +489,11 @@ async function action(ctrl, mode) {
 
 app.registerExtension({
   name: "h3_motion_context.chain",
+  // A node is made before the rest of its workflow is there, so a Chain node
+  // that was just opened said it has no Load and Save until a button was used.
+  afterConfigureGraph() {
+    for (const n of allNodes()) if (n._h3mc) paint(n);
+  },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== CHAIN) return;
     const onNodeCreated = nodeType.prototype.onNodeCreated;
