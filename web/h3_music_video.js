@@ -554,12 +554,13 @@ function createPanel(node) {
   function finish(detail) {
     const kind = detail.kind || job?.kind;
     ended = detail.request_id || job?.request_id || "";
-    if (!detail.error && detail.state !== "stopped") track(true);
+    const error = detail.error || (detail.state === "error" ? "no reason was given." : "");
+    if (!error && detail.state !== "stopped") track(true);
     seen = { shot: null, at: 0, clean: false };
     job = null;
     stopPoll();
     takes.clear();
-    if (detail.error) notice = { kind: "error", text: `${KIND[kind] || "The job"} did not finish: ${detail.error}` };
+    if (error) notice = { kind: "error", text: `${KIND[kind] || "The job"} did not finish: ${error}` };
     else if (detail.state === "stopped") notice = { kind: "info", text: "Stopped. Finished shots are kept." };
     else {
       notes = [].concat(detail.result?.notes || [], detail.result?.warnings || []);
@@ -1234,8 +1235,6 @@ function createPanel(node) {
     const count = (name) => shots().filter((s) => status(s.id) === name).length;
     const left = todo().length, changed = left + count("look"), ready = shots().length - left;
     const last = data.progress?.last_error, failed = data.progress?.failed || {};
-    // what a shot's own mark says is not said twice
-    const told = last?.shot && failed[last.shot]?.text === last.text;
     const gate = approved() ? "" : " disabled";
     // a shared upscale marks its shots too
     const making = job?.kind === "render" || (job?.kind === "upscale" && job.shared) ? runs() : [];
@@ -1248,10 +1247,12 @@ function createPanel(node) {
           <span class="sp"></span><span class="dim">${ready} of ${shots().length} rendered${estimate() ? ` · about ${estimate()} left` : ""}</span></div>
         ${gpuRow()}
         ${jobBar(["render", "upscale"])}
-        ${last && !told && !job ? `<p class="warn">${number(last.shot) ? `Shot ${number(last.shot)} stopped the last run: ` : "The last run stopped: "}${esc(last.text)}</p>` : ""}
+        ${last && !job ? `<p class="warn">${number(last.shot) ? `Shot ${number(last.shot)} stopped the last run: ` : "The last run stopped: "}${esc(last.text)}</p>` : ""}
       </div>
       <div class="renders">${shots().map((s, i) => {
-        const st = status(s.id), words = shotWords(s), bad = failed[s.id], on = making.find((e) => e.shot === s.id), now = !!on;
+        const st = status(s.id), words = shotWords(s), on = making.find((e) => e.shot === s.id), now = !!on;
+        // a change that failed and was put back: the shot is finished all the same
+        const bad = failed[s.id]?.kind === "render" && st === "done" ? null : failed[s.id];
         return `<div class="rshot${now ? " now" : ""}"><div class="row"><b>Shot ${i + 1}</b><span class="dim mono">${clock(s.start / FPS)}</span><span class="sp"></span>
             ${bad ? `<span class="chip hard" title="${bad.kind === "upscale" ? "The upscale" : "The render"} failed: ${esc(bad.text)}">Failed</span>` : ""}
             <span class="chip ${now ? "look" : st}" title="${STATUS[st]?.[1] || ""}">${now ? (job.kind === "upscale" ? "Upscaling" : "Rendering") : STATUS[st]?.[0] || esc(st)}</span></div>

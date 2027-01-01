@@ -734,11 +734,12 @@ async function scenario() {
     S.failed = { s03: { kind: "render", text: "out of memory <x>" } };
     S.emit("reconnected", {});
     await wait(300);
-    check("but not when the shot's own mark says it", !/stopped the last run/.test(text()), text());
-    S.last_error.text = "5 shots in a row failed, so the job stopped.";
+    check("also when the shot has its own mark", /Shot 2 stopped the last run: out of memory <x>/.test(text()), text());
+    S.last_error.text = S.failed.s03.text = "[Errno 28] No space left on device";
     S.emit("reconnected", {});
     await wait(300);
-    check("why the whole job stopped is said all the same", /stopped the last run: 5 shots in a row/.test(text()), text());
+    check("after a full disk the page still says that the job stopped, and why",
+      /Shot 2 stopped the last run: \[Errno 28\] No space left on device/.test(text()), text());
     S.last_error = null; S.failed = {};
 
     // ---- the last event comes while ComfyUI still has the run --------------------------------
@@ -752,6 +753,17 @@ async function scenario() {
     await wait(100);
     check("and its notes stay", /Mind the gap/.test($("[data-banner]").innerText), $("[data-banner]").innerText);
     S.active = null;
+
+    // ---- an error that says nothing ----------------------------------------------------------
+    S.queued.length = 0;
+    await click('.view [data-act="render-all"]');
+    await wait(200);
+    S.active = null;
+    S.emit("h3mc-mv/status", { io_id: io, project: S.plan.id, request_id: jobOf(0).request_id, prompt_id: "p6",
+      kind: "render", stage: "render", state: "error", error: "", final: true });
+    await wait(200);
+    check("an error without words is not a success", /did not finish/.test($("[data-banner]").innerText)
+      && !$("[data-banner]").classList.contains("info"), $("[data-banner]").innerText);
 
     // ---- some shots failed, the others are made -------------------------------------------
     const nasty = '<img src=x onerror=window.XSS=3>" onmouseover="window.XSS=4';
@@ -776,6 +788,11 @@ async function scenario() {
     check("the end says how many failed and how many are done, as an error", !said.classList.contains("info") && !window.XSS
       && said.innerText.includes("Rendering finished, but 1 shot failed. 1 of 3 done.") && said.innerText.includes("Shot 2 failed: " + nasty), said.innerText);
     check("the marks stay until the shots are made", marks().length === 2);
+    S.failed.s01.kind = "render";
+    S.emit("reconnected", {});
+    await wait(300);
+    check("a finished shot whose change was put back has no mark of a failed render", marks().length === 1
+      && /Done/.test($(".rshot").innerText), $(".rshot").innerText);
     S.failed = {};
     S.emit("reconnected", {});
     await wait(300);

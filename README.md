@@ -2310,7 +2310,8 @@ panel says which failed and why.
   that fits is not missing, so for that one use its own button, or the one for
   changed shots.
 - The job does stop when the disk is full, and after 5 failed shots in a row: then
-  something else is wrong, such as the model or the memory.
+  something else is wrong, such as the model or the memory. The Render step says
+  so until the next job starts.
 - The movie needs every shot, and names those that are missing.
 - Upscaling works the same way. An upscale queued behind the render does every
   shot that has a video that fits, also the older one of a shot that just
