@@ -389,14 +389,17 @@ At the bottom of **Presets** in Nexus:
   another PC, or to keep a copy off this one.
 - **Import** first shows what is in such a file, then asks:
   - **Add to mine** adds what is new and changes nothing you have. Where yours is
-    different under the same name, the new one arrives as `Name (2)`.
+    different under the same name, the new one arrives as `Name (2)`. Story prompts
+    and settings only come with **Replace mine**.
   - **Replace mine** makes your setup the file's. Yours is backed up first.
 - **Restore a backup** lists the backups Nexus makes by itself.
   - **Bring back what is missing** brings back only what is not here now, such as
-    a preset you deleted.
+    a preset, look or system prompt you deleted. Story prompts and settings only
+    come with **Go back to this**.
   - **Go back to this** makes everything as it was then.
 
-API keys are never in these files. On a new PC, type them once more.
+The API keys you type under **Enhancer** are never in these files. On a new PC, type
+them once more.
 
 <details><summary>What is in the file, and when backups are made</summary>
 
@@ -407,9 +410,11 @@ API keys are never in these files. On a new PC, type them once more.
 - They are on the same disk, so they undo mistakes, not a dead drive. Export is
   for that.
 - An exported file leaves out what belongs to one PC: where llama-server is,
-  server addresses, extra flags, GPU layers, which kind of LLM is picked, and any
-  folder or key in a plugin's settings. Set those up again on a new PC. A restored
-  backup brings all but the keys back.
+  server addresses, extra flags, GPU layers and which kind of LLM is picked. From a
+  plugin's settings it leaves out folders, addresses with a password, and text in a
+  field named like a key, token or password. Set those up again on a new PC.
+- A backup is complete but for the keys under **Enhancer**. It keeps a key you typed
+  into a plugin's own field, so share an exported file, not a backup.
 - It holds the names of your models and LoRAs, not the files. A preset can show a
   model as missing on another PC.
 - A system prompt file that can't be read as UTF-8 text is not in it, and is
