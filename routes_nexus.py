@@ -871,6 +871,17 @@ def register_nexus_routes():
         finally:
             llm.REQUEST.release()
 
+    @routes.post(PREFIX + "/llm/test")
+    @require_same_origin
+    async def _llm_test(request):
+        # what is tested comes from this computer's prefs, never from the
+        # request
+        def work(watch):
+            got = enh.test_llm(user_dir(), watch, _rendering)
+            return dict(got, text=tidy(got["text"]), warning=tidy(got["warning"]),
+                        running=llm.running_shown())
+        return await _llm_job("Testing the LLM", work)
+
     async def _lyrics_job(what, model, work):
         """As _llm_job, for the model that times lyrics."""
         if _rendering():
