@@ -380,7 +380,7 @@ export const HELP = [
   // -------------------------------------------------------- Finishing and files
   {
     id: "upscale", group: "Finishing and files", title: "Upscaling and the movie",
-    keys: "upscale upscaler scale movie join 48 fps frame rate smooth film rife sharpen sharpening rcas finish video codec crf prores auto refine",
+    keys: "upscale upscaler scale movie join 48 fps frame rate smooth film rife sharpen sharpening rcas finish video codec crf prores auto refine mode reference noise strength",
     body: [
       "Make your whole chain small first, then upscale it. Nexus carries the detail from one upscaled clip into the next, so the joins stay hidden.",
       { steps: [
@@ -395,6 +395,14 @@ export const HELP = [
         ["**On Approve**", "Each clip is upscaled when you approve it, before the next one is made."],
         ["**Every take**", "Every run is upscaled right away, so you can compare the finished versions."],
       ] },
+      { h: "Upscale mode" },
+      "You'll find this under [Upscale refine](uprefine), with Refine switched on.",
+      { table: [
+        ["Mode", "What it does"],
+        ["**Refine**", "Adds some noise to the enlarged clip and cleans it up. Start with this one."],
+        ["**Reference**", "Redraws much more, with your small clip guiding H3. It's slower, faces and small things can change, and it may come out slightly darker."],
+      ] },
+      { tip: "Use the same mode for every clip of a chain. If you switch it, the upscales have to be made again." },
       { h: "48 fps" },
       "This adds a new frame between every two, which makes movement look smoother. The length and the sound stay the same.",
       { table: [

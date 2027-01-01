@@ -19,7 +19,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { openFileMenu } from "./h3_file_menu.js";
-import { VIEWER_CSS, createLive, createLowViewer, createUpViewer, overlayHost } from "./h3_nexus_viewer.js";
+import { VIEWER_CSS, createLive, createLowViewer, createUpViewer, keyPress, overlayHost } from "./h3_nexus_viewer.js";
 import { HELP, HELP_CSS, helpHTML, helpText } from "./h3_nexus_help.js";
 import { LYRICS_CSS, createLyrics } from "./h3_nexus_lyrics.js";
 import { DEFAULTS as STORY, LOOKS, THEME_VARS, LLM_SOURCES, LLM_TIPS, OWN_NOTE, SENT_NOTE, SERVICES, createStoryPanel, dragTaller, findModels, flagProblem, mixNote, onLlm, onLook, pickNote, post as storyPost, serviceKey, serviceOf, shareLlm, shareLook, sourceOf, sourcePatch, themeVars } from "./h3_story_panel.js";
@@ -108,6 +108,7 @@ const CSS = `
 .h3nx .nx-seg.full button{min-width:calc(var(--fs) * 3);height:auto;min-height:calc(var(--fs) * 2.3077);padding:4px 8px;white-space:normal;line-height:1.15;text-align:center;}
 .h3nx .nx-search{display:flex;align-items:center;gap:8px;flex:0 1 230px;min-width:calc(var(--fs) * 6);height:calc(var(--fs) * 2.6154);padding:0 10px;background:var(--panel2);border:1px solid var(--line);border-radius:var(--rs);color:var(--dim);}
 .h3nx .nx-search input{flex:1;min-width:0;background:transparent;border:0;outline:none;color:var(--text);font:inherit;font-size:.9em;}
+.h3nx .nx-search:focus-within{border-color:var(--accent);}
 .h3nx .nx-kbd{font-family:var(--mono);font-size:.78em;padding:1px 6px;border:1px solid var(--line);border-radius:4px;white-space:nowrap;}
 .h3nx .nx-dot{width:12px;height:12px;border-radius:50%;border:1px solid var(--line);flex-shrink:0;}
 .h3nx .nx-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:calc(var(--fs) * 2.6154);padding:0 14px;border-radius:var(--rs);border:1px solid var(--edge-soft);background:var(--panel2);color:var(--text);font-weight:600;font-size:.92em;cursor:pointer;white-space:nowrap;}
@@ -311,6 +312,10 @@ const CSS = `
 .h3nx .nx-song-pull:hover::after,.h3nx .nx-song-pull.drag::after{opacity:1;background:var(--accent);width:160px;margin-left:-80px;}
 .h3nx .nx-song-fold{position:absolute;right:12px;top:calc(var(--gap) * -1);height:var(--gap);padding:0 8px;border:0;background:none;color:var(--dim);font:inherit;font-size:.74em;line-height:var(--gap);cursor:pointer;}
 .h3nx .nx-song-fold:hover{color:var(--accent);}
+/* this one lies on the page itself, which is light blue in the mint look */
+.h3nx[data-look="mint"] .nx-song-fold{color:#17120B;}
+.h3nx[data-look="mint"] .nx-song-fold:hover{text-decoration:underline;}
+.h3nx[data-look="mint"] .nx-song-fold:focus-visible{outline-color:#17120B;}
 /* folded rows still come out for a warning, a choice to make, or Stop */
 .h3nx .nx-song.fold .nx-song-row:not(:has(.nx-now,.nx-warn,[data-spick]>button,.nx-lyr-say.err)){display:none;}
 .h3nx .nv-shelf-h{cursor:pointer;}
@@ -567,12 +572,20 @@ const lockedBy = (p, values, schema, name) => {
     return vals.includes(String(cur));
   });
 };
+// what a number box holds, kept between its own min and max. null when it
+// was emptied: the caller puts the old value back
+const boxNum = (el, whole) => {
+  const v = whole ? parseInt(el.value, 10) : parseFloat(el.value);
+  if (!Number.isFinite(v)) return null;
+  return Math.min(el.max === "" ? Infinity : Number(el.max), Math.max(el.min === "" ? -Infinity : Number(el.min), v));
+};
 const memClass = (v) => (v && v !== "auto" ? String(v) : String((SPEC.memory || {}).detected || "8"));
 const memBudget = (c) => ((SPEC.memory || {}).budgets || MEM_BUDGETS)[c] || MEM_BUDGETS["8"];
 let LISTS = { diffusion: [], gguf: [], clip: [], vae: [], loras: [] };
 let INSTALLED = {};
 let GGUF_READY = false;
 let LISTS_LOADED = null;
+let LISTS_ERROR = "";             // why the last read failed; the lists are then the ones from before
 const LIST_LISTENERS = new Set();
 let MODEL_STATUS = null;
 const STATUS_LISTENERS = new Set();
@@ -584,10 +597,12 @@ function setModelStatus(status) {
 
 async function loadLists(force) {
   if (LISTS_LOADED && !force) return LISTS_LOADED;
-  LISTS_LOADED = (async () => {
+  const read = LISTS_LOADED = (async () => {
     try {
       const r = await api.fetchApi(`${BASE}/models`, { timeoutMs: null });
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      LISTS_ERROR = "";
       LISTS = { diffusion: d.diffusion || [], gguf: d.gguf || [], clip: d.clip || [],
                 vae: d.vae || [], loras: d.loras || [], refmods: d.refmods || [],
                 refmods_ready: !!d.refmods_ready, taeh3: !!d.taeh3, upscale_models: d.upscale_models || [],
@@ -600,11 +615,14 @@ async function loadLists(force) {
       GGUF_READY = !!d.gguf_ready;
     } catch (e) {
       console.warn("[Nexus] model lists", e);
+      LISTS_ERROR = `Could not read the model lists (${e.message || e}). Press Refresh lists under Model to try again.`;
     }
     LIST_LISTENERS.forEach((fn) => { try { fn(); } catch { /* */ } });
     return true;
   })();
-  return LISTS_LOADED;
+  // a failed read is tried again with the next node added
+  read.then(() => { if (LISTS_ERROR && LISTS_LOADED === read) LISTS_LOADED = null; });
+  return read;
 }
 
 // Graphics card memory free for 48 fps on this machine (vram.room): measured
@@ -728,8 +746,9 @@ function setPrefs(patch) {
 // takes longer. The work went on, but its answer was thrown away.
 
 // Live control lists for patch nodes that name none of their own inputs.
-const SCHEMAS = {};
+const SCHEMAS = {}, SCHEMA_WAIT = new Set();       // panels waiting for one that is being read
 async function loadSchema(node, onDone) {
+  if (SCHEMAS[node] === null) { SCHEMA_WAIT.add(onDone); return; }
   if (node in SCHEMAS) return;
   SCHEMAS[node] = null;
   try {
@@ -741,7 +760,10 @@ async function loadSchema(node, onDone) {
     // not "not installed": the read failed. Refresh lists reads it again.
     SCHEMAS[node] = { installed: true, params: [], error: `Could not read its settings (${e.message || e}). Press Refresh lists under Model to try again.` };
   }
-  onDone();
+  // emptied first: one still waiting for another plugin adds itself again
+  const all = new Set([onDone, ...SCHEMA_WAIT]);
+  SCHEMA_WAIT.clear();
+  for (const fn of all) fn();
 }
 
 // io_id routing: one handler per panel, early results parked until then.
@@ -861,7 +883,7 @@ app.registerExtension({
       const stageState = {};        // stage -> {kind, note}
       const songHooks = {};         // the audio strip's live marker, filled in below
       let ioId = "";
-      let presets = [];
+      let presets = [], presetsErr = "";
       let presetName = "";
       let loraPick = null;          // the LoRA list that's open: { i: row, q: typed, at: highlighted }
       const loraNotes = {};         // LoRA row index -> CivitAI message
@@ -1101,6 +1123,7 @@ app.registerExtension({
           + (st.refmods || []).filter((r) => r && r.name && r.enabled !== false).length
         : st.mode === "i2v" ? (st.start_image ? 1 : 0) + (st.end_image ? 1 : 0) : 0;
       const renderTabs = () => {
+        const kept = keepFocus();
         const t = open.midtab === "refs" ? "refs" : "prompt";
         const n = refCount();
         const refLabel = st.mode === "i2v" ? "Frames" : "References";
@@ -1110,6 +1133,7 @@ app.registerExtension({
         tabsBox.querySelectorAll("[data-tab]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation(); open.midtab = b.dataset.tab; renderTabs();
         });
+        restoreFocus(kept);
       };
       // the bottom fade: shown while a column has more to scroll
       const fadeCols = () => [railScroll, railScroll2, work];
@@ -1258,6 +1282,7 @@ app.registerExtension({
         viewers.querySelectorAll(".nv-shelf-h").forEach((h) => {
           h.title = r.shelf ? "Click to fold the clips away and give the player their room" : "Click to show the clips";
           h.setAttribute("aria-expanded", String(!!r.shelf));
+          if (!h.hasAttribute("tabindex")) keyPress(h);
         });
       };
       songCard.querySelector("[data-sfold]").onclick = (e) => { e.stopPropagation(); setRoom({ buttons: !roomNow().buttons }); };
@@ -1301,6 +1326,9 @@ app.registerExtension({
       root.addEventListener("contextmenu", (e) => e.stopPropagation());
       root.addEventListener("wheel", (e) => e.stopPropagation());
       root.addEventListener("keydown", (e) => {
+        // a key held down presses a button once: Clear latents asks for a
+        // second press, and holding Enter must not be that press
+        if (e.repeat && (e.key === "Enter" || e.key === " ") && e.target.closest?.("button")) e.preventDefault();
         if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
           e.preventDefault(); e.stopPropagation();
           searchIn.focus(); searchIn.select();
@@ -1326,6 +1354,7 @@ app.registerExtension({
 
       // header
       const renderHead = () => {
+        const kept = keepFocus();
         head.querySelector("[data-modes]").innerHTML = (SPEC.modes || []).map((m) =>
           `<button data-mode="${m}" class="${st.mode === m ? "on" : ""}" aria-pressed="${st.mode === m}">${esc((SPEC.mode_labels || {})[m] || m)}</button>`).join("");
         head.querySelector("[data-looks]").innerHTML = LOOKS.map((l) =>
@@ -1340,6 +1369,7 @@ app.registerExtension({
         head.querySelectorAll("[data-look]").forEach((b) => b.onclick = (e) => {
           e.stopPropagation(); setPrefs({ look: b.dataset.look });
         });
+        restoreFocus(kept);
         requestAnimationFrame(fitHead);
       };
       head.querySelectorAll("[data-font]").forEach((b) => b.onclick = (e) => {
@@ -1606,6 +1636,8 @@ app.registerExtension({
       };
 
       const onStatus = (d) => {
+        // from the panel this one replaced, not from a run
+        if (d.stage === "enhanced" || d.stage === "described") { takeText(d); return; }
         if (d.stage === "skipped" || (job && d.request_id !== job.request_id)) return;
         if (d.stage === "started") { startRun(d); return; }
         if (myPrompt && d.prompt_id && myPrompt !== d.prompt_id) return;
@@ -1865,8 +1897,7 @@ app.registerExtension({
             : `<div class="nx-warn">${esc(o.name)} also changes ${esc(shared.join(" and "))}. They run in name order; check the result.</div>`;
         }
         const sch = SCHEMAS[p.node];
-        if (sch === undefined) { loadSchema(p.node, renderRail); return html + `<div class="nx-note">Reading its settings...</div>`; }
-        if (sch === null) return html + `<div class="nx-note">Reading its settings...</div>`;
+        if (sch == null) { loadSchema(p.node, renderRail); return html + `<div class="nx-note">Reading its settings...</div>`; }
         if (!sch.installed) return html + `<div class="nx-warn">It is not installed anymore, so it is skipped.</div>`;
         if (sch.error) return html + `<div class="nx-warn">${esc(sch.error)}</div>`;
         const vals = plugState(p.node).values || {};
@@ -1944,7 +1975,7 @@ app.registerExtension({
           }
           const sure = confirmDel === p.id;
           return `<div class="nx-preset${picked && picked.id === p.id ? " on" : ""}">
-            <div class="nx-preset-n" data-ppick="${id}" title="Pick this preset's name, to save your changes over it"><b>${esc(p.name)}</b><span title="${esc(fmtStamp(p.timestamp))}">${esc(fmtDay(p.timestamp))}</span></div>
+            <div class="nx-preset-n" data-ppick="${id}" role="button" tabindex="0" title="Pick this preset's name, to save your changes over it"><b>${esc(p.name)}</b><span title="${esc(fmtStamp(p.timestamp))}">${esc(fmtDay(p.timestamp))}</span></div>
             <div class="nx-preset-a">
               <button class="nx-btn sm" data-pload="${id}">Load</button>
               <div class="nx-grow"></div>
@@ -1961,7 +1992,8 @@ app.registerExtension({
             <button class="nx-btn sm primary" data-psave>${picked ? "Update" : "Save"}</button>
           </div>
           <div class="nx-note">Saves models, LoRAs and settings. Never your prompt, seed, pictures or chain. Click a preset's name to save over it.</div>
-          ${cards || `<div class="nx-empty">No presets yet.</div>`}`;
+          ${presetsErr ? `<div class="nx-warn">${esc(presetsErr)}</div>` : ""}
+          ${cards || (presetsErr ? "" : `<div class="nx-empty">No presets yet.</div>`)}`;
       };
 
       let themeEd = null;           // your own look being made or changed
@@ -3144,7 +3176,7 @@ app.registerExtension({
             <div class="nx-field" style="flex:1 1 calc(var(--fs) * 8.5)"><span class="nx-lbl">Clip being made</span>
               <input class="nx-in num" type="number" data-c="clip_index" value="${esc(st.clip_index)}" min="1" step="1"${busy() ? " disabled" : ""}/></div>
             <div class="nx-field" style="flex:2 1 calc(var(--fs) * 9)"><span class="nx-lbl">Seed</span>
-              <input class="nx-in num" type="number" data-c="seed" value="${esc(st.seed)}" step="1" min="0"/></div>
+              <input class="nx-in num" type="number" data-c="seed" value="${esc(st.seed)}" step="1" min="0" max="${SPEC.seed_max || 1125899906842624}"/></div>
             <div class="nx-field" style="flex:1 1 calc(var(--fs) * 8)"><span class="nx-lbl">After each run</span><select class="nx-sel" data-c="seed_control">
               ${[["randomize", "Random"], ["increment", "+ 1"], ["fixed", "Keep"]].map(([v, l]) =>
                 `<option value="${v}"${st.seed_control === v ? " selected" : ""}>${l}</option>`).join("")}</select></div>
@@ -3190,9 +3222,12 @@ app.registerExtension({
           el.onchange = () => {
             const k = el.dataset.c;
             let v = el.value;
-            if (INTS.has(k)) { v = parseInt(v, 10); if (!Number.isFinite(v)) v = 0; }
+            if (INTS.has(k) || k === "seconds") {
+              v = boxNum(el, INTS.has(k));
+              if (v == null) { renderRail(); return; }
+            }
             if (k === "seconds") {
-              st.frames = snapNear((parseFloat(el.value) || 0) * FPS());
+              st.frames = snapNear(v * FPS());
               fitFrom = null;
               if (stepping) { syncDimensions(k); return; }
               renderRail(); renderStrip();
@@ -3571,20 +3606,25 @@ app.registerExtension({
       // A field being typed in survives the redraw: the same field is found
       // again by its data- attribute, gets back what was typed (unless the
       // redraw came from committing it) and keeps focus and caret.
+      // A pressed button keeps focus the same way, so the keyboard can go on
+      // from there. Notes and the enhanced prompt are stored as they are
+      // typed: their new text, from Describe say, is never put back.
+      const redrawn = () => [...panes(), refsBox, tabsBox, enhBox, head];
       const keepFocus = () => {
         const ae = document.activeElement;
-        if (!ae || !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) || !panes().some((p) => p.contains(ae))) return null;
+        if (!ae || !ae.matches("input,select,textarea,button,[tabindex]") || !redrawn().some((p) => p.contains(ae))) return null;
         const sel = fieldSelector(ae);
         if (!sel) return null;
         let start = null, end = null;
         try { start = ae.selectionStart; end = ae.selectionEnd; } catch { /* number fields */ }
         const committed = ae === lastCommit.el && ae.value === lastCommit.value;
         return { sel,
-                 value: ae.tagName === "SELECT" || committed ? null : ae.value, start, end };
+                 value: !ae.matches("input,textarea") || ae.matches("[data-note],[data-enhta]") || committed ? null : ae.value, start, end };
       };
       const restoreFocus = (k) => {
-        if (!k) return;
-        const el = scope.querySelector(k.sel);
+        if (!k || root.contains(document.activeElement)) return;      // nothing lost it
+        let el = null;
+        for (const p of redrawn()) if ((el = p.querySelector(k.sel))) break;
         if (!el) return;
         if (k.value != null && el.value !== k.value) el.value = k.value;
         el.focus({ preventScroll: true });
@@ -3664,6 +3704,12 @@ app.registerExtension({
       for (const ev of ["pointerup", "pointercancel", "blur"]) window.addEventListener(ev, holdStop);
       const stepperize = (box) => {
         if (!box) return;
+        // a screen reader says each box's name: the label over it, else its tip
+        box.querySelectorAll("input,select,textarea").forEach((el) => {
+          if (el.labels?.length || el.hasAttribute("aria-label")) return;
+          const name = el.closest(".nx-field")?.querySelector(".nx-lbl")?.textContent.trim() || el.title || el.placeholder;
+          if (name) el.setAttribute("aria-label", name);
+        });
         box.querySelectorAll("input.nx-in.num").forEach((el) => {
           if (el.closest(".nx-step")) return;
           if (![...el.attributes].some((a) => a.name.startsWith("data-"))) return;
@@ -3676,7 +3722,8 @@ app.registerExtension({
             b.className = "nx-btn nx-stepb";
             // drawn, not typed: a font's - and + sit off centre
             b.innerHTML = `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="${dir < 0 ? "M1 5h8" : "M1 5h8M5 1v8"}"/></svg>`;
-            b.setAttribute("aria-label", dir < 0 ? "Less" : "More");
+            b.dataset.stepb = dir + sel;      // found again after a redraw
+            b.setAttribute("aria-label", `${dir < 0 ? "Less" : "More"}: ${el.getAttribute("aria-label") || ""}`);
             b.title = dir < 0 ? "Less (hold to keep going)" : "More (hold to keep going)";
             b.disabled = el.disabled;
             b.addEventListener("pointerdown", (e) => {
@@ -3822,8 +3869,11 @@ app.registerExtension({
           el.onchange = () => {
             let v = el.value;
             const t = el.dataset.pt;
-            if (t === "int") { v = parseInt(v, 10); if (!Number.isFinite(v)) return; }
-            else if (t === "float") { v = parseFloat(v); if (!Number.isFinite(v)) return; }
+            if (t === "int" || t === "float") {
+              v = boxNum(el, t === "int");
+              if (v == null) { renderRail(); return; }
+              el.value = String(v);
+            }
             setPatch(el.dataset.pp, el.dataset.pk, v);
             // A list choice can show or hide other settings (Sparse method).
             if (t === "combo") renderRail();
@@ -3848,6 +3898,7 @@ app.registerExtension({
           e.stopPropagation();
           for (const k of Object.keys(SCHEMAS)) delete SCHEMAS[k];
           await loadLists(true);
+          if (!removed) sayLists();
         });
         // loras
         // ---- the LoRA list with its search ----
@@ -3922,9 +3973,10 @@ app.registerExtension({
         });
         $$("[data-lstr]").forEach((el) => {
           stop(el);
-          const h = () => { let v = parseFloat(el.value); if (!Number.isFinite(v)) v = 0;
-                            const l = st.loras[+el.dataset.lstr]; l.strength_model = v; l.strength_clip = v; };
-          el.oninput = h; el.onchange = h;
+          const l = st.loras[+el.dataset.lstr];
+          const h = () => { const v = boxNum(el); if (v != null) { l.strength_model = v; l.strength_clip = v; } };
+          el.oninput = h;
+          el.onchange = () => { h(); if (boxNum(el) == null) el.value = String(l.strength_model ?? 1); };
         });
         $$("[data-ltrig]").forEach((el) => {
           stop(el);
@@ -3983,6 +4035,7 @@ app.registerExtension({
         }
         scope.querySelector("[data-psave]")?.addEventListener("click", (e) => { e.stopPropagation(); savePreset(); });
         $$("[data-pload]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loadPreset(b.dataset.pload); });
+        $$("[data-ppick]").forEach(keyPress);
         $$("[data-ppick]").forEach((el) => el.onclick = (e) => {
           e.stopPropagation();
           const p = presets.find((x) => x.id === el.dataset.ppick);
@@ -4096,19 +4149,21 @@ app.registerExtension({
         : f.type.startsWith("audio/") || /\.(wav|mp3|flac|ogg|m4a|aac)$/i.test(f.name) ? "ref_audios" : null;
       const LIMIT = (k) => ((SPEC.refs || {}).limits || { images: 9, videos: 3, audios: 3 })[k.replace("ref_", "")];
       const addRefFiles = async (files, only) => {
+        const left = [];
         for (const f of files) {
           let k = only || KIND_OF(f);
           // a video dropped on the sound list is used for its sound
           if (only === "ref_audios" && !(f.type.startsWith("audio/") || f.type.startsWith("video/") || VIDEO_RE.test(f.name) || /\.(wav|mp3|flac|ogg|m4a|aac)$/i.test(f.name))) k = null;
           if (only === "ref_videos" && !(f.type.startsWith("video/") || VIDEO_RE.test(f.name))) k = null;
           if (only === "ref_images" && !f.type.startsWith("image/")) k = null;
-          if (!k) continue;
-          if ((st[k] || []).length >= LIMIT(k)) continue;
+          if (!k) { left.push(`${f.name} (not a kind of file that goes here)`); continue; }
+          if ((st[k] || []).length >= LIMIT(k)) { left.push(`${f.name} (no room: up to ${LIMIT(k)})`); continue; }
           try {
             const name = await upload(f);
             st[k] = [...(st[k] || []), k === "ref_videos" ? { name, use_audio: true } : { name }];
           } catch (err) { errorText = "Upload failed: " + err.message; renderStrip(); }
         }
+        if (left.length) { errorText = `Not added: ${left.join(", ")}.`; renderStrip(); }
         renderRefs();
       };
       // The file menu (h3_file_menu.js). names gets files already in the
@@ -4156,7 +4211,7 @@ app.registerExtension({
         const rows = (st.refmods || []).map((r, i) => `
           <div class="nx-rm${r.enabled === false ? " off" : ""}">
             <button class="nx-mini-sw${r.enabled === false ? "" : " on"}" data-rmon="${i}" aria-pressed="${r.enabled !== false}" title="${r.enabled === false ? "Off: not used. Click to switch on." : "On. Click to switch off."}"><span class="nx-track"><span class="nx-knob"></span></span></button>
-            <select class="nx-sel" data-rmname="${i}">${optList(LISTS.refmods, r.name || "", "Pick a RefMod")}</select>
+            <select class="nx-sel" data-rmname="${i}" aria-label="RefMod ${i + 1}">${optList(LISTS.refmods, r.name || "", "Pick a RefMod")}</select>
             <input class="nx-in num" type="number" data-rmstr="${i}" value="${esc(r.strength ?? 1)}" min="0" max="1" step="0.05" title="Strength, 0 to 1"/>
             <input class="nx-in num" type="number" data-rmcop="${i}" value="${esc(r.copies ?? 1)}" min="1" max="${(SPEC.refs || {}).refmod_copies_max || 10}" step="1" title="Copies. More is stronger, and slower."/>
             <button class="nx-x" data-rmdel="${i}" aria-label="Remove RefMod">${ICON.x}</button>
@@ -4170,7 +4225,7 @@ app.registerExtension({
         const name = st[k];
         const dim = k === "start_image" && holding();
         return `<div class="nx-slot${dim ? " dim" : ""}">
-          <div class="nx-thumb" data-slot="${k}" tabindex="0" title="Click to pick, or drop or paste a picture"${name ? ` style="${thumbBg(name)}"` : ""}>${name ? "" : label}</div>
+          <div class="nx-thumb" data-slot="${k}" tabindex="0" role="button" aria-label="${label}" title="Click to pick, or drop or paste a picture"${name ? ` style="${thumbBg(name)}"` : ""}>${name ? "" : label}</div>
           <div class="nx-field" style="flex:1"><b style="font-size:.9em">${label}</b>
             <span class="nx-note">${name ? esc(leaf(name)) : "None"}${dim ? " · not used while continuing a chain" : ""}</span>
             ${name ? `<div class="nx-row"><button class="nx-btn sm" data-peek="${esc(name)}" data-kind="image">View</button><button class="nx-btn sm" data-slotclear="${k}">Remove</button></div>` : ""}</div>
@@ -4179,6 +4234,7 @@ app.registerExtension({
       // the short side of reference pictures, in H3's steps of 32
       const refPx = (v, was) => { const n = parseFloat(v); return Number.isFinite(n) ? Math.min(2048, Math.max(256, Math.round(n / 32) * 32)) : was; };
       const renderRefs = () => {
+        const kept = keepFocus();
         storyPoke();
         const title = work.querySelector("[data-refs-title]"), sub = work.querySelector("[data-refs-sub]");
         if (st.mode === "ref") {
@@ -4210,6 +4266,7 @@ app.registerExtension({
         hooks.renderEnh();
         renderTabs();
         stepperize(refsBox);
+        restoreFocus(kept);
       };
       // pop-ups this panel opened, closed when the node goes away
       const overlays = new Set();
@@ -4218,18 +4275,28 @@ app.registerExtension({
         const o = document.createElement("div");
         o.className = "nv-lightbox";
         o.setAttribute("role", "dialog");
+        o.setAttribute("aria-label", leaf(name));
+        o.tabIndex = -1;
+        const back = document.activeElement;
         const url = viewURL(name);
         o.innerHTML = kind === "image" ? `<img src="${esc(url)}" alt="" style="max-width:94vw;max-height:90vh;object-fit:contain"/>`
           : kind === "video" ? `<video src="${esc(url)}" controls autoplay loop playsinline style="max-width:94vw;max-height:88vh"></video>`
           : `<audio src="${esc(url)}" controls autoplay style="width:min(560px,90vw)"></audio>`;
         o.insertAdjacentHTML("beforeend", `<div class="nv-hint">${esc(leaf(name))} · click outside or Esc to close</div>`);
-        const close = () => { o.querySelectorAll("video,audio").forEach((m) => { try { m.pause(); } catch { /* */ } }); o.remove(); window.removeEventListener("keydown", key, true); overlays.delete(close); };
+        const close = () => {
+          // and lets go of its file
+          o.querySelectorAll("video,audio").forEach((m) => { try { m.pause(); m.removeAttribute("src"); m.load(); } catch { /* */ } });
+          o.remove(); window.removeEventListener("keydown", key, true); overlays.delete(close);
+          back?.focus?.({ preventScroll: true });
+        };
         overlays.add(close);
         const key = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); close(); } };
         window.addEventListener("keydown", key, true);
         o.addEventListener("click", (ev) => { if (ev.target === o) close(); });
         o.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+        o.addEventListener("keydown", (ev) => ev.stopPropagation());
         overlayHost().appendChild(o);
+        o.focus({ preventScroll: true });
       };
       const bindRefs = () => {
         const $$ = (sel) => refsBox.querySelectorAll(sel);
@@ -4332,18 +4399,21 @@ app.registerExtension({
         });
         $$("[data-rmname]").forEach((el) => { stop(el); el.onchange = () => { st.refmods[+el.dataset.rmname].name = el.value; renderRefs(); }; });
         $$("[data-rmstr]").forEach((el) => { stop(el); el.addEventListener("keydown", (e) => e.stopPropagation());
-          el.onchange = () => { let v = parseFloat(el.value); if (!Number.isFinite(v)) v = 1;
-            st.refmods[+el.dataset.rmstr].strength = Math.min(1, Math.max(0, v));
-            el.value = String(st.refmods[+el.dataset.rmstr].strength); }; });
+          el.onchange = () => { const r = st.refmods[+el.dataset.rmstr], v = boxNum(el);
+            if (v != null) r.strength = v;
+            el.value = String(r.strength ?? 1); }; });
         $$("[data-rmcop]").forEach((el) => { stop(el); el.addEventListener("keydown", (e) => e.stopPropagation());
-          el.onchange = () => { let v = parseInt(el.value, 10); if (!Number.isFinite(v)) v = 1;
-            st.refmods[+el.dataset.rmcop].copies = Math.min((SPEC.refs || {}).refmod_copies_max || 10, Math.max(1, v));
-            el.value = String(st.refmods[+el.dataset.rmcop].copies); }; });
+          el.onchange = () => { const r = st.refmods[+el.dataset.rmcop], v = boxNum(el, true);
+            if (v != null) r.copies = v;
+            el.value = String(r.copies ?? 1); }; });
         $$("[data-slot]").forEach((t) => {
           const k = t.dataset.slot;
           const set = async (files) => {
             const f = files.find((x) => x.type.startsWith("image/"));
-            if (!f) return;
+            if (!f) {
+              if (files.length) { errorText = `Not added: ${files[0].name} (not a picture).`; renderStrip(); }
+              return;
+            }
             try { st[k] = await upload(f); st[k === "start_image" ? "start_note" : "end_note"] = ""; }
             catch (err) { errorText = "Upload failed: " + err.message; renderStrip(); }
             renderRefs();
@@ -4355,6 +4425,7 @@ app.registerExtension({
               renderRefs();
             }, set);
           };
+          keyPress(t);
           t.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); t.classList.add("drop"); });
           t.addEventListener("dragleave", () => t.classList.remove("drop"));
           t.addEventListener("drop", async (e) => { e.preventDefault(); e.stopPropagation(); t.classList.remove("drop"); set(await dropFiles(e.dataTransfer)); });
@@ -4531,7 +4602,7 @@ app.registerExtension({
         const can = t.filter((x) => x.describe);
         return `<div class="nx-sub-head">Notes for the enhancer</div>
           <div class="nx-notes">${t.map((x, i) => `<div class="nx-noterow"><b>${esc(x.label)}</b>
-            <div class="nx-tawrap nx-notewrap"><textarea data-note="${i}" spellcheck="true" placeholder="${x.describe ? "What it shows. Describe fills this in." : "What it is: a voice, music, sound effects."}"${open[`ta_note_${x.label}`] ? ` style="height:${open[`ta_note_${x.label}`] | 0}px"` : ""}>${esc(x.get() || "")}</textarea>
+            <div class="nx-tawrap nx-notewrap"><textarea data-note="${i}" aria-label="Note for ${esc(x.label)}" spellcheck="true" placeholder="${x.describe ? "What it shows. Describe fills this in." : "What it is: a voice, music, sound effects."}"${open[`ta_note_${x.label}`] ? ` style="height:${open[`ta_note_${x.label}`] | 0}px"` : ""}>${esc(x.get() || "")}</textarea>
             <div class="nx-tagrip sm" data-tagrip="${esc(`note_${x.label}`)}" data-noteta="${i}" role="separator" aria-orientation="horizontal" title="Drag to make the box taller or shorter. Double-click to put it back."></div></div>
             ${x.describe ? `<button class="nx-btn sm" data-describe="${i}"${dis} title="${esc(why || "Have the LLM look at it and describe it")}">Describe</button>` : ""}</div>${enhBusy && enhAbout === x.label ? nowLine()
               : !enhBusy && enhErr && enhAbout === x.label ? `<div class="nx-msg err">${esc(enhMsg)}</div>` : ""}`).join("")}</div>
@@ -4562,9 +4633,22 @@ app.registerExtension({
         });
       };
       const loadNote = () => LC().online || LC().own_server ? "" : " The first time loads the LLM, which can take a minute.";
+      const handText = (detail) => api.dispatchEvent(new CustomEvent(EVENT, { detail: { ...detail, io_id: ioId } }));
+      const takeEnhanced = (text, said, warn) => {
+        const v = [...(st.enhanced_versions || []), text].slice(-VERSIONS_MAX);
+        st.enhanced_versions = v; st.enhanced_index = v.length - 1; st.enhanced = text; st.use_enhanced = true;
+        enhMsg = said; enhErr = warn;
+      };
+      const takeText = (d) => {
+        if (d.stage === "enhanced") { takeEnhanced(d.text, d.said, d.warn); renderEnh(); return; }
+        const t = noteTargets().find((x) => x.label === d.label && x.name === d.name && x.role === d.role);
+        if (t && (t.get() || "") === d.was) { t.set(d.text); renderRefs(); }
+      };
       const runDescribe = async (targets) => {
         if (enhBusy || rendering()) return false;
-        for (const t of targets) {
+        const before = targets.map((t) => t.get() || "");
+        for (const [i, t] of targets.entries()) {
+          if ((t.get() || "") !== before[i]) continue;      // typed while it waited its turn
           enhBusy = `Describing ${t.label === "First" || t.label === "Last" ? `the ${t.label.toLowerCase()} frame` : t.label}.${loadNote()}`;
           enhAbout = t.label;
           enhErr = false; followLLM(); renderEnh(); renderRefs();
@@ -4572,7 +4656,12 @@ app.registerExtension({
             const original = t.get();
             await flushPrefs();
             const d = await post("/caption", { state: st, name: t.name, role: t.role });
-            if (removed) return false;
+            // the panel was rebuilt meanwhile (another workflow tab): the
+            // new one gets the text, under the same io_id
+            if (removed) {
+              handText({ stage: "described", label: t.label, name: t.name, role: t.role, was: original || "", text: d.text || "" });
+              return false;
+            }
             const current = noteTargets().find((x) => x.label === t.label && x.name === t.name && x.role === t.role);
             if (!current || current.get() !== original)
               throw new Error("The reference or its note changed. Describe it again.");
@@ -4599,12 +4688,10 @@ app.registerExtension({
         try {
           await flushPrefs();
           const d = await post("/enhance", { state: st, refmods: refmodInfo() });
-          const v = [...(st.enhanced_versions || []), d.text].slice(-VERSIONS_MAX);
-          st.enhanced_versions = v; st.enhanced_index = v.length - 1; st.enhanced = d.text; st.use_enhanced = true;
           if (d.running && LLM) LLM.running = d.running;
-          enhMsg = `Written with the ${d.prompt_name === BUILT_IN ? "built-in" : `"${d.prompt_name}"`} ${KIND_LABEL[d.kind] || ""} system prompt. It is what gets rendered now.`;
-          enhErr = false;
-          if (d.warning) { enhMsg = d.warning; enhErr = true; }
+          const said = d.warning || `Written with the ${d.prompt_name === BUILT_IN ? "built-in" : `"${d.prompt_name}"`} ${KIND_LABEL[d.kind] || ""} system prompt. It is what gets rendered now.`;
+          if (removed) { enhBusy = ""; handText({ stage: "enhanced", text: d.text, said, warn: !!d.warning }); return; }
+          takeEnhanced(d.text, said, !!d.warning);
         } catch (e) { enhMsg = e.message; enhErr = e.message !== "Stopped."; }
         enhBusy = ""; renderEnh(); if (open.enhancer) renderRail();
       };
@@ -4635,6 +4722,7 @@ app.registerExtension({
           if (g) { g.disabled = lock; g.textContent = enhBusy ? "Working" : "Enhance"; }
           return;
         }
+        const kept = typing ? null : keepFocus();
         enhRedraw = true;
         const vers = st.enhanced_versions || [];
         const vi = Math.min(Math.max(0, st.enhanced_index | 0), Math.max(0, vers.length - 1));
@@ -4666,6 +4754,7 @@ app.registerExtension({
           const ta = enhBox.querySelector("[data-enhta]");
           if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length); }
         }
+        restoreFocus(kept);
       };
       const bindEnh = () => {
         const q = (sel) => enhBox.querySelector(sel);
@@ -4705,6 +4794,7 @@ app.registerExtension({
       const openPromptEditor = async (kind) => {
         if (editorOpen) return;
         editorOpen = true;
+        const back = document.activeElement;
         const name = sysName(kind);
         let text = "", readError = "";
         try {
@@ -4737,7 +4827,9 @@ app.registerExtension({
         // Closing with changes not saved asks once: Esc, Close or a click
         // outside again within 4 seconds throws them away.
         let sureClose = 0;
-        const close = () => { o.remove(); window.removeEventListener("keydown", key, true); editorOpen = false; overlays.delete(close); };
+        const close = () => { o.remove(); window.removeEventListener("keydown", key, true); editorOpen = false; overlays.delete(close);
+          // to Edit, which may have been drawn again meanwhile
+          (back?.isConnected ? back : enhBox.querySelector("[data-sysedit]"))?.focus?.({ preventScroll: true }); };
         overlays.add(close);
         const tryClose = () => {
           if (ta.value === text || Date.now() - sureClose < 4000) { close(); return; }
@@ -5117,9 +5209,11 @@ app.registerExtension({
         return out;
       };
       const loadPresets = async () => {
-        try { const r = await api.fetchApi(`${BASE}/presets`, { timeoutMs: null }); presets = await r.json(); }
-        catch (e) { console.warn("[Nexus] presets", e); presets = []; }
-        if (!Array.isArray(presets)) presets = [];
+        try {
+          const r = await api.fetchApi(`${BASE}/presets`, { timeoutMs: null }), d = await r.json();
+          if (!Array.isArray(d)) throw new Error(d?.error || `HTTP ${r.status}`);
+          presets = d; presetsErr = "";
+        } catch (e) { console.warn("[Nexus] presets", e); presetsErr = `Could not read your presets: ${e.message || e}`; }
       };
       const savePreset = async () => {
         const name = (presetName || "").trim();
@@ -5161,7 +5255,7 @@ app.registerExtension({
         renderRail();
       };
       const deletePreset = async (id) => {
-        try { await post("/presets/delete", { id }); } catch (e) { console.warn("[Nexus] delete", e); }
+        try { await post("/presets/delete", { id }); } catch (e) { errorText = "Preset not deleted: " + e.message; renderStrip(); }
         confirmDel = null; await loadPresets(); renderRail();
       };
       const movePreset = async (id, dir) => {
@@ -5385,6 +5479,7 @@ app.registerExtension({
             // A pending item may have started while the delete was in flight.
             if (q.running || (await inQueue(request))?.running) {
               await targeted("/interrupt", { prompt_id: q.id });
+              setTimeout(checkRun, 1500);      // over already: nothing will say so
               return;
             }
           }
@@ -5474,6 +5569,9 @@ app.registerExtension({
       api.addEventListener("execution_start", onStart);
       api.addEventListener("execution_error", onError);
       api.addEventListener("execution_interrupted", onInterrupted);
+      // the connection was down (sleep, wifi): a run may have ended in that time
+      const onBack = () => checkRun();
+      api.addEventListener("reconnected", onBack);
 
       // A run handed over by the panel this one replaces (RUNS), or, after
       // a page reload, this node's run found in ComfyUI's queue.
@@ -5506,22 +5604,38 @@ app.registerExtension({
         paintClock();
         return true;
       };
-      // The run may have ended while no panel was listening: ask ComfyUI.
-      // Its own result message waited in PENDING; the end of the prompt is
-      // only in the history.
+      // The run may have ended while no panel was listening, or while the
+      // connection was down: ask ComfyUI. With no panel its result message
+      // waited in PENDING; with no connection that is lost too, and the
+      // history only says that the prompt finished.
       const checkRun = async () => {
         const id = myPrompt;
         if (!id) return;
         try {
           const q = await (await api.fetchApi("/queue", { cache: "no-store" })).json();
-          const live = [...(q.queue_running || []), ...(q.queue_pending || [])]
+          const waits = [...(q.queue_running || []), ...(q.queue_pending || [])]
             .some((item) => Array.isArray(item) && item[1] === id);
-          if (live || removed || myPrompt !== id) return;
+          if (waits || removed || myPrompt !== id) return;
           const h = await (await api.fetchApi(`/history/${encodeURIComponent(id)}`, { cache: "no-store" })).json();
           if (removed || myPrompt !== id) return;
-          const ok = h?.[id]?.status?.status_str === "success";
-          if (ok) onSuccess({ detail: { prompt_id: id } });
-          else onInterrupted({ detail: { prompt_id: id } });
+          const past = h?.[id], detail = { prompt_id: id };
+          if (past?.status?.status_str !== "success") {
+            const bad = (past?.status?.messages || []).find(([what]) => what === "execution_error")?.[1];
+            if (bad) onError({ detail: { ...bad, ...detail } }); else onInterrupted({ detail });
+            return;
+          }
+          // started, or this node's request was in it: then it was made
+          const missed = running || (chain.waiting && !chain.gotClip
+            && Object.values(past.prompt?.[2] || {}).some((n) => carries(n, job)));
+          if (missed) {
+            running = false; timerStop(false); live.hide();
+            for (const k of Object.keys(stageState)) if (stageState[k].kind === "live") stageState[k] = { kind: "done", note: "" };
+            chain.gotClip = true;
+            chain.msg = "The last run finished while the connection to ComfyUI was down.";
+            loadChain(); loadTakes(true); up.refresh();
+          }
+          onSuccess({ detail });
+          if (missed) { renderHead(); renderStrip(); renderRail(); }
         } catch { /* the next message from the server settles it */ }
       };
       // After a page reload nothing was handed over: this node's run, if
@@ -5631,6 +5745,14 @@ app.registerExtension({
         up.refresh();
         renderHead(); renderRail(); renderRefs();
       };
+      // a failed read says so, and goes once a later one works
+      let listsSaid = "";
+      const sayLists = () => {
+        if (LISTS_ERROR === listsSaid) { if (LISTS_ERROR) renderRail(); return; }
+        if (LISTS_ERROR || errorText === listsSaid) errorText = LISTS_ERROR;
+        listsSaid = LISTS_ERROR;
+        renderStrip(); renderRail();
+      };
       const onModelStatus = () => { if (open.model || query.trim()) renderRail(); };
       STATUS_LISTENERS.add(onModelStatus);
       LIST_LISTENERS.add(onLists);
@@ -5646,6 +5768,7 @@ app.registerExtension({
         registerIo();
         Promise.all([loadLists(), loadPrefs(), loadPresets()]).then(() => {
           if (removed) return;
+          sayLists();
           if (seenLists !== LISTS) onLists();
           else if (open.presets || query.trim()) renderRail();
           loadRefmodLib();
@@ -5667,6 +5790,7 @@ app.registerExtension({
         api.removeEventListener("execution_error", onError);
         api.removeEventListener("execution_interrupted", onInterrupted);
         api.removeEventListener("h3mc.upscale", onUpscale);
+        api.removeEventListener("reconnected", onBack);
         holdStop();
         for (const ev of ["pointerup", "pointercancel", "blur"]) window.removeEventListener(ev, holdStop);
         LIST_LISTENERS.delete(onLists);

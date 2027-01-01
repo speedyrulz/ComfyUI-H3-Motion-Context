@@ -89,6 +89,7 @@ export const VIEWER_CSS = `
 .h3nx .nv-bar::-webkit-scrollbar{height:6px;}
 .h3nx .nv-bar::-webkit-scrollbar-thumb,.h3nx .nv-bar::-webkit-scrollbar-thumb:hover{background:var(--line);border-radius:3px;}
 .h3nx .nv-tile{position:relative;flex:0 0 auto;width:var(--tw,88px);height:calc(var(--tw,88px) * 9 / 16);border-radius:6px;border:2px dashed var(--ok);background:#000 center/cover no-repeat;cursor:pointer;box-sizing:border-box;}
+.h3nx .nv-tile:focus-visible,.h3nx .nv-utile:focus-visible,.h3nx .nv-add:focus-visible{outline-offset:-2px;border-radius:6px;}
 .h3nx .nv-tile.nv-saved{border-style:solid;}
 .h3nx .nv-tile.nv-active{border-color:var(--accent);}
 .h3nx .nv-tile.nv-cycling{border-color:var(--warn);}
@@ -133,6 +134,7 @@ export const VIEWER_CSS = `
 .nv-picker input:focus{border-color:#7AA7FF;}
 .nv-picker .nv-pl{flex:1;overflow-y:auto;padding:0 0 8px;}
 .nv-picker .nv-pr{display:flex;justify-content:space-between;gap:12px;padding:7px 14px;cursor:pointer;font-family:ui-monospace,Consolas,monospace;font-size:12px;}
+.nv-picker .nv-pr:focus-visible{outline:2px solid #7AA7FF;outline-offset:-2px;}
 .nv-picker .nv-pr:hover{background:rgba(255,255,255,.05);}
 .nv-picker .nv-pr span:first-child{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .nv-picker .nv-pr span:last-child{color:#9AA1AB;}
@@ -215,6 +217,17 @@ const setPixGrid = (on) => {
   gridPlayers.forEach((f) => f());
 };
 
+// Something clickable that isn't a button, for the keyboard: Tab reaches
+// it, and Enter or Space clicks it. A button inside it keeps its own keys.
+export const keyPress = (x) => {
+  x.tabIndex = 0;
+  x.setAttribute("role", "button");
+  x.addEventListener("keydown", (e) => {
+    if (e.target !== x || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault(); e.stopPropagation();
+    if (!e.repeat) x.click();
+  });
+};
 const btn = (html, title, fn, cls = "nv-b") => {
   const b = el("button", cls, html);
   b.title = title;
@@ -887,13 +900,18 @@ export function createPlayer(opts) {
     lightbox = true;
     const dragOn = video.draggable;
     setDrag(false);
-    const o = el("div", "nv-lightbox");
+    const o = el("div", "nv-lightbox"), back = document.activeElement;
+    o.setAttribute("role", "dialog");
+    o.setAttribute("aria-label", "Lightbox");
+    o.tabIndex = -1;
     const hint = el("div", "nv-hint");
     hint.textContent = "scroll = zoom · drag = pan · double-click = reset · Space = play · P = pixel viewer · Esc = close";
     const ph = document.createComment("nv-video");
     video.parentNode.replaceChild(ph, video);
     o.append(video, hint);
     overlayHost().appendChild(o);
+    o.focus({ preventScroll: true });
+    o.addEventListener("keydown", (ev) => ev.stopPropagation());     // not ComfyUI's keys
     const fit = Math.min((window.innerWidth * 0.94) / (video.videoWidth || 640), (window.innerHeight * 0.94) / (video.videoHeight || 360));
     let scale = Math.max(fit, 0.05), tx = 0, ty = 0;
     const apply = () => {
@@ -931,6 +949,7 @@ export function createPlayer(opts) {
       closeLightbox = null;
       setDrag(dragOn && !!entry);
       napSoon();
+      back?.focus?.({ preventScroll: true });
     };
     closeLightbox = close;
     const key = (ev) => {
@@ -978,9 +997,7 @@ export function createPlayer(opts) {
       clearTimeout(napT);
       clearTimeout(badgeT); clearTimeout(toastT);
       entry = null;
-      closeLightbox?.();
-      resetPix();
-      video.pause();
+      showEmpty("");       // lets go of the video, and of its file
     },
   };
 }
@@ -1102,7 +1119,9 @@ export function createLowViewer(opts) {
   const add = el("div", "nv-add", "+");
   add.title = "Load a video from the output folder into the scene bar";
   add.addEventListener("pointerdown", (e) => e.stopPropagation());
+  add.setAttribute("aria-label", "Load a video");
   add.onclick = (e) => { e.stopPropagation(); openPicker(); };
+  keyPress(add);
   bar.appendChild(add);
   wheelSlides(bar);
   const shelf = el("div", "nv-shelf");
@@ -1127,6 +1146,8 @@ export function createLowViewer(opts) {
       const lbl = t.querySelector(".nv-tl");
       lbl.textContent = tileLabel(e) + (state === "picked" ? " ✓" : "");
       lbl.style.display = lbl.textContent ? "" : "none";
+      t.setAttribute("aria-label", lbl.textContent || e.filename);
+      t.setAttribute("aria-pressed", String(i === active));
       t.title = `${e.subfolder ? e.subfolder + "/" : ""}${e.filename}${state === "picked" ? "\nThe take the chain uses" : ""}${e.saved ? "\nSaved" : "\nNot saved: Save keeps a copy"}`;
     });
   };
@@ -1305,6 +1326,9 @@ export function createLowViewer(opts) {
     x.addEventListener("pointerdown", (ev) => ev.stopPropagation());
     x.onclick = (ev) => { ev.stopPropagation(); removeOrDelete(e, x); };
     t.append(el("span", "nv-tl"), x);
+    // the mouse picks it on release (onUp), since a hold drags it
+    keyPress(t);
+    t.onclick = (ev) => { if (!ev.detail) show(history.indexOf(e), { asked: true }); };
     t.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0) return;
       ev.stopPropagation();
@@ -1400,13 +1424,13 @@ export function createLowViewer(opts) {
   let closePicker = null;
   const openPicker = async () => {
     closePicker?.();
-    const o = el("div", "nv-picker-o");
+    const o = el("div", "nv-picker-o"), back = document.activeElement;
     o.innerHTML = `<div class="nv-picker" role="dialog" aria-label="Load a video"><header><span>Load a video into the scene bar</span><button title="Close (Esc)">✕</button></header>
       <input type="text" placeholder="Search the output folder" spellcheck="false" autocomplete="off"/>
       <div class="nv-pl"><div class="nv-pe">Loading...</div></div></div>`;
     overlayHost().appendChild(o);
     const input = o.querySelector("input"), list = o.querySelector(".nv-pl");
-    const close = () => { o.remove(); document.removeEventListener("keydown", key, true); if (closePicker === close) closePicker = null; };
+    const close = () => { o.remove(); document.removeEventListener("keydown", key, true); if (closePicker === close) closePicker = null; back?.focus?.({ preventScroll: true }); };
     closePicker = close;
     const key = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); close(); } };
     document.addEventListener("keydown", key, true);
@@ -1427,6 +1451,7 @@ export function createLowViewer(opts) {
         const p = `${it.subfolder ? it.subfolder + "/" : ""}${it.filename}`;
         return `<div class="nv-pr" data-i="${items.indexOf(it)}"><span title="${esc(p)}">${esc(p)}</span><span>${fmtSize(it.size_bytes)}</span></div>`;
       }).join("") : `<div class="nv-pe">${items.length ? "Nothing matches" : "No videos in the output folder yet"}</div>`;
+      list.querySelectorAll(".nv-pr").forEach(keyPress);
       list.querySelectorAll(".nv-pr").forEach((row) => row.onclick = async () => {
         close();
         try { await loadFile(items[Number(row.dataset.i)]); player.toast(`Loaded ${items[Number(row.dataset.i)].filename}`); }
@@ -1735,6 +1760,8 @@ export function createUpViewer(opts) {
     t.title = `${label}: ${sub}`;
     const owner = request;
     t.onclick = (ev) => { ev.stopPropagation(); if (owner === request && currentStatus()) play(w, { asked: true }); };
+    t.setAttribute("aria-label", `${label}: ${sub}`);
+    keyPress(t);
     if (deletable) {
       const x = el("div", "nv-tx", "✕");
       x.title = w === "movie" ? "Delete the movie" : `Delete clip ${w}'s upscale`;

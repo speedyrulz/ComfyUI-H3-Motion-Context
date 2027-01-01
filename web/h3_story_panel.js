@@ -309,7 +309,7 @@ function listen() {
     clearTimeout(look);
     look = setTimeout(() => { for (const p of PANELS) p.changed(); }, 500);
   });
-  for (const ev of ["execution_success", "execution_error", "execution_interrupted"]) api.addEventListener(ev, reloadAll);
+  for (const ev of ["execution_success", "execution_error", "execution_interrupted", "reconnected"]) api.addEventListener(ev, reloadAll);
 }
 
 // The handle along the bottom of a text box: drag it to make the box taller
@@ -396,7 +396,7 @@ export function createStoryPanel(host) {
   root.className = embed ? "h3st embed" : "h3st";
   root.innerHTML = `
     <div class="st-top">
-    <div class="st-head" ${embed ? "hidden" : ""}><span class="st-title">Story</span><span class="st-chain" data-chain></span>${embed ? "" : `<select class="st-look" data-lookpick title="The look of every Nexus and Story node. Make your own in Nexus, under Appearance."></select>`}</div>
+    <div class="st-head" ${embed ? "hidden" : ""}><span class="st-title">Story</span><span class="st-chain" data-chain></span>${embed ? "" : `<select class="st-look" data-lookpick aria-label="Look" title="The look of every Nexus and Story node. Make your own in Nexus, under Appearance."></select>`}</div>
     <div class="st-bar">
       <button class="primary" data-act="write" title="Write the next clip's prompt now, without rendering, so you can read and edit it first.${embed ? " Run and Chain write it by themselves." : ""}">Write next</button>
       <button data-act="cancel" hidden title="Stop writing this clip. The steps already done are kept for the next try.">Stop</button>
@@ -672,7 +672,7 @@ export function createStoryPanel(host) {
           ${c.waiting.length ? `<div class="st-dim">Waiting for later clips: ${c.waiting.map((l) => esc((l.speaker ? l.speaker + ": " : "") + l.text)).join(" / ")}</div>` : ""}
           ${c.note ? `<div class="st-warn">${esc(c.note)}</div>` : ""}
           <details data-pd="${c.clip}" ${openPrompts.has(String(c.clip)) ? "open" : ""}><summary class="st-dim" style="cursor:pointer">Prompt</summary>
-            <textarea class="mono" rows="8" data-prompt="${c.clip}" ${v.busy && c.clip >= (v.writing_clip || Infinity) ? "readonly" : ""} title="Saved when you click out of the box.">${esc(edits.get(`clip ${c.clip}`)?.body.text ?? c.prompt)}</textarea>
+            <textarea class="mono" rows="8" data-prompt="${c.clip}" aria-label="Clip ${c.clip}'s prompt" ${v.busy && c.clip >= (v.writing_clip || Infinity) ? "readonly" : ""} title="Saved when you click out of the box.">${esc(edits.get(editKey({ clip: c.clip }))?.body.text ?? c.prompt)}</textarea>
           </details>
         </div>`).join("") + joinNote;
     }
@@ -682,7 +682,7 @@ export function createStoryPanel(host) {
         ${held < all ? `<button data-lockall="1" title="Keep every beat word for word as it is now. With all of them locked, Story skips planning before each clip, so the plan no longer follows how the clips turn out.">\u{1F512} Lock all</button>` : ""}
         ${held ? `<button data-lockall="" title="Hand every beat back to the LLM, to rewrite as the film goes, the ones you wrote yourself included.">\u{1F513} Unlock all</button>` : ""}</div>`;
     plan.innerHTML = v.plan ? `<pre>${esc(v.plan)}</pre>` + lockAll + (v.beats || []).map((b) => `
-        <div class="st-beat"><span class="n">${b.n}</span><textarea rows="2" data-beat="${b.n}" title="Saved and locked when you click out of the box.">${esc(edits.get(`beat ${b.n}`)?.body.text ?? b.text)}</textarea>
+        <div class="st-beat"><span class="n">${b.n}</span><textarea rows="2" data-beat="${b.n}" aria-label="Beat ${b.n}" title="Saved and locked when you click out of the box.">${esc(edits.get(editKey({ beat: b.n }))?.body.text ?? b.text)}</textarea>
           <button class="st-lock ${b.locked ? "on" : ""}" data-lock="${b.n}" title="${b.locked
             ? "Locked: the LLM keeps this beat word for word. Click to hand it back to the LLM."
             : "Not locked: the LLM may rewrite this beat as the film goes. Click to lock it as it is."}">${b.locked ? "\u{1F512}" : "\u{1F513}"}</button></div>`).join("")
@@ -699,7 +699,7 @@ export function createStoryPanel(host) {
     clips.querySelectorAll("[data-prompt]").forEach((ta) => ta.onchange = () => {
       const k = Number(ta.dataset.prompt);
       const c = (view.clips || []).find((x) => x.clip === k);
-      if (c && c.prompt !== ta.value) saveEdit({ clip: k, text: ta.value }, `Clip ${k}'s prompt saved.`);
+      if (c && (c.prompt !== ta.value || edits.has(editKey({ clip: k })))) saveEdit({ clip: k, text: ta.value }, `Clip ${k}'s prompt saved.`);
     });
     plan.querySelectorAll("[data-lock]").forEach((b) => b.onclick = () => {
       const n = Number(b.dataset.lock);
@@ -713,7 +713,7 @@ export function createStoryPanel(host) {
     plan.querySelectorAll("[data-beat]").forEach((ta) => ta.onchange = () => {
       const n = Number(ta.dataset.beat);
       const b = (view.beats || []).find((x) => x.n === n);
-      if (b && b.text !== ta.value) saveEdit({ beat: n, text: ta.value }, `Beat ${n} saved and locked.`);
+      if (b && (b.text !== ta.value || edits.has(editKey({ beat: n })))) saveEdit({ beat: n, text: ta.value }, `Beat ${n} saved and locked.`);
     });
   };
 
@@ -810,20 +810,20 @@ export function createStoryPanel(host) {
     const NAMES = { ref: "Reference", fl: "First / Last", t2v: "Text" };
     // the user's note, else the LLM's own description: changing that makes
     // it the user's, and emptying the box leaves it to the LLM again
-    const noteBox = (key, hint) => {
+    const noteBox = (key, hint, name) => {
       const own = st.ref_notes[key] || "", its = own.trim() ? "" : described[key] || "";
-      return `<textarea rows="${own || its ? 5 : 3}" data-note="${esc(key)}" placeholder="${esc(hint)}">${esc(its || own)}</textarea>${its ? `<div class="st-dim" data-its>Written by the LLM. Change it to make it your own.</div>` : ""}`;
+      return `<textarea rows="${own || its ? 5 : 3}" data-note="${esc(key)}" aria-label="${esc(`Note for ${name}`)}" placeholder="${esc(hint)}">${esc(its || own)}</textarea>${its ? `<div class="st-dim" data-its>Written by the LLM. Change it to make it your own.</div>` : ""}`;
     };
     const nowLine = (key) => view?.busy && view.about === key ? `<div class="st-dim st-now" data-now>${esc(nowText)}</div>`
       : notDone?.key === key ? `<div class="st-warn">${esc(notDone.why)}</div>` : "";
     const row = (name, removable, label = "", key = name) => `
-      <div class="st-ref">${name ? `<img src="${esc(thumbUrl(name))}" data-full="${esc(viewUrl(name))}" alt="">` : ""}<div class="st-refnote"><div class="st-dim">${esc(label || name)}</div>${noteBox(key, name ? "Empty: the LLM describes it when it writes a clip. Or press Describe, or write what it shows." : "Write what it shows.")}</div><div class="st-refdo">${name ? `<button data-again="${esc(name)}" title="Have the LLM look at this picture now and write the note.">Describe</button>` : ""}${removable ? `<button data-drop="${esc(name)}" title="Remove">✕</button>` : ""}</div></div>${nowLine(key)}`;
+      <div class="st-ref">${name ? `<img src="${esc(thumbUrl(name))}" data-full="${esc(viewUrl(name))}" alt="">` : ""}<div class="st-refnote"><div class="st-dim">${esc(label || name)}</div>${noteBox(key, name ? "Empty: the LLM describes it when it writes a clip. Or press Describe, or write what it shows." : "Write what it shows.", label || name)}</div><div class="st-refdo">${name ? `<button data-again="${esc(name)}" title="Have the LLM look at this picture now and write the note.">Describe</button>` : ""}${removable ? `<button data-drop="${esc(name)}" title="Remove">✕</button>` : ""}</div></div>${nowLine(key)}`;
     const mediaRow = (m) => {
       const what = `${m.kind} ${m.n}${m.name ? `, ${m.name}` : ""}`;
       const hint = m.kind === "Video"
         ? (m.name ? "Empty: the LLM watches it when it writes a clip. Or press Describe, or write what it shows." : "Write what it shows.")
         : st.song && m.n === 1 ? "The song: a note on its style (optional)." : "Write what it sounds like (the LLM can't hear it).";
-      return `<div class="st-ref"><div class="st-refnote"><div class="st-dim">${esc(what)}</div>${noteBox(m.key, hint)}</div>${m.kind === "Video" && m.name ? `<div class="st-refdo"><button data-again="${esc(m.key)}" title="Have the LLM watch this video now and write the note.">Describe</button></div>` : ""}</div>${nowLine(m.key)}`;
+      return `<div class="st-ref"><div class="st-refnote"><div class="st-dim">${esc(what)}</div>${noteBox(m.key, hint, what)}</div>${m.kind === "Video" && m.name ? `<div class="st-refdo"><button data-again="${esc(m.key)}" title="Have the LLM watch this video now and write the note.">Describe</button></div>` : ""}</div>${nowLine(m.key)}`;
     };
     const head = view ? `<div class="st-dim">Prompt type: <b>${NAMES[view.mode] || view.mode}</b>${st.mode === "auto" ? " (read from your workflow)" : ` (set by hand; your workflow looks like ${NAMES[view.auto_mode] || view.auto_mode})`}</div>` : "";
     let body;
@@ -908,7 +908,7 @@ export function createStoryPanel(host) {
       };
       addEventListener("pointerup", up, true); addEventListener("pointercancel", up, true);
     };
-    if (!llmPrefs) { box.innerHTML = `<div class="st-dim">Loading...</div>`; return; }
+    if (!llmPrefs) { box.innerHTML = llmFault ? `<div class="st-warn">Could not read the LLM setup: ${esc(llmFault)}. Press Refresh to try again.</div>` : `<div class="st-dim">Loading...</div>`; return; }
     const L = llmPrefs, from = sourceOf(L);
     const opts = (list, cur, none) => [`<option value="">${none}</option>`, ...list.map((m) => `<option ${m === cur ? "selected" : ""}>${esc(m)}</option>`)].join("");
     const keyBox = (tip, empty) => `<label title="${tip}">API key<span class="st-pair"><input type="password" data-lkey autocomplete="new-password" spellcheck="false" placeholder="${L.api_key_set ? "Saved. Type a new one to replace it" : empty}">${L.api_key_set ? `<button data-lkeydel>Remove</button>` : ""}</span></label>`;
@@ -1025,29 +1025,34 @@ export function createStoryPanel(host) {
       catch (e) { status(`Could not save the look: ${e.message}`, true); }
     };
   };
-  let dropLook = null, dropLlm = null;
+  let dropLook = null, dropLlm = null, llmFault = "";
   const loadLlm = async () => {
+    llmFault = "";
+    renderLlm();
     try {
       const [p, f] = await Promise.all([api.fetchApi(`${NEXUS}/prefs`, { timeoutMs: null }).then((r) => r.json()), api.fetchApi(`${NEXUS}/llm`, { timeoutMs: null }).then((r) => r.json())]);
       llmPrefs = p.llm || {};
       llmFiles = { models: f.models || [], mmproj: f.mmproj || [], flags_ok: f.flags_ok || [] };
       wearLook({ look: p.look || "obsidian", themes: p.themes || [] });
-    } catch (e) { console.warn("[Story] LLM setup", e); }
+    } catch (e) { llmFault = e.message; console.warn("[Story] LLM setup", e); }
     renderLlm();
   };
 
   // actions
   // edits save on their own, one after another; a write waits for them,
   // so it never starts from an old beat or prompt. One made while a clip
-  // is being written waits for that instead, and stays in its box
-  const edits = new Map();   // "clip 2" or "beat 3" -> {body, done}
+  // is being written waits for that instead, and stays in its box. So does
+  // one that ComfyUI couldn't be reached for, until the story is next read
+  const edits = new Map();   // the story with "clip 2" or "beat 3" -> {body, done, unsent}
+  const editKey = (body) => `${view?.kind}:${view?.chain}|${body.clip ? `clip ${body.clip}` : `beat ${body.beat}`}`;
   let saves = Promise.resolve();
   const sendEdits = () => {
     if (!edits.size) return saves;
     saves = saves.then(async () => {
       for (const [key, e] of [...edits]) {
-        if (edits.get(key) !== e) continue;
+        if (edits.get(key) !== e || key !== editKey(e.body)) continue;   // for another story: kept for it
         if (writing) return;
+        e.unsent = false;
         try {
           const v = await ask("edit", e.body);
           if (edits.get(key) === e) edits.delete(key);
@@ -1055,6 +1060,11 @@ export function createStoryPanel(host) {
           status(e.done);
         } catch (err) {
           if (err.status === 409) { status("Your edit is saved when the clip being written is done."); return; }
+          if (!err.status || err.status >= 500) {
+            e.unsent = true;
+            status(`Not saved: ${err.message}. Your text is kept here and saved once ComfyUI answers again.`, true);
+            return;
+          }
           if (edits.get(key) === e) edits.delete(key);
           status(`Not saved: ${err.message}`, true);
         }
@@ -1063,12 +1073,13 @@ export function createStoryPanel(host) {
     return saves;
   };
   const saveEdit = (body, done) => {
-    edits.set(body.clip ? `clip ${body.clip}` : `beat ${body.beat}`, { body, done });
+    edits.set(editKey(body), { body, done });
     if (writing) { status("Your edit is saved when the clip being written is done."); return saves; }
     return sendEdits();
   };
   const act = async (path, extra = {}) => {
-    await saves;
+    await (path === "write" ? sendEdits() : saves);
+    if (path === "write" && [...edits].some(([key, e]) => e.unsent && key === editKey(e.body))) return;
     await llmSaves;
     if (busy) return;
     if (writing && path !== "state") return;
@@ -1090,7 +1101,7 @@ export function createStoryPanel(host) {
     try { await ask("cancel"); } catch (err) { e.target.disabled = stopping = false; status(err.message, true); }
   };
   root.querySelector('[data-act="write"]').onclick = () => act("write");
-  root.querySelector('[data-act="refresh"]').onclick = () => act("state");
+  root.querySelector('[data-act="refresh"]').onclick = () => { if (!embed && !llmPrefs) loadLlm(); act("state"); };
   // the button asks for itself: a browser's own question leaves full screen
   const over = root.querySelector('[data-act="over"]');
   let overTimer = null;

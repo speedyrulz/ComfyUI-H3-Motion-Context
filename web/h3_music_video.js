@@ -93,6 +93,9 @@ const isTyping = (el) => !!el && (el.tagName === "TEXTAREA"
   || el.tagName === "SELECT");
 
 const PANELS = new Map();       // io_id -> panel, so a copied node gets its own
+// project id -> what was typed and not saved when its panel was taken away:
+// ComfyUI makes the node again when the workflow tab is switched or undone
+const KEPT = new Map();
 
 function createPanel(node) {
   injectCSS();
@@ -103,6 +106,7 @@ function createPanel(node) {
   const farm = { for: "", seq: 0, busy: false, project: "", answer: null };     // the GPUs /gpus listed
   let picked = "all";                   // the switch, when the browser cannot keep it
   let seq = 0, applied = 0, removed = false, attached = false, poll = null;
+  let restored = false;                  // drafts came from a panel that is gone
   let drafts = {}, lists = null, listsAsked = false;
   let songName = "", songInfo = null;
   let pointerDown = false, pending = false, drag = null, playTo = null, raf = 0, sizer = null;
@@ -139,6 +143,9 @@ function createPanel(node) {
     if (el._html === html) return false;
     const a = document.activeElement;
     if (a && el.contains(a) && isTyping(a)) { pending = true; return false; }
+    // the button or row the keyboard is on is made again: find it by its data
+    const on = a && el.contains(a) && Object.keys(a.dataset).length ? a.tagName + [...a.attributes]
+      .filter((x) => x.name.startsWith("data-")).map((x) => `[${x.name}="${CSS.escape(x.value)}"]`).join("") : "";
     const scroll = [...el.querySelectorAll("[data-scroll]")].map((s) => [s.dataset.scroll, s.scrollTop, s.scrollLeft]);
     const top = el.scrollTop;
     el._html = html;
@@ -148,14 +155,19 @@ function createPanel(node) {
       const s = el.querySelector(`[data-scroll="${name}"]`);
       if (s) { s.scrollTop = y; s.scrollLeft = x; }
     }
+    if (on) {
+      const back = el.querySelector(on);           // gone or off now: the selected shot
+      (back && !back.disabled ? back : el.querySelector("tr.on"))?.focus({ preventScroll: true });
+    }
     return true;
   }
   const say = (kind, text) => { notice = text ? { kind, text } : null; render(); };
 
   // ---------------------------------------------------------------- server
   async function call(path, body) {
-    const r = await api.fetchApi(path, body === undefined ? { cache: "no-store" } : {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    // newer ComfyUI versions give up after a minute without timeoutMs: null
+    const r = await api.fetchApi(path, body === undefined ? { timeoutMs: null, cache: "no-store" } : {
+      timeoutMs: null, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw Object.assign(new Error(j.error || `The server answered HTTP ${r.status}.`), { status: r.status, body: j });
     return j;
@@ -256,19 +268,24 @@ function createPanel(node) {
 
   // One change at a time, each from the revision the last one gave back.
   let failed = 0;                        // changes that were not saved
-  function change(route, make, done) {
+  // It goes to the project it was made in, also when another one is open by
+  // the time its turn comes, or the panel is gone. True: saved, and still here.
+  function change(route, make, done, id = projectId) {
+    const here = () => !removed && id === projectId;
     const run = async () => {
-      if (!data || removed) return false;
-      const id = projectId;
+      if (!id) return false;
+      let from = here() ? data : null;
       try {
-        const body = make();
+        from ||= await call(`${BASE}/project?id=${encodeURIComponent(id)}`);
+        const body = inside(from, make);
         if (!body) return true;
-        const send = { id, revision: data.plan.revision, ...body };
+        const send = { id, revision: from.plan.revision, ...body };
         let view;
         try { view = await call(`${BASE}/${route}`, send); } catch (e) {
-          if (!e.body?.needs_confirm || removed || id !== projectId) throw e;
+          if (!e.body?.needs_confirm) throw e;
           const n = e.body.count;
-          if (!window.confirm(`${n} finished ${n === 1 ? "shot" : "shots"} would have to be made again. Make this change anyway? To get ${n === 1 ? "it" : "them"} back, undo the change before you render again.`)) {
+          if (!window.confirm(`${here() ? "" : `In "${from.plan.name || id}": `}${n} finished ${n === 1 ? "shot" : "shots"} would have to be made again. Make this change anyway? To get ${n === 1 ? "it" : "them"} back, undo the change before you render again.`)) {
+            if (!here()) return false;
             failed += 1;
             delete drafts.start; delete drafts.end;
             viewEl._html = null;        // show the values that stay
@@ -277,15 +294,25 @@ function createPanel(node) {
           }
           view = await call(`${BASE}/${route}`, { ...send, confirm: true });
         }
-        if (removed || id !== projectId) return false;
+        if (!here()) {
+          if (id === projectId) done?.();         // what is saved is not kept for the next panel
+          for (const p of PANELS.values()) p.saved(id);
+          return false;
+        }
         apply(view, ++seq);
         done?.();
         if (notice?.kind === "error") notice = null;
         render();
         return true;
       } catch (e) {
+        if (!here()) {
+          if (e.status === 404) return false;     // deleted meanwhile
+          const text = `A change to "${from?.plan.name || id}" was not saved: ${e.message}`;
+          if (removed) for (const p of PANELS.values()) p.saved(id, text);
+          else say("error", text);
+          return false;
+        }
         failed += 1;
-        if (removed || id !== projectId) return false;
         if (e.status === 409) await load();
         viewEl._html = null;            // put the server's values back
         say("error", e.status === 409
@@ -297,7 +324,13 @@ function createPanel(node) {
     line = line.then(run, run);
     return line;
   }
-  const patch = (make, done) => change("save", () => ({ patch: make() }), done);
+  // make() reads the open project: show it the one the change is for
+  function inside(view, make) {
+    const was = data;
+    data = view;
+    try { return make(); } finally { data = was; }
+  }
+  const patch = (make, done, id) => change("save", () => ({ patch: make() }), done, id);
   const drop = (key, value) => () => { if (drafts[key] === value) delete drafts[key]; };
   const settings = () => ({ ...DEFAULTS, ...(data?.plan?.settings || {}) });
   const editShot = (op, done) => change("edit", () => ({ op }), done);
@@ -772,11 +805,13 @@ function createPanel(node) {
   }
   function renderBanner() {
     const trouble = data?.trouble?.length ? data.trouble.join("\n") : "";
-    const show = notice || (trouble ? { kind: "error", text: trouble } : null);
+    const left = !notice && !trouble && restored && plan() && boxes().length > 0;
+    const show = notice || (trouble ? { kind: "error", text: trouble } : null)
+      || (left ? { kind: "info", text: "What you typed last (style, cast or song times) is not saved yet." } : null);
     bannerEl.hidden = !show;
     if (!show) return;
     bannerEl.classList.toggle("info", show.kind === "info");
-    put(bannerEl, `<span>${esc(show.text)}</span>${notice ? '<button class="btn sm" data-act="dismiss" title="Close this message">Close</button>' : ""}`);
+    put(bannerEl, `<span>${esc(show.text)}</span>${notice ? '<button class="btn sm" data-act="dismiss" title="Close this message">Close</button>' : ""}${left ? `<button class="btn sm" data-act="save-boxes"${writing()}>Save it</button>` : ""}`);
   }
   function render() {
     if (removed) return;
@@ -871,7 +906,7 @@ function createPanel(node) {
       <div class="drop slim" data-drop="cast"><span class="dim">Drop pictures here, or</span>
         <button class="btn" data-act="add-cast"${writing()}>Add pictures</button></div></div>
     <div class="stack"><div class="card"><h3>Style of the video</h3>
-        <textarea rows="5" data-text="style" placeholder="Example: a neon city at night in the rain, 35mm film, slow camera moves"${writing()}>${esc(drafts.style ?? plan().style ?? "")}</textarea>
+        <textarea rows="5" data-text="style" aria-label="Style of the video" placeholder="Example: a neon city at night in the rain, 35mm film, slow camera moves"${writing()}>${esc(drafts.style ?? plan().style ?? "")}</textarea>
         <label class="field" title="Roughly how long a shot lasts before the picture cuts"><span>Cutting pace</span><select data-set="pace"${writing()}>
           ${[["slow", "Slow, about 8 seconds a shot"], ["medium", "Medium, about 5 seconds"], ["fast", "Fast, about 3 seconds"]]
             .map(([v, l]) => `<option value="${v}"${s.pace === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>
@@ -1041,10 +1076,10 @@ function createPanel(node) {
       || drafts.language !== undefined && drafts.language !== (ly.language || "en");
     return `<div class="cols c2"><div class="card"><h3>Lyrics</h3>
       <p class="dim">One sung line per line. Fix any wrong words, then save. A time like [00:12.50] in front of a line pins it there, and a name like "Ann:" says who sings.</p>
-      <textarea class="lyrics" data-draft="lyrics" spellcheck="true" placeholder="${plan().analysis
+      <textarea class="lyrics" data-draft="lyrics" aria-label="Lyrics" spellcheck="true" placeholder="${plan().analysis
         ? "No words were found. Type or paste the lyrics here."
         : "Analyse the song and the words appear here. Or paste your own now, with [mm:ss.xx] times if you have them."}"${writing()}>${esc(drafts.lyrics ?? ly.text ?? "")}</textarea>
-      <div class="row"><span class="dim">Language code</span><input type="text" data-draft="language" style="width:70px" maxlength="3" value="${esc(drafts.language ?? ly.language ?? "en")}" title="en, fr, ja ...">
+      <div class="row"><span class="dim">Language code</span><input type="text" data-draft="language" aria-label="Language code" style="width:70px" maxlength="3" value="${esc(drafts.language ?? ly.language ?? "en")}" title="en, fr, ja ...">
         <span class="sp"></span><span class="warn" data-dirty="lyrics"${dirty ? "" : " hidden"}>Not saved yet</span>
         <button class="btn" data-act="lyrics-undo">Undo changes</button>
         <button class="btn primary" data-act="lyrics-save"${writing()}>Save lyrics</button></div></div>
@@ -1081,7 +1116,7 @@ function createPanel(node) {
           <thead><tr><th>#</th><th>Starts</th><th>Length</th><th>Join</th><th>Kind</th><th>Words</th><th>Video</th></tr></thead>
           <tbody>${shots().map((s, i) => {
             const [kind, cls] = kindOf(s), st = status(s.id), words = shotWords(s);
-            return `<tr data-shot="${esc(s.id)}"${s.id === sel.id ? ' class="on"' : ""}>
+            return `<tr data-shot="${esc(s.id)}"${s.id === sel.id ? ' class="on" tabindex="0" aria-current="true"' : ' tabindex="-1"'}>
               <td class="mono">${i + 1}</td><td class="mono">${clock(s.start / FPS)}</td><td class="mono">${((s.end - s.start) / FPS).toFixed(1)} s</td>
               <td>${s.join === "continue" ? "Carries on" : "Cut"}</td><td><span class="chip ${cls}">${kind}</span></td>
               <td class="words" title="${esc(words)}">${words ? esc(words) : '<span class="dim">no words</span>'}</td>
@@ -1238,7 +1273,9 @@ function createPanel(node) {
   }
 
   // ---------------------------------------------------------------- canvases
-  const color = (name) => getComputedStyle(root).getPropertyValue(name).trim() || "#888";
+  let colors = null;                     // read once for each picture drawn
+  const color = (name) => (colors ||= {})[name]
+    ??= (colors.css ||= getComputedStyle(root)).getPropertyValue(name).trim() || "#888";
   function surface(canvas, width, height) {
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
@@ -1337,6 +1374,7 @@ function createPanel(node) {
     playhead(g, width, height, total);
   }
   function draw() {
+    colors = null;
     const wave = viewEl.querySelector("[data-wave]"), tl = viewEl.querySelector("[data-timeline]");
     if (wave) drawWave(wave);
     if (tl) drawTimeline(tl);
@@ -1369,7 +1407,7 @@ function createPanel(node) {
     || window.confirm("Some of what you typed is not saved yet. Leave this project without it?");
   function open(id) {
     projectId = id;
-    data = null; drafts = {}; job = null; notice = null; notes = []; shotId = "";
+    data = null; restored = KEPT.has(id); drafts = KEPT.get(id) || {}; KEPT.delete(id); job = null; notice = null; notes = []; shotId = "";
     songName = ""; songInfo = null; takes.clear();
     stopPoll();
     audio.pause(); audio.removeAttribute("src");
@@ -1380,7 +1418,7 @@ function createPanel(node) {
   async function upload(file) {
     const body = new FormData();
     body.append("image", file, file.name);
-    const r = await api.fetchApi("/upload/image", { method: "POST", body });
+    const r = await api.fetchApi("/upload/image", { timeoutMs: null, method: "POST", body });
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d.name) throw new Error(d.error || `The upload failed (HTTP ${r.status}).`);
     return d.subfolder ? `${d.subfolder}/${d.name}` : d.name;
@@ -1389,18 +1427,19 @@ function createPanel(node) {
   const PICTURES = /\.(png|jpe?g|webp|bmp|gif)$/i;
   async function take(files, kind) {
     const good = [...files].filter((f) => (kind === "cast" ? PICTURES : SOUNDS).test(f.name));
+    const home = projectId;              // a copy can take long enough to open another project
     if (!good.length) return say("error", kind === "cast" ? "Choose PNG, JPG or WebP pictures." : "Choose a sound file (WAV, MP3, FLAC, M4A or OGG).");
     try {
       if (kind === "cast") {
         say("info", "Copying the pictures...");
         const names = [];
         for (const f of good) names.push(await upload(f));
-        await patch(() => ({ cast: [...(plan().cast || []), ...names.map((name) => ({ name, role: "performer", who: "", note: "" }))] }));
+        await patch(() => ({ cast: [...(plan().cast || []), ...names.map((name) => ({ name, role: "performer", who: "", note: "" }))] }), null, home);
         if (notice?.kind === "info") say("info", "");
       } else if (kind === "stem") {
         say("info", "Copying your vocals file...");
         const name = await upload(good[0]);
-        if (await patch(() => ({ stem: { source: "file", name } }))) say("info", "Vocals file set. Press Analyse so it is used.");
+        if (await patch(() => ({ stem: { source: "file", name } }), null, home)) say("info", "Vocals file set. Press Analyse so it is used.");
       } else {
         if (!mayLeave()) return;
         say("info", "Copying the song...");
@@ -1430,9 +1469,34 @@ function createPanel(node) {
       notice = { kind: "info", text: "Lyrics saved." };
     });
   }
-  // false when something typed into the shots could not be saved
+  // the boxes that save themselves when you leave them: style, cast, song times
+  const boxes = () => Object.entries(drafts).filter(([k]) => /^(style|start|end)$|^cast:/.test(k));
+  function saveBoxes() {
+    for (const [k, v] of boxes()) {
+      if ((k === "start" || k === "end") && readClock(v) === null) {
+        say("error", "Write the time as 1:05.5 (minutes and seconds).");
+        return false;
+      }
+    }
+    let sent = [];
+    return change("save", () => {
+      sent = boxes();
+      if (!sent.length) return null;
+      const out = {}, song = { start: plan().song.start || 0, end: plan().song.end || frames() };
+      for (const [k, v] of sent) {
+        const [, i, key] = k.split(":");
+        if (k === "style") out.style = v;
+        else if (key) out.cast = (out.cast || plan().cast || []).map((c, n) => (n === Number(i) ? { ...c, [key]: v } : c));
+        else out.song = Object.assign(song, { [k]: Math.round(readClock(v) * FPS) });
+      }
+      return { patch: out };
+    }, () => { for (const [k, v] of sent) drop(k, v)(); });
+  }
+  const wordsTyped = () => drafts.lyrics !== undefined || drafts.language !== undefined;
+  // false when something typed could not be saved
   async function saveTyped() {
-    if (drafts.lyrics !== undefined && !await saveLyrics()) return false;
+    if (!await saveBoxes()) return false;
+    if (wordsTyped() && !await saveLyrics()) return false;
     for (const s of shots()) if (await saveShot(s.id) === false) return false;
     return true;
   }
@@ -1469,6 +1533,7 @@ function createPanel(node) {
     "choose-stem": () => choose("stem"),
     "add-cast": () => choose("cast"),
     dismiss: () => say("info", ""),
+    "save-boxes": () => saveBoxes(),
     delete: async () => {
       if (!window.confirm(`Delete the project "${plan()?.name || projectId}"? Its lyrics and shot list are removed. Videos already made stay.`)) return;
       try { await call(`${BASE}/delete`, { id: projectId }); open(""); step = "song"; render(); } catch (e) { say("error", e.message); }
@@ -1480,7 +1545,7 @@ function createPanel(node) {
     analyse: async () => {
       if (shots().length && !window.confirm("Analyse again? The shot list is made again. Shots whose times stay the same keep their video and ideas; other changes you made to shots are lost.")) return;
       step = "song"; render();
-      if (drafts.lyrics !== undefined && !await saveLyrics()) return;
+      if (wordsTyped() && !await saveLyrics()) return;
       return queueJob("analyse");
     },
     play: () => (audio.paused ? play() : audio.pause()),
@@ -1587,7 +1652,7 @@ function createPanel(node) {
       let v = el.type === "checkbox" ? el.checked : el.value;
       if (el.type === "number") { v = Number(el.value); if (!Number.isFinite(v) || el.value === "") return; }
       if (["context_length", "min_frames", "max_frames"].includes(d.set)) v = Number(v);
-      el.blur();
+      if (isTyping(el)) el.blur();       // a box that is ticked holds nothing up
       return void patch(() => ({ settings: { [d.set]: v } }));
     }
     if (d.own) {
@@ -1603,7 +1668,6 @@ function createPanel(node) {
     }
     if (d.ptoggle) {
       const on = el.checked, specs = lists.spec?.model_patches || [];
-      el.blur();
       return void patch(() => {
         const patches = { ...(settings().patches || {}) };
         patches[d.ptoggle] = { ...patches[d.ptoggle], enabled: on };
@@ -1623,7 +1687,6 @@ function createPanel(node) {
       return void patch(() => ({ settings: { loras: (settings().loras || []).map((l, n) => (n === i ? { ...l, ...next } : l)) } }));
     }
     if (d.stem) {
-      el.blur();
       if (d.stem === "file") { viewEl._html = null; render(); return choose("stem"); }
       return void patch(() => ({ stem: { source: d.stem } }));
     }
@@ -1643,7 +1706,7 @@ function createPanel(node) {
     }
     if (d.shotf && (el.type === "checkbox" || el.tagName === "SELECT")) {
       const v = el.type === "checkbox" ? el.checked : el.value;
-      el.blur();
+      if (isTyping(el)) el.blur();
       return void editShot({ op: "set", id: shotId, fields: { [d.shotf]: v } });
     }
   });
@@ -1728,6 +1791,14 @@ function createPanel(node) {
   };
   root.addEventListener("pointerup", endDrag);
   root.addEventListener("pointercancel", () => { drag = null; render(); });
+  // the arrow keys go through the shot list
+  root.addEventListener("keydown", (e) => {
+    const to = e.target.matches("tr[data-shot]") && { ArrowUp: "previousElementSibling", ArrowDown: "nextElementSibling" }[e.key];
+    if (!to) return;
+    e.preventDefault();
+    const row = e.target[to];
+    if (row) { row.focus(); row.click(); }
+  });
   for (const ev of ["wheel", "keydown", "keyup", "dblclick"]) root.addEventListener(ev, (e) => e.stopPropagation());
 
   // ---------------------------------------------------------------- lifecycle
@@ -1756,6 +1827,9 @@ function createPanel(node) {
     clearLive();
     for (const v of root.querySelectorAll("video")) { v.pause(); v.removeAttribute("src"); v.load(); }
     if (PANELS.get(ioId) === self) PANELS.delete(ioId);
+    // the same object, so a save still on its way takes its text out
+    if (projectId && Object.keys(drafts).length) KEPT.set(projectId, Object.assign(drafts, { ...KEPT.get(projectId), ...drafts }));
+    songName = ""; viewEl._html = null;  // put back later, it loads them again
   }
   function ensureIoId() {
     if (!ioId) ioId = newId();
@@ -1791,8 +1865,14 @@ function createPanel(node) {
         shotId = typeof o.ui?.shot === "string" ? o.ui.shot : "";
       } else render();
     },
+    saved(id, error) {                   // by a panel that has another project, or is gone
+      if (removed || id !== projectId) return;
+      if (error) say("error", error);
+      load();
+    },
     added() {
       attach();
+      if (KEPT.get(projectId) === drafts) KEPT.delete(projectId);
       ensureIoId();
       render();
       load();

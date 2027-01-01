@@ -22,7 +22,12 @@ const save = { id: 2, comfyClass: "MiniMaxH3MotionContextSaveLatent", widgets: [
 graph._nodes.push(load, save);
 const calls = [], renders = [];
 let lookup = () => ({ exists: false }), clear = () => ({ removed: 2 });
+let waiting = [], ended = {}, online = true;
 api.fetchApi = async (route, { body }) => {
+  if (route === "/queue" || route.startsWith("/history/")) {
+    if (!online) throw Error("offline");
+    return { ok: true, json: async () => (route === "/queue" ? { queue_running: [], queue_pending: waiting.map((id) => [0, id]) } : ended) };
+  }
   const data = JSON.parse(body);
   calls.push({ route, data });
   const result = await (route.endsWith("slot_exists") ? lookup()
@@ -262,4 +267,42 @@ assert.equal(renders.length, done + 1);
 emit(`job-${done + 1}`);
 await tick();
 assert.equal(renders.length, done + 1);
+
+// a render taken out of ComfyUI's queue gets no event of its own, and one that
+// ends while the connection is down is missed: the controls come back
+const later = () => new Promise((r) => setTimeout(r, 650));
+const queueChanged = (type = "status") => api.dispatchEvent(new CustomEvent(type, { detail: {} }));
+await two.reroll();
+done = renders.length;
+waiting = [`job-${done}`];
+queueChanged();
+await later();
+await two.reroll();
+assert.equal(renders.length, done, "still in the queue: still waited for");
+waiting = [];
+online = false;
+queueChanged();
+await later();
+await two.reroll();
+assert.equal(renders.length, done, "no answer: still waited for");
+online = true;
+queueChanged();
+await later();
+assert.match(two.meta.textContent, /taken out of the queue/);
+await two.reroll();
+assert.equal(renders.length, done + 1, "Re-roll works again");
+emit(`job-${done + 1}`);
+// a chain whose render ended unseen goes on with the next clip
+seg.value = 2;
+await two.reset();
+await two.chain();
+done = renders.length;
+ended = { [`job-${done}`]: { status: { status_str: "success" } } };
+queueChanged("reconnected");
+await later();
+assert.equal(renders.length, done + 1, "the chain goes on");
+ended = { [`job-${done + 1}`]: { status: { status_str: "error" } } };
+queueChanged("reconnected");
+await later();
+assert.match(two.meta.textContent, /failed or interrupted/);
 console.log("Chain controls passed");

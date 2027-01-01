@@ -79,7 +79,21 @@ async function test(api, app, V, C) {
   const at = p.time(); p.step(1);
   await until(() => !p.resting() && !p.video.seeking, "stepping wakes it");
   check(near(p.video.currentTime, at + 1 / 24), "one frame on");
+  // the lightbox takes focus, and gives it back to its button
+  const full = [...p.root.querySelectorAll("button")].find((b) => b.title.startsWith("Lightbox"));
+  full.focus(); full.click();
+  const box = document.querySelector(".nv-lightbox");
+  check(box && document.activeElement === box, "the lightbox takes focus");
+  let leaked = 0;
+  const count = () => { leaked += 1; };
+  document.addEventListener("keydown", count);
+  box.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true }));
+  document.removeEventListener("keydown", count);
+  check(!leaked, "its keys don't reach ComfyUI");
+  box.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  check(!box.isConnected && document.activeElement === full, "Escape closes it, and focus is back on its button");
   p.destroy();
+  check(!open(p.video) && p.video.readyState === 0, "a removed player holds no video");
   queue(0); await sleep(900);
 
   // ---- the Chain Upscale player ----

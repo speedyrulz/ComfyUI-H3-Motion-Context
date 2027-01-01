@@ -448,6 +448,21 @@ async function test(app, api, show, shots) {
   lyr.answer = { text: "[00:11.00]First line here\n[00:15.00]New one", words: {} };
   q("[data-lfile]").files = files.files; q("[data-lfile]").dispatchEvent(new Event("change")); await tick(40);
   check(near(at(0), 11) && story().word_times["First line here"][0].o[2] === 2 && !story().word_times["New one"], "a plain .lrc keeps the word times of the same lines");
+  // an older file in Windows' own letters: the accents arrive whole
+  const sent = async (name, bytes) => {
+    const f = new DataTransfer(); f.items.add(new File([new Uint8Array(bytes)], name));
+    f.files[0].text = async () => new TextDecoder().decode(new Uint8Array(bytes));
+    f.files[0].arrayBuffer = async () => new Uint8Array(bytes).buffer;
+    const box = q("[data-lfile]");
+    Object.defineProperty(box, "files", { value: [f.files[0]], configurable: true });
+    box.dispatchEvent(new Event("change")); await tick(40);
+    delete box.files;
+    return lyr.asked.at(-1).text;
+  };
+  const cafe = "[00:12.00]Caf\u00e9 d\u00e9j\u00e0 vu", codes = [...cafe].map((c) => c.charCodeAt(0));
+  check(await sent("old.lrc", codes) === cafe && tell().includes("UTF-8"), "an .lrc that isn't UTF-8 keeps its accents, and says so: " + lyr.asked.at(-1).text);
+  check(await sent("wide.lrc", [255, 254, ...codes.flatMap((c) => [c, 0])]) === cafe && !tell().includes("UTF-8"), "one in UTF-16 loads");
+  check(await sent("new.lrc", [...new TextEncoder().encode(cafe + " \ufffd")]) === cafe + " \ufffd" && !tell().includes("UTF-8"), "and UTF-8 is left as it is");
   // ---- Help: every link goes somewhere, every topic is drawn ----
   node.widget.setValue(kept); await tick(30);
   const sec = (k) => q(`[data-sec="${k}"]`);
@@ -457,6 +472,18 @@ async function test(app, api, show, shots) {
   const links = [...new Set([...node.root.querySelectorAll("[data-helpgo]")].map((b) => b.dataset.helpgo))];
   const lost = links.filter((l) => /^help:/.test(l) ? !ids.includes(l.slice(5)) : !sec(l));
   check(links.length > 8 && !lost.length, "links that go nowhere: " + lost);
+  check(/Reference.*slower.*faces/.test(topics.find((t) => t.dataset.help === "upscale").textContent.replace(/\s+/g, " ")), "Help tells the two upscale modes apart");
+  // ---- text on the page's own color can be read in every look ----
+  {
+    const lum = (c) => { const [r, g, b] = c.match(/[\d.]+/g).map((v) => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    for (const look of ["obsidian", "console", "mint", "cyber"]) {
+      q(`[data-look="${look}"]`).click();
+      const a = lum(getComputedStyle(q("[data-sfold]")).color), b = lum(getComputedStyle(node.root).backgroundColor);
+      const c = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      check(c >= 4.5, `Hide buttons in the ${look} look: ${c.toFixed(2)} to 1`);
+    }
+    q('[data-look="obsidian"]').click();
+  }
   const raw = topics.filter((t) => /\*\*|\]\(|`|\{|undefined|\[object/.test(t.textContent)).map((t) => t.dataset.help);
   check(!raw.length, "marks left in the text: " + raw);
   const goTopic = q('[data-help="speed"]'); goTopic.open = true; await tick(20);

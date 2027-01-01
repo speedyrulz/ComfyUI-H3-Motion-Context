@@ -262,6 +262,9 @@ async function test(app, api) {
   a.change("[data-c=chain_folder]", "Scene B");
   a.field("[data-cb=clear]").click();
   check(!calls.some(([path]) => path.endsWith("/chain/clear")), "old confirmation invalidated");
+  // holding Enter is one press: the browser clicks again only when the page lets it
+  const held = (o) => a.field("[data-cb=clear]").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...o }));
+  check(held({}) && !held({ repeat: true }), "holding Enter does not confirm Clear latents");
   a.field("[data-cb=clear]").click();
   await tick();
   check(calls.filter(([path]) => path.endsWith("/chain/clear")).map(([, data]) => data.chain).join() === "Scene_B", "confirmed folder");
@@ -953,6 +956,261 @@ async function test(app, api) {
     await cards([main]);
     check(!enc() && body().includes("Text encoder on: not found"), "also with one card");
   }
+  // a panel of its own for the checks below
+  const fresh = async (id, execState = {}, open = {}) => {
+    const n = new Node();
+    nodes.push(n);
+    n.id = id;
+    n.onNodeCreated();
+    n.widget.setValue(JSON.stringify({ execState: { chain_folder: `Part ${id}`, mode: "t2v", user_prompt: "Test", ...execState }, uiState: { open } }));
+    n.onAdded();
+    await wait(60);
+    return n;
+  };
+  const has = (n, sel) => document.activeElement === n.field(sel);
+  const hit = (el, key) => el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  const real = api.fetchApi;
+  const answers = (end, reply) => { api.fetchApi = (path, options) => path.endsWith(end) ? reply(path, options) : real(path, options); };
+
+  {
+    // ---- the end of a run is missed: the connection was down ----
+    const n = await fresh(30, { segments: 3 });
+    const reroll = () => n.field("[data-cb=reroll]"), strip = () => n.field(".nx-strip-msg").textContent;
+    const go = async (start = true) => {
+      await wait(20);
+      const [, id, graph] = queue.at(-1), ui = JSON.parse(graph[n.id].inputs.nexus_ui);
+      const run = { io_id: ui.io_id, request_id: ui.job.request_id, prompt_id: id, job: ui.job };
+      if (start) emit("h3mc-nexus/status", { stage: "started", ...run });
+      queue.length = 0;
+      return { ...run, graph };
+    };
+    const back = async () => { api.dispatchEvent(new CustomEvent("reconnected")); await wait(60); };
+    const ok = { status_str: "success", completed: true };
+    queue.length = 0;
+    reroll().click();
+    let run = await go();
+    queue.push([0, run.prompt_id, {}]);
+    await back();
+    check(reroll().disabled, "a run still going after a reconnect is left alone");
+    queue.length = 0;
+    history[run.prompt_id] = { status: ok };
+    await back();
+    check(!reroll().disabled && !n.field("[data-timer]").classList.contains("running") && n.root.textContent.includes("while the connection"),
+      "a run that ended while the connection was down is over after the reconnect");
+    reroll().click();
+    run = await go();
+    history[run.prompt_id] = { status: ok };
+    n.field("[data-stopnow]").click();
+    await wait(1700);
+    check(!reroll().disabled, "Stop settles a run that is over already");
+    reroll().click();
+    run = await go();
+    history[run.prompt_id] = { status: { status_str: "error", messages: [["execution_start", {}],
+      ["execution_error", { node_id: String(n.id), exception_message: "Out of memory" }]] } };
+    await back();
+    check(!reroll().disabled && strip() === "Out of memory", "a run that failed meanwhile says why: " + strip());
+    // Chain goes on with the next clip
+    n.field("[data-cb=chain]").click();
+    run = await go(false);
+    const at = run.job.clip;
+    history[run.prompt_id] = { status: ok, prompt: [0, run.prompt_id, run.graph] };
+    await back();
+    check(queue.length === 1 && n.state().clip_index === at + 1, "Chain carries on after the reconnect");
+    // but not when this node wasn't in the run
+    run = await go(false);
+    history[run.prompt_id] = { status: ok, prompt: [0, run.prompt_id, {}] };
+    await back();
+    check(!queue.length && !reroll().disabled, "a run this node had no part in ends the chain");
+  }
+  {
+    // ---- the keyboard: focus stays, and reaches everything ----
+    const n = await fresh(31, { mode: "ref", ref_images: [{ name: "a.png" }, { name: "b.png" }] },
+      { clip: true, model: true, loras: true, presets: true, upscale: true, midtab: "refs" });
+    for (const sel of ['[data-sec="look"]', '[data-useg="scale"][data-v="3x"]', '[data-cb="reset"]', '[data-refsize="size"]', "[data-rmadd]",
+      '[data-refon="ref_images"][data-i="1"]', '[data-tab="prompt"]', '[data-tab="refs"]', '[data-mode="ref"]']) {
+      n.field(sel).focus(); n.field(sel).click();
+      await wait(5);
+      check(has(n, sel), `focus stays on ${sel}: ${document.activeElement.outerHTML.slice(0, 80)}`);
+    }
+    const plus = () => n.field('[data-c="steps"]').nextElementSibling;
+    plus().focus(); plus().click();
+    check(document.activeElement === plus() && n.state().steps === 21, "focus stays on the + of Steps");
+    // every box has a name, every - and + says what it is for
+    const bare = [...n.root.querySelectorAll(".nx-body input,.nx-body select,.nx-body textarea")].filter((el) => el.offsetParent && !el.labels?.length && !el.getAttribute("aria-label") && !el.title);
+    check(!bare.length, "boxes without a name: " + bare.map((el) => el.outerHTML.slice(0, 90)));
+    check(plus().getAttribute("aria-label") === "More: Steps", "the + of Steps says so: " + plus().getAttribute("aria-label"));
+    // the search box shows that it has focus
+    const box = n.field(".nx-search"), plain = getComputedStyle(box).borderColor;
+    n.field("[data-search]").focus();
+    check(getComputedStyle(box).borderColor !== plain, "the search box shows focus");
+    // preset names, scene bar
+    const preset = n.field("[data-ppick]");
+    check(preset.tabIndex === 0 && preset.getAttribute("role") === "button", "a preset's name can be reached");
+    hit(preset, "Enter");
+    check(n.field("[data-pname]").value === "Demo", "Enter picks a preset");
+    const shelf = n.field("[data-lowcard] .nv-shelf-h"), was = shelf.getAttribute("aria-expanded");
+    hit(shelf, " ");
+    check(shelf.tabIndex === 0 && shelf.getAttribute("aria-expanded") !== was, "Space folds the scene bar");
+    hit(shelf, " ");
+    n.widget.setValue(JSON.stringify({ ...JSON.parse(n.widget.getValue()), uiState: { open: { midtab: "refs" }, low: { history: [
+      { filename: "one.mp4", kind: "take", clip: 1, take: 1, fps: 24, frames: 24 }, { filename: "two.mp4", kind: "take", clip: 1, take: 2, fps: 24, frames: 24 }], active: 1 } } }));
+    await wait(40);
+    const tiles = n.root.querySelectorAll("[data-lowcard] .nv-tile");
+    check(tiles.length === 2 && tiles[0].tabIndex === 0 && tiles[0].getAttribute("aria-label").startsWith("C1"), "takes in the scene bar can be reached: " + tiles[0]?.outerHTML);
+    hit(tiles[0], "Enter");
+    check(tiles[0].classList.contains("nv-active"), "Enter shows a take");
+    const add = n.field("[data-lowcard] .nv-add");
+    add.focus(); hit(add, "Enter");
+    await wait(20);
+    const picker = document.querySelector(".nv-picker-o");
+    check(picker?.contains(document.activeElement), "Enter on + opens the list");
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    check(!picker.isConnected && document.activeElement === add, "Escape closes it, and focus is back on +");
+    // a look at a reference, and the system prompt: focus goes in and comes back
+    const esc = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    const from = n.field('[data-refon="ref_images"]');
+    from.focus();
+    n.field('[data-peek="a.png"]').click();
+    const big = document.querySelector(".nv-lightbox");
+    check(big && document.activeElement === big, "a closer look takes focus");
+    let leaked = 0;
+    const count = () => { leaked += 1; };
+    document.addEventListener("keydown", count);
+    hit(big, "Delete");
+    document.removeEventListener("keydown", count);
+    check(!leaked, "its keys don't reach ComfyUI");
+    esc();
+    check(!big.isConnected && document.activeElement === from, "and gives it back");
+    n.field('[data-tab="prompt"]').click();
+    const edit = n.field("[data-sysedit]");
+    answers("/prompts/text?kind=ref&name=" + encodeURIComponent(n.field("[data-sysname]").value), async () => ({ ok: true, json: async () => ({ text: "Write well." }) }));
+    edit.focus(); edit.click();
+    await wait(30);
+    check(document.querySelector(".nx-modal")?.contains(document.activeElement), "the prompt editor takes focus");
+    esc();
+    api.fetchApi = real;
+    check(!document.querySelector(".nx-modal") && has(n, "[data-sysedit]"), "and gives it back to Edit");
+    // First / Last: Enter opens the file menu, Escape goes back to the slot
+    n.field('[data-mode="i2v"]').click(); n.field('[data-tab="refs"]').click();
+    const slot = n.field('[data-slot="start_image"]');
+    slot.focus(); hit(slot, "Enter");
+    await wait(20);
+    const menu = document.querySelector(".h3fm");
+    check(menu && menu.contains(document.activeElement) && slot.getAttribute("aria-label") === "First frame", "Enter on a frame opens the file menu, which takes focus");
+    esc();
+    check(!menu.isConnected && document.activeElement === slot, "Escape closes it, and focus is back on the frame");
+  }
+  {
+    // ---- numbers ----
+    const n = await fresh(32, { steps: 20, loras: [{ name: "turbo.safetensors", strength_model: 0.8, strength_clip: 0.8, enabled: true }], mode: "ref", refmods: [{ name: "x", strength: 0.4, copies: 3 }] },
+      { clip: true, loras: true, midtab: "refs" });
+    for (const k of ["steps", "frames", "seconds", "width", "height", "seed", "segments"]) {
+      const old = JSON.stringify(n.state()), shown = n.field(`[data-c="${k}"]`).value;
+      n.change(`[data-c="${k}"]`, "");
+      check(JSON.stringify(n.state()) === old && n.field(`[data-c="${k}"]`).value === shown, `${k} emptied: the old value comes back`);
+    }
+    for (const [k, typed, want] of [["steps", "500", 200], ["steps", "0", 1], ["seed", "-5", 0], ["width", "99999", 8192], ["segments", "-2", 0]]) {
+      n.change(`[data-c="${k}"]`, typed);
+      check(n.state()[k] === want && Number(n.field(`[data-c="${k}"]`).value) === want, `${k} ${typed} becomes ${want}: ${n.state()[k]}`);
+    }
+    for (const [sel, want] of [['[data-lstr="0"]', "0.8"], ['[data-rmstr="0"]', "0.4"], ['[data-rmcop="0"]', "3"]]) {
+      n.field(sel).value = ""; n.field(sel).dispatchEvent(new Event("input", { bubbles: true }));
+      n.change(sel, "");
+      check(n.field(sel).value === want, `${sel} emptied: ${n.field(sel).value}`);
+    }
+    check(n.state().loras[0].strength_model === 0.8 && n.state().refmods[0].copies === 3, "and the old strength and copies stay");
+  }
+  {
+    // ---- the LLM's text, while typing and after another workflow tab ----
+    let n = await fresh(33, { mode: "ref", ref_images: [{ name: "a.png" }, { name: "b.png" }, { name: "c.png" }] }, { enhancer: true, midtab: "refs" });
+    n.field('[data-llmown="0"]')?.click();
+    n.change('[data-lf="model"]', "tiny.gguf"); n.change('[data-lf="mmproj"]', "vision.gguf");
+    await wait(400);
+    n.field("[data-describeall]").click();
+    await wait(50);
+    const note = (i) => n.field(`[data-note="${i}"]`);
+    note(2).focus(); note(2).value = "red coat"; note(2).dispatchEvent(new Event("input", { bubbles: true })); note(2).setSelectionRange(3, 3);
+    finishCaption({ text: "A man." });
+    await wait(50);
+    check(document.activeElement === note(2) && note(2).value === "red coat" && note(2).selectionStart === 3 && note(0).value === "A man.",
+      "typing in a note goes on while Describe works");
+    note(1).focus();
+    finishCaption({ text: "A hat." });
+    await wait(50);
+    check(has(n, '[data-note="1"]') && note(1).value === "A hat.", "a note with only the cursor in it shows its description: " + note(1).value);
+    check(note(2).value === "red coat" && !n.field('[data-describe="2"]').disabled, "a note written while it waited its turn is left alone");
+    const rebuild = async () => {
+      const saved = n.widget.getValue(), id = n.id;
+      n.onRemoved(); n.root.remove();
+      const m = new Node();
+      m.id = id; nodes[nodes.indexOf(n)] = m;
+      m.onNodeCreated(); m.widget.setValue(saved); m.onAdded();
+      await wait(60);
+      n = m;
+    };
+    note(0).value = ""; note(0).dispatchEvent(new Event("input", { bubbles: true }));
+    n.field('[data-describe="0"]').click();
+    await wait(50);
+    await rebuild();
+    finishCaption({ text: "Found again." });
+    await wait(50);
+    check(note(0).value === "Found again." && n.state().ref_images[0].note === "Found again.", "a description finished after a tab switch lands in the new panel");
+    let finishWrite;
+    answers("/enhance", () => new Promise((resolve) => { finishWrite = (text) => resolve({ ok: true, json: async () => ({ text, kind: "ref" }) }); }));
+    n.field("[data-enhgo]").click();
+    await wait(50);
+    await rebuild();
+    finishWrite("The written prompt");
+    await wait(50);
+    api.fetchApi = real;
+    check(n.state().enhanced === "The written prompt" && n.state().enhanced_versions.length === 1 && n.state().use_enhanced
+      && n.field("[data-enhta]").value === "The written prompt", "so does an enhanced prompt");
+  }
+  {
+    // ---- what goes wrong is said ----
+    const n = await fresh(34, { mode: "ref", ref_images: Array.from({ length: 9 }, (_, i) => ({ name: `${i}.png` })) }, { model: true, presets: true, loras: true, midtab: "refs" });
+    const strip = () => n.field(".nx-strip-msg").textContent;
+    const drop = async (...files) => {
+      const dt = new DataTransfer();
+      for (const [name, type] of files) dt.items.add(new File(["x"], name, { type }));
+      n.field('[data-refdrop="ref_images"]').dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      await wait(40);
+    };
+    await drop(["IMG_1.HEIC", ""], ["ten.png", "image/png"]);
+    check(strip().includes("IMG_1.HEIC") && strip().includes("ten.png") && strip().includes("up to 9"), "dropped files that aren't taken are named: " + strip());
+    const loras = () => { const b = n.field("[data-lname],[data-ladd]"); return b && LISTS.loras.length; };
+    const before = loras();
+    answers("/models", async () => ({ ok: false, status: 500, json: async () => ({ error: "disk error" }) }));
+    n.field("[data-refresh]").click();
+    await wait(40);
+    check(before === 3 && loras() === 3 && strip().includes("disk error"), "a failed Refresh lists says so and keeps the lists: " + strip());
+    api.fetchApi = real;
+    n.field("[data-refresh]").click();
+    await wait(40);
+    check(!strip().includes("disk error") && loras() === 3, "and the next good one takes the message away");
+    answers("/presets/delete", async () => ({ ok: false, status: 500, json: async () => ({ error: "locked" }) }));
+    n.field("[data-pdel]").click(); n.field("[data-pdel]").click();
+    await wait(40);
+    check(strip().includes("locked"), "a preset that can't be deleted says so");
+    answers("/presets", async () => ({ ok: false, status: 500, json: async () => ({ error: "unreadable" }) }));
+    const bad = await fresh(35, {}, { presets: true });
+    api.fetchApi = real;
+    check(bad.root.textContent.includes("unreadable") && !bad.root.textContent.includes("No presets yet"), "presets that can't be read aren't called missing");
+  }
+  {
+    // ---- two nodes with the same plugin open ----
+    delete SCHEMAS[G];
+    const of = (n) => n.field(`[data-sec="plug_${G}"]`).parentElement.textContent;
+    let send;
+    answers(`/patch_schema?node=${G}`, () => new Promise((resolve) => { send = () => resolve({ ok: true, json: async () => schemas[G] }); }));
+    const two = [];
+    for (const id of [36, 37]) two.push(await fresh(id, { plugins: { [G]: { on: true, values: {} } } }, { [`plug_${G}`]: true }));
+    check(two.every((n) => of(n).includes("Reading its settings")), "both wait for the settings");
+    send();
+    await wait(40);
+    api.fetchApi = real;
+    check(two.every((n) => !of(n).includes("Reading its settings") && of(n).includes("block mode")), "and both show them");
+  }
   for (const n of nodes) n.onRemoved();
 }
 
@@ -979,7 +1237,7 @@ try {
     </script>`);
   const html = execFileSync(browser, ["--headless", "--disable-gpu", "--no-first-run",
     "--disable-background-networking", `--user-data-dir=${join(dir, "profile")}`,
-    "--virtual-time-budget=20000", "--dump-dom", pathToFileURL(file).href],
+    "--virtual-time-budget=40000", "--dump-dom", pathToFileURL(file).href],
     { encoding: "utf8", timeout: 90000, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
   const result = /<pre id="result">([\s\S]*?)<\/pre>/.exec(html)?.[1];
   if (result !== "PASS") throw Error(result?.slice(0, 700) || "No browser result");
