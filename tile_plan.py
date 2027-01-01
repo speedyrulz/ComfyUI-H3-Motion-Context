@@ -297,3 +297,17 @@ def refine_grid(size, video_steps, pinned_steps, overlap_px, budget,
             "min_tile_size." % (prefix, budget, w * 16, h * 16, steps,
                                 pinned_steps))
     return got, tokens
+
+
+def smaller_refine_grid(size, video_steps, pinned_steps, overlap_px, tokens,
+                        min_tile_px, low_size=None):
+    """The next smaller (grid, tokens per forward) after a memory failure,
+    or None at the floor. tokens is what the failed grid really used, not
+    the budget, so every answer is smaller and the retries end."""
+    for budget in (tokens * 2 // 3, tokens - 1):
+        try:
+            return refine_grid(size, video_steps, pinned_steps, overlap_px,
+                               budget, min_tile_px, low_size)
+        except ValueError:
+            continue
+    return None
