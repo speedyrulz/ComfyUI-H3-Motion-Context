@@ -8,6 +8,28 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.11.0 - 2027-01-01
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**LLM**
+
+- A **Test** button says whether your LLM setup works: beside Refresh in Nexus's
+  Enhancer section, and in the Story node's LLM section. It asks one short
+  question and shows the LLM one small picture, then answers in plain words, for
+  example "Works. ChatGPT answered in 1.4 s with gpt-x and can see pictures."
+  Online it normally sends two very short requests.
+- Your own model files take as long as the model takes to load, with progress and
+  **Stop**. The model is unloaded after, unless it was loaded before the test.
+- It can't run during a render or while Story writes, and it stops when a render
+  starts.
+- Your API key no longer shows in an error or in the console when a service
+  repeats it in its message.
+- **Find models** waits for a key you just typed, and its first click counts. It
+  could ask with the old key.
+- When a service stays silent, the message names the seconds Nexus really waited.
+
 ## 1.10.0 - 2027-01-01
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
