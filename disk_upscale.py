@@ -49,6 +49,7 @@ from .tile_plan import (
     memory_for_whole,
     tile_for_free_memory,
 )
+from .vram import out_of_memory
 
 _LOG = logging.getLogger("h3_motion_context")
 
@@ -200,14 +201,6 @@ def _upscale_tiled(video, out_h, out_w, tile, module, model, device):
     return output / weights.clamp(min=1e-8)
 
 
-def _out_of_vram(error):
-    """PyTorch also reports it as an AcceleratorError; newer ComfyUI knows
-    both."""
-    check = getattr(mm, "is_oom", None)
-    return check(error) if callable(check) \
-        else isinstance(error, mm.OOM_EXCEPTION)
-
-
 def upscale_list():
     """Upscaler checkpoints in models/latent_upscale_models."""
     return [name for name in folder_paths.get_filename_list(
@@ -253,7 +246,7 @@ def upscale_video(video, model_name, scale):
                 upscaled = _upscale_tiled(
                     video, out_h, out_w, tile, module, model, device)
             except Exception as error:
-                if not _out_of_vram(error):
+                if not out_of_memory(error):
                     raise
                 next_tile = smaller_tile(tile)
                 if next_tile is None:
@@ -472,7 +465,7 @@ def _decode_whole_clip(vae, model, latent, frames_dir, trim_frames, total,
                     del part
                     progress.update(1)
     except Exception as error:
-        if not _out_of_vram(error):
+        if not out_of_memory(error):
             raise
         raise RuntimeError(
             "%s: Sol-H3-VAE ran out of VRAM. It decodes the whole %dx%d clip "

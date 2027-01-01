@@ -226,6 +226,45 @@ def test_refine_tiles_or_why_not():
     assert "multiples of 32" in refusal(size, 37, 0, 64, 52224, 250)
 
 
+def test_smaller_refine_tiles_after_a_memory_failure():
+    def shrink(size, steps, pinned, tokens, smallest=256, low=None):
+        """Every grid the retries go through, down to the floor."""
+        seen = []
+        while True:
+            got = plan.smaller_refine_grid(size, steps, pinned, 64, tokens,
+                                           smallest, low)
+            if got is None:
+                return seen
+            (rows, cols, tw, th, _, _), now = got
+            assert now < tokens, "a retry must ask for less"
+            assert min(tw, th) >= smallest and max(rows, cols) <= 9
+            own = plan.tokens_per_forward(tw, th, steps + pinned)
+            assert now == own if low is None else now > own
+            tokens = now
+            seen.append((tw, th))
+
+    # 1280x1280, 37 steps, from the budget's own grid to 256 px tiles
+    size, low = (80, 80), (40, 40)
+    _, first = plan.refine_grid(size, 37, 0, 64, 70000, 256)
+    went = shrink(size, 37, 0, first)
+    assert 1 < len(went) <= 7 and went[-1] == (256, 256), went
+    assert went[0][0] * went[0][1] <= 1280 * 1280 * 2 // 3
+    # a higher smallest tile stops sooner; it is the node's own setting
+    assert shrink(size, 37, 0, first, 640)[-1] == (672, 672)
+    # pinned steps and the low-res clip are counted
+    assert shrink(size, 37, 7, plan.refine_grid(
+        size, 37, 7, 64, 70000, 256)[1])
+    assert shrink(size, 37, 0, plan.refine_grid(
+        size, 37, 0, 64, 70000, 256, low)[1], low=low)
+    # a third less does not fit here, a little less does
+    assert plan.smaller_refine_grid(size, 37, 0, 64, 20000, 640) == (
+        (2, 2, 672, 672, 64, 64), 21 * 21 * 37)
+    # nothing smaller: 9x9 tiles already, or the smallest tile
+    assert plan.refine_grid((640, 640), 37, 0, 64, 59200, 64)[0][:2] == (9, 9)
+    assert plan.smaller_refine_grid((640, 640), 37, 0, 64, 59200, 64) is None
+    assert plan.smaller_refine_grid(size, 37, 0, 64, 2368, 256) is None
+
+
 def test_audio_fit():
     assert plan.fit_audio_samples(66240, 22, 102, 32000) == (29333, 136000)
 

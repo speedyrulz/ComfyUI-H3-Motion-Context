@@ -249,6 +249,44 @@ def unload_now(model):
 
 
 # ---------------------------------------------------------------------------
+# after running out of graphics memory
+# ---------------------------------------------------------------------------
+
+def out_of_memory(error):
+    """Whether this error says the graphics card ran out of memory. PyTorch
+    also reports it as an AcceleratorError; newer ComfyUI knows both."""
+    import comfy.model_management as mm
+    check = getattr(mm, "is_oom", None)
+    return check(error) if callable(check) \
+        else isinstance(error, mm.OOM_EXCEPTION)
+
+
+def forget_frames(error):
+    """An error keeps every frame it came through, and those keep their
+    tensors: empties them. The error still says where it happened. A frame
+    that is still running cannot be emptied."""
+    import traceback
+    left, seen = [error], set()
+    while left:
+        e = left.pop()
+        if e is not None and id(e) not in seen:
+            seen.add(id(e))
+            traceback.clear_frames(e.__traceback__)
+            left += [e.__cause__, e.__context__]
+
+
+def after_out_of_memory():
+    """Free the main card before a second try with smaller tiles. Also with
+    "Clear the main card between steps" switched off, which is about speed:
+    after such an error ComfyUI unloads its models too. RAM copies stay,
+    because the same model is needed again at once."""
+    import gc
+    between_steps("a smaller refine tile")
+    gc.collect()
+    free_vram_keep_ram()
+
+
+# ---------------------------------------------------------------------------
 # "Clear the main card between steps" switched off
 # ---------------------------------------------------------------------------
 
