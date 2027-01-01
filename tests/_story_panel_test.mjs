@@ -492,6 +492,8 @@ async function test() {
   setLlm('[data-l="online_max_tokens"]', "7200"); testBtn().click(); await tick(50);
   check(tests() === n && /Could not save the LLM setting/.test(testSays()), "nothing is tested when the save failed");
   offline = "";
+  await tryIt(true, { text: "Works." });
+  check(tests() === n + 1 && testSays() === "Works.", `the next press tests what is saved (${testSays()})`);
   emit({ writing: true });
   check(testBtn().disabled, "no test while a clip is being written");
   await setLlm('[data-l="online_max_tokens"]', "7300");

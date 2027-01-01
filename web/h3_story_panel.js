@@ -1044,7 +1044,10 @@ export function createStoryPanel(host) {
       if (line) line.textContent = testing;
     }, () => llmPrefs, async () => {
       await llmSaves;
-      if (llmSaveFault) throw new Error(`Could not save the LLM setting: ${llmSaveFault}`);
+      // said once: the panel shows what is saved again, so the next press tests that
+      const fault = llmSaveFault;
+      llmSaveFault = "";
+      if (fault) throw new Error(`Could not save the LLM setting: ${fault}`);
       if (testStopping) throw new Error("Stopped.");
     });
     testing = "";
