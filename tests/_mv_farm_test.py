@@ -12,6 +12,7 @@ is told to go on.
     python tests/_mv_farm_test.py
 """
 
+import contextlib
 import errno
 import faulthandler
 import gc
@@ -184,6 +185,24 @@ def on(m, when, do):
     m.on = look
 
 
+@contextlib.contextmanager
+def this_pc_first(m):
+    """The workers answer once this PC has its first shot. Who is first is
+    chance: a busy computer can be slower than a worker."""
+    greet = m.F.Farm._greet
+
+    def later(farm, gpu):
+        with farm.lock:
+            while not (farm.attempt or farm.closed):
+                farm.lock.wait(0.02)
+        return greet(farm, gpu)
+    m.F.Farm._greet = later
+    try:
+        yield
+    finally:
+        m.F.Farm._greet = greet
+
+
 def starts(shot, gpu=None):
     return lambda e: e.get("shot") == shot and e.get("stage") == "sample" \
         and (gpu is None or e["gpu"] == gpu)
@@ -213,7 +232,8 @@ def share_checks(m, a, b):
                 w.set(hold=[])
             let_go.set()
     m.hook = hook
-    out = m.job()
+    with this_pc_first(m):
+        out = m.job()
     m.hook = lambda what, st, send: None
     run, mark = got["running"], got["mark"]
     check("three cuts are made at the same time, the longest runs first",
@@ -1955,7 +1975,8 @@ def stay_checks(m, a, b):
                 # this PC is free while A still makes the third one
                 threading.Timer(0.5, lambda: a.set(hold=[])).start()
         m.hook = hook
-        out = m.job()
+        with this_pc_first(m):
+            out = m.job()
         m.hook = lambda what, st, send: None
         check("in one job each run stays where it was started",
               [gpu_of(s) for s in ("s1", "s2", "s3", "s4")]

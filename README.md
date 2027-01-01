@@ -232,16 +232,23 @@ and pick this pack's name.
 
 | Workflow | What it makes |
 |---|---|
+| `H3 Starter v1.0.json` | A chain from one typed prompt. It needs no other pack and no LLM. Start here. |
 | `H3-Motion-Context v1.0 Ref2va.json` | A chain from reference pictures. |
 | `H3-Motion-Context v1.0 fl2va.json` | A chain from a first frame, a last frame or both. |
 | `H3 Music Video v1.1.json` | A music video. It needs no other pack to open. |
 
-In the first two files, the prompt comes from the **H3 Motion Context Story** node,
-which needs an LLM that can see pictures: [which one](#which-llm). To write the
-prompts yourself, follow "Where the prompt goes" in the workflow's Quick Start
-note.
+In `H3 Starter v1.0.json`, pick your four models, write the prompt and press
+**Run/Re-roll** on the Chain node. For the next clip, change the prompt and press
+**Approve**. The models are at
+[Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3). Its note
+names the files and has the rest.
 
-Those two also use nodes from other packs:
+In `H3-Motion-Context v1.0 Ref2va.json` and `H3-Motion-Context v1.0 fl2va.json`,
+the prompt comes from the **H3 Motion Context Story** node, which needs an LLM
+that can see pictures: [which one](#which-llm). To write the prompts yourself,
+follow "Where the prompt goes" in the workflow's Quick Start note.
+
+The Ref2va and fl2va files also use nodes from other packs:
 
 | Pack | For | Without it |
 |---|---|---|
@@ -252,8 +259,10 @@ Those two also use nodes from other packs:
 | Video Oasis preview | playing the low-res clip | put a Save Video node in its place |
 
 ComfyUI Manager can install the first two and CRT-Nodes. The upscale needs its own
-pack and model: see [Requirements](#requirements). Both files were saved with
-ComfyUI 0.48.0, so an older one can lack some of their nodes.
+pack and model: see [Requirements](#requirements).
+
+The Ref2va and fl2va files were saved with ComfyUI 0.48.0 and the starter with
+0.50.0, so an older one can lack some of their nodes.
 
 ## Nexus, the all-in-one node
 
@@ -1861,6 +1870,20 @@ Qwen3.6 35B A3B works the same way and handles the job too.
 Whatever you run yourself, give it a context of 24576 or more. Story needs a
 model that can see pictures.
 
+**Test** tells you whether your setup works. It is beside Refresh in Nexus's
+Enhancer section, and in the Story node's LLM section. It uses what is saved,
+asks one short question, then shows the LLM one small red picture.
+
+- An online service or a wrong file name answers in seconds. Your own model
+  files take as long as the model takes to load. It is unloaded after, unless it
+  was loaded before. **Stop** ends the test.
+- Online, it normally sends two very short requests, which cost a small fraction
+  of a cent.
+- It loads the model with the Enhancer's context size. Story uses at least 24576,
+  so on a card that is nearly full Story can still be too tight.
+- It can't run during a render or while Story writes, and it stops when a render
+  starts.
+
 <details><summary>Why it has to be a capable model</summary>
 
 The prompting process is complex enough to need a capable model to run
@@ -2706,6 +2729,7 @@ python tests/_nexus_store_test.py    # Nexus: presets and settings files
 python tests/_nexus_view_test.py     # Nexus: takes, players, movies
 python tests/_nexus_online_test.py   # Nexus: online services and Ollama, against a stand-in
 python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM server
+python tests/_nexus_llm_test.py      # Nexus: the LLM's Test button, and API keys kept out of messages
 python tests/_nexus_story_test.py    # Nexus: Story on Nexus's own settings, takes included
 python tests/_story_engine_test.py   # Story: plan, dialogue, checks and a whole chain, against a stand-in LLM
 python tests/_story_sources_test.py  # Story: reading the workflow, clip endings and the node (needs torch, PyAV, safetensors)

@@ -142,6 +142,39 @@ export const findModels = async (key) => {
       : "The service listed no models. Type the name instead." };
   } catch (err) { return { key, list: [], msg: err.message, busy: false }; }
 };
+// The Test button. A result is only shown for the setup it was made with:
+// setup() is the setup now, and a key isn't in it, so those are counted
+let keysSaved = 0;
+export const keySaved = () => { keysSaved += 1; };
+const setupOf = (C) => `${keysSaved}|${JSON.stringify(C)}`;
+export const testShown = (t, C) => t && t.of === setupOf(C) ? t : null;
+export const TEST_TIP = "Ask the saved LLM one short question and show it one small picture, to see whether both work. With your own model files it loads the model first.";
+// Tests the LLM saved now: {msg, warn, err, running}. saved() waits for what
+// is still being saved. hear(text), if given, is told every second how it is
+// going
+export const testLlm = async (hear, setup, saved) => {
+  let of = "", asking = false, over = false;
+  const timer = hear && setInterval(async () => {
+    if (asking) return;
+    asking = true;
+    try {
+      const d = await (await api.fetchApi(`${NEXUS}/llm/now`, { timeoutMs: null })).json();
+      if (!over && d.now) hear(d.now);
+    } catch { /* the next one asks again */ }
+    asking = false;
+  }, 1000);
+  let got;
+  try {
+    await saved();
+    of = setupOf(setup());
+    const d = await post(`${NEXUS}/llm/test`, {});
+    got = { msg: d.text || "", warn: d.warning || "", err: "", running: d.running };
+  } catch (e) {
+    got = e.message === "Stopped." ? { msg: e.message, warn: "", err: "" } : { msg: "", warn: "", err: e.message };
+  } finally { over = true; clearInterval(timer); }
+  const now = setupOf(setup());
+  return !of || now === of ? { ...got, of: now } : { msg: "The LLM setup was changed during the test. Press Test again.", warn: "", err: "", of: now };
+};
 
 const CSS = `
 .h3st:not(.embed){
@@ -391,6 +424,7 @@ export function createStoryPanel(host) {
   let closeMenu = null;
   let view = null, busy = false, writing = false, redraw = false, pollTimer = null, llmPrefs = null, llmFiles = { models: [], mmproj: [] };
   let llmSaves = Promise.resolve(), pressing = false, due = false, described = {}, asked = null, notDone = null, nowText = "", svc = { key: "", list: [], msg: "", busy: false };
+  let llmSaveFault = "", tested = null, testing = "", testStopping = false;   // testing: what the Test says it is doing
 
   const root = document.createElement("div");
   root.className = embed ? "h3st embed" : "h3st";
@@ -727,7 +761,7 @@ export function createStoryPanel(host) {
     $("[data-problem]").hidden = !problem;
     setTimeout(syncAhead, 0);      // its own boxes stay as Clips says
     root.querySelectorAll("button").forEach((b) => {
-      if (["refresh", "cancel"].includes(b.dataset.act)) return;
+      if (["refresh", "cancel"].includes(b.dataset.act) || (testing && b.matches("[data-llmtest]"))) return;
       const why = b.dataset.act === "write" || b.dataset.act === "over" || b.dataset.rewrite ? locked() : "";
       b.disabled = on || !!why;
       if (b.dataset.tip === undefined) b.dataset.tip = b.title;
@@ -940,9 +974,14 @@ export function createStoryPanel(host) {
       <label class="st-toggle" title="Off: it stays loaded, for Basalt on another card or computer."><input type="checkbox" data-l="own_unload" ${L.own_unload !== false ? "checked" : ""}> Unload Basalt before renders</label>
       <div class="st-dim">${OWN_NOTE}</div>
       ${sampling}`;
+    const T = testing ? null : testShown(tested, L);
+    const testRow = `
+      <div class="st-row" style="align-items:center"><button data-llmtest title="${testing ? "Stop the test." : TEST_TIP}"${testing ? (testStopping ? " disabled" : "") : busy || writing ? " disabled" : ""}>${testing ? "Stop" : "Test"}</button>
+      <span class="${testing ? "st-dim st-now" : T?.err ? "st-warn" : "st-dim"}" style="flex:1;white-space:pre-wrap;overflow-wrap:anywhere" data-llmtested aria-live="polite">${esc(testing || named(T?.err || T?.msg))}</span></div>
+      ${T?.warn ? `<div class="st-warn" data-llmtestwarn>${esc(named(T.warn))}</div>` : ""}`;
     // drawing it again keeps the box being typed in, and what is in it
     const at = box.contains(document.activeElement) ? document.activeElement : null;
-    const was = at && (at.dataset.l ? `[data-l="${at.dataset.l}"]` : at.matches("[data-lkey]") ? "[data-lkey]" : ""), typed = at?.value;
+    const was = at && (at.dataset.l ? `[data-l="${at.dataset.l}"]` : at.matches("[data-lkey]") ? "[data-lkey]" : at.matches("[data-llmtest]") ? "[data-llmtest]" : ""), typed = at?.value;
     box.innerHTML = `
       <div class="st-dim">Shared with Nexus's enhancer, and kept on this computer, never in a workflow.</div>
       <div class="st-source">${LLM_SOURCES.map(([v, l]) => `<button data-llmown="${v}" class="${v === from ? "primary" : ""}" aria-pressed="${v === from}">${l}</button>`).join("")}</div>
@@ -957,7 +996,7 @@ export function createStoryPanel(host) {
       <label title="More llama-server flags, typed as on a command line, added to the end of its start line. One of yours that sets context size, GPU layers or thinking replaces the panel's. Only flags for speed, memory and sampling are allowed. Changing them restarts the LLM on its next use.">Extra flags<input data-l="flags" spellcheck="false" placeholder="e.g. -fa on -t 6" value="${esc(L.flags || "")}"></label>
       ${flagProblem(L.flags, llmFiles.flags_ok) ? `<div class="st-warn">${esc(flagProblem(L.flags, llmFiles.flags_ok))}</div>` : ""}
       ${smallContext(L.flags) ? `<div class="st-warn">${esc(smallContext(L.flags))}</div>` : ""}
-      ${sampling}`}`;
+      ${sampling}`}${testRow}`;
     if (was) {
       const el = box.querySelector(was);
       if (el) { if (el.type !== "checkbox" && typed !== at.sent) el.value = typed; el.focus({ preventScroll: true }); }
@@ -983,15 +1022,47 @@ export function createStoryPanel(host) {
       svc = await findModels(k);
       renderLlm();
     };
+    box.querySelector("[data-llmtest]").onclick = (e) => { if (e.detail < 2) pressTest(); };   // a double click isn't Test and Stop
+  };
+  const pressTest = async () => {
+    if (testing) {
+      testStopping = true;
+      testing = "Stopping...";
+      renderLlm();
+      try { await post(`${NEXUS}/llm/cancel`, {}); }
+      catch { testStopping = false; if (testing) testing = "Testing the LLM"; renderLlm(); }
+      return;
+    }
+    if (busy || writing) return;
+    testing = "Testing the LLM";
+    testStopping = false;
+    renderLlm();
+    tested = await testLlm((now) => {
+      if (testStopping) return;
+      testing = `Testing the LLM (${now})`;
+      const line = root.querySelector("[data-llmtested]");
+      if (line) line.textContent = testing;
+    }, () => llmPrefs, async () => {
+      await llmSaves;
+      // said once: the panel shows what is saved again, so the next press tests that
+      const fault = llmSaveFault;
+      llmSaveFault = "";
+      if (fault) throw new Error(`Could not save the LLM setting: ${fault}`);
+      if (testStopping) throw new Error("Stopped.");
+    });
+    testing = "";
+    renderLlm();
   };
   // one at a time, so an older setting never lands on a newer one
   const saveLlm = (patch) => {
     llmSaves = llmSaves.then(async () => {
+      llmSaveFault = "";
       try {
         const p = await post(`${NEXUS}/prefs`, { llm: patch });
         llmPrefs = p.llm;
+        if ("api_key" in patch) keySaved();
         shareLlm({ ...patch, api_key_set: !!p.llm.api_key_set });
-      } catch (e) { status(`Could not save the LLM setting: ${e.message}`, true); }
+      } catch (e) { llmSaveFault = e.message; status(`Could not save the LLM setting: ${e.message}`, true); }
       renderLlm();
     });
     return llmSaves;
