@@ -8,6 +8,24 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.10.0 - 2027-01-01
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**Upscaling**
+
+- A refine that runs out of graphics memory no longer loses the clip. It clears
+  the card and carries on with smaller tiles, from the step it had reached. Nexus
+  and Chain Upscale say so while it runs, and the ComfyUI log names the tile
+  sizes. It only stops when even the smallest tiles don't fit.
+- Such a clip stays finished and joins its neighbours as usual. Leave **Tile
+  budget** as it is: lowering it only saves the failed tries, and redoes finished
+  clips. Each clip tries your budget first.
+- It works in H3 Music Video too, on this PC and on workers.
+- With an INT8 model, still stay below about 74,900: that is a crash, which can't
+  be caught.
+
 ## 1.9.1 - 2027-01-01
 
 Requires ComfyUI 0.34.0 or newer. A round of fixes: nothing has to be set, and
