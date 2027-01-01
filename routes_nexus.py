@@ -14,6 +14,10 @@
   GET  prefs           look, your own looks, text size and column widths,
                        shared by every Nexus node
   POST prefs
+  GET  setup/export    presets, system prompts and settings as one file
+  GET  setup/backups   the backups kept of them
+  POST setup/import    bring in such a file or a backup; without "sure" it
+                       only says what is in it
   POST unload          drop the loaded model set to free memory (not
                        while a render runs)
   GET  lora_hash       SHA256 of one LoRA file, for the CivitAI button
@@ -545,6 +549,45 @@ def register_nexus_routes():
         except OSError as e:
             return _bad("Could not save: %s" % e, 500)
         return web.json_response(prefs)
+
+    # ---- export, import and backups of all that (nexus_setup.py) ----
+    from . import nexus_setup
+
+    @routes.get(PREFIX + "/setup/export")
+    async def _setup_export(request):
+        try:
+            text, left_out = nexus_setup.export(user_dir())
+        except (ValueError, OSError) as e:
+            return _bad("Could not read your setup: %s" % e, 500)
+        return web.Response(text=text, content_type="application/json", headers={
+            "Cache-Control": "no-store", "X-Nexus-Left-Out": str(left_out)})
+
+    @routes.get(PREFIX + "/setup/backups")
+    async def _setup_backups(request):
+        try:
+            return web.json_response({"backups": nexus_setup.backups(user_dir())})
+        except OSError as e:
+            return _bad("Could not read the backups: %s" % e, 500)
+
+    @routes.post(PREFIX + "/setup/import")
+    @require_same_origin
+    async def _setup_import(request):
+        d = await _body(request)
+        local = bool(d) and "backup" in d
+        if not d or local == isinstance(d.get("text"), str):
+            return _bad("Bad request body.")
+        mode = d.get("mode")
+        if mode not in ("missing" if local else "add", "replace"):
+            return _bad("Say how to bring it in.")
+        try:
+            theirs = nexus_setup.read_backup(user_dir(), d["backup"]) if local \
+                else nexus_setup.read_setup(d["text"])
+            return web.json_response(nexus_setup.bring_in(
+                user_dir(), theirs, mode, d.get("sure") is True, local))
+        except ValueError as e:
+            return _bad(str(e))
+        except OSError as e:
+            return _bad(str(e), 500)
 
     @routes.get(PREFIX + "/lora_hash")
     async def _lora_hash(request):

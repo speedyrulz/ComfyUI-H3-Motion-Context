@@ -2688,6 +2688,7 @@ python tests/_live_preview_test.py   # Nexus: which frames the live preview show
 python tests/_nexus_song_test.py     # Nexus: which part of the audio track each clip gets
 python tests/_nexus_lyrics_test.py   # Nexus: timing lyrics, .lrc files, and Story's use of word times
 python tests/_nexus_store_test.py    # Nexus: presets and settings files
+python tests/_nexus_setup_test.py    # Nexus: export, import and backups of presets, system prompts and settings
 python tests/_nexus_view_test.py     # Nexus: takes, players, movies
 python tests/_nexus_online_test.py   # Nexus: online services and Ollama, against a stand-in
 python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM server
@@ -2905,6 +2906,7 @@ What each file in the pack does.
 | `nexus_enhance.py`, `nexus_llm.py`, `prompts/` | The enhancer, the llama.cpp server it runs, and its built in system prompts. |
 | `nexus_story.py` | Story inside Nexus: what Story reads from Nexus's panel instead of a workflow, and following takes. |
 | `nexus_plugins.py` | Finds and runs Nexus plugins. |
+| `nexus_setup.py` | One file with your presets, system prompts and settings: Export, Import, and the backups kept of them. No torch. |
 | `nexus_presets.py`, `nexus_view.py`, `nexus_bridge.py`, `routes_nexus.py` | Presets, takes and players, calling other nodes by name, and the panel's routes. |
 | `web/h3_run_watch.js` | Tells the players in Nexus and Chain Upscale when ComfyUI is working, so they show a still picture instead of an open video. |
 | `web/h3_nexus.js`, `web/h3_nexus_viewer.js`, `web/h3_nexus_help.js`, `web/fonts/` | The Nexus panel, its players, its help and its fonts. |
