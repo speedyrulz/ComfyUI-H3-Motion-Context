@@ -52,8 +52,14 @@ shots failed with none finished in between: then it is not the shots. (A
 library can report a full disk in words of its own; that ends the same way.)
 So it does when not one shot could be made.
 
-A worker that does not answer, or whose shot stands still, is left out and
-its shot goes back.
+A worker that does not answer, was started again, fails two shots in a row or
+whose shot stands still is left out, and its shot goes back. Nothing waits for
+it. Its thread greets it again after BACK or COOL seconds, and then it is
+checked like at the start and gets shots again, so a worker that is switched
+on late joins too. The shot it had is left to another GPU when one will come
+for it: that shot may be what stopped it. After RETURNS such ends without a
+finished shot in between it is not asked any more. Nothing here starts a
+worker.
 """
 
 import base64
@@ -88,6 +94,10 @@ LOST_ELSE = 60.0
 QUEUED = 60.0               # seconds a shot waits behind a worker's own work
 STILL = 1800.0              # seconds a shot may show no progress
 AGAIN = 10.0                # seconds before a busy worker is asked again
+# seconds before a worker that is out is asked again
+BACK = 30.0                 # it did not answer, or was started again
+COOL = 300.0                # anything else
+RETURNS = 3                 # times it may drop out of a shot, none finished
 POLL = 1.0
 WAIT = 0.25                 # how often the prompt's thread looks for Stop
 JOIN = 5.0                  # seconds Stop waits for the workers' threads
@@ -111,6 +121,7 @@ FILES = ("latent.safetensors", "video.mp4", "video.mov", "join.npy",
          "manifest.json")
 NEEDS = {"render": ("latent.safetensors", "video.mp4"),
          "upscale": ("latent.safetensors", "manifest.json")}
+SELF = "it is this PC's own ComfyUI"
 
 
 class NoAnswer(Exception):
@@ -118,7 +129,12 @@ class NoAnswer(Exception):
 
 
 class Lost(Exception):
-    """The worker is gone, or its shot is. Says why."""
+    """The worker is gone, or its shot is. Says why, and in how many seconds
+    the worker is asked again (None: never)."""
+
+    def __init__(self, text, rest):
+        super().__init__(text)
+        self.rest = rest
 
 
 class Refused(Exception):
@@ -276,7 +292,7 @@ class Client:
                 now = time.monotonic()
                 since = now if since is None else since
                 if now - since >= self.patience:
-                    raise Lost("it does not answer any more") from None
+                    raise Lost("it does not answer any more", BACK) from None
             self.stop.wait(POLL)
 
     def ours(self, path, data=None, **query):
@@ -337,19 +353,23 @@ class Client:
                 return str(got.get("prompt_id") or jid)
             except NoAnswer:
                 if time.monotonic() - since >= self.patience:
-                    raise Lost("it does not answer any more") from None
+                    raise Lost("it does not answer any more", BACK) from None
             self.stop.wait(POLL)
             if self.ours("job", id=jid)["state"] != "gone":
                 return jid
 
     def cancel(self, jid, prompt_id, tries=2):
         """Takes the job back, waiting or running. Never touches another
-        prompt. The worker clears up by itself."""
+        prompt. The worker clears up by itself. -> whether it took all of it
+        in; else the shot may still be made there."""
+        refused = []
+
         def ask(path, data=None):
             for k in range(tries):
                 try:
                     return self.once(path, data, timeout=JOIN)
                 except Refused:
+                    refused.append(path)
                     return {}
                 except NoAnswer:
                     if k == tries - 1:
@@ -362,7 +382,8 @@ class Client:
                 ask("/interrupt", {"prompt_id": prompt_id})
             ask(ROUTE + "forget", {"id": jid})
         except (NoAnswer, AttributeError):
-            pass
+            return False
+        return not refused
 
 
 ROUTE = "/h3_motion_context/music_video/worker/"
@@ -514,7 +535,7 @@ def greet(client, seen, name):
     if not isinstance(got, dict):
         return "its answer could not be read", {}
     if got.get("instance") == mv_worker.INSTANCE:
-        return "it is this PC's own ComfyUI", {}
+        return SELF, {}
     if got.get("protocol") != mv_worker.PROTOCOL \
             or got.get("version") != mv_worker.VERSION:
         return "it has version %s of H3 Motion Context, this PC has %s" % (
@@ -699,7 +720,11 @@ class Parcel:
 class _Gpu:
     def __init__(self, name, kind="master", client=None):
         self.name, self.kind, self.client = name, kind, client
-        self.out = ""           # why it is not used
+        self.out = ""           # why it is not used right now
+        self.rest = None        # seconds until it is asked again; None: never
+        self.entry = None       # its line in left_out
+        self.fell = 0           # times it dropped out of a shot in a row
+        self.stray = None       # (job, prompt) it may still be making for us
         self.ready = kind == "master"   # a worker says so itself first
         self.busy = False
         self.ask_at = 0.0       # not before this time
@@ -724,6 +749,7 @@ class _Shot:
         self.goes_on = False    # the shot before it is there to go on from
         self.failed = []        # the GPUs it failed on, and
         self.why = None         # the last error
+        self.lost = []          # the GPUs that dropped out while making it
         self.after = False      # skipped, because one before it failed
         self.first = False      # the user wants it again now
         self.back = 0
@@ -755,7 +781,7 @@ class Farm:
         self.left_out = []
         self.notes = []
         self.master = _Gpu(MASTER)
-        self.workers, self.threads = [], []
+        self.workers, self.threads = [], []     # threads: (gpu, thread)
         self.takes_part = True
         self.seen = {}
         self.held = {}          # held(): cards a worker may not render on
@@ -852,12 +878,12 @@ class Farm:
             try:
                 gpu.client = Client(w, self.stop)
             except Refused as e:
-                self._leave_out(gpu, str(e))
+                self._leave_out(gpu, str(e), None)
                 continue
-            self.threads.append(threading.Thread(
+            self.threads.append((gpu, threading.Thread(
                 target=self._serve, args=(gpu,), daemon=True,
-                name="music video: " + name))
-        for t in self.threads:
+                name="music video: " + name)))
+        for _, t in self.threads:
             t.start()
 
     def _close(self):
@@ -868,6 +894,8 @@ class Farm:
             self.stop.set()
             # one that is being sent right now is recalled by its own thread
             away = [t for t in self.running if t.prompt]
+            used = [t for g, t in self.threads if not g.out]
+            out = [t for g, t in self.threads if g.out]
             for t in self.running:      # too late to give one up
                 mv_preview.end(self.job.plan_id, t.shot.row["id"])
             self.lock.notify_all()
@@ -877,7 +905,11 @@ class Farm:
         for t in helpers:
             t.start()
         end = time.monotonic() + JOIN
-        for t in helpers + self.threads:
+        for t in helpers + used:
+            t.join(max(0.0, end - time.monotonic()))
+        # one may be asking a PC that is switched off, which takes long
+        end = time.monotonic() + 0.2
+        for t in out:
             t.join(max(0.0, end - time.monotonic()))
         R._aside("clear the running mark", self._project().set_running,
                  self.job.plan_id, None)
@@ -1007,8 +1039,9 @@ class Farm:
                     left.pop()
                     continue
                 s.goes_on = True
-            if s.where is None:
-                s.where = self._where(s) if self._shared() else HERE
+            # with no worker in use it stays open, as one may come back
+            if s.where is None and self._shared():
+                s.where = self._where(s)
                 if s.where == DONE:
                     self._leave_as_it_is(s)
                     left.pop()
@@ -1016,7 +1049,8 @@ class Farm:
             ready.append(s)
         if self.error is not None or self.closed:
             return None
-        ready = [s for s in ready if gpu in self._others(s)]
+        ready = [s for s in ready if gpu in self._others(s)
+                 and not self._risky(gpu, s)]
         if any(s.first for s in ready):
             return next(s for s in ready if s.first)
         if self._shared():
@@ -1025,6 +1059,13 @@ class Farm:
                 o.row["sampled"] for o in chains[s.row["chain"]]))
         return next((s for s in ready if self._fits(gpu, s)), None)
 
+    def _risky(self, gpu, shot):
+        """Whether the shot is left to another GPU, since this one dropped
+        out while making it. Only when another will come for it, which is
+        also why such a shot passes _fits everywhere."""
+        return gpu in shot.lost and any(
+            g not in shot.lost and not g.busy for g in self._others(shot))
+
     def _fits(self, gpu, shot):
         """Whether this GPU may make the shot, as far as its video model
         goes: a shot that carries on is made with the model of the one before
@@ -1032,10 +1073,10 @@ class Farm:
         one will come for it: one that can still get this shot, and is not at
         work for somebody else. One that makes another shot of this job is
         waited for, and so is one that has not said yet whether it is ready;
-        both end, or put it out of the job. With no such GPU anyone may, and
-        so may anyone when the shot failed. (A shot the user gave up is handed
-        out before this is asked.)"""
-        if not self.quants or shot.failed or shot.row["first"]:
+        both end, or put it out. With no such GPU anyone may, and so may
+        anyone when the shot failed or its GPU dropped out. (A shot the user
+        gave up is handed out before this is asked.)"""
+        if not self.quants or shot.failed or shot.lost or shot.row["first"]:
             return True
         want = self._model_before(shot)
         return self._has(gpu, want) or not any(
@@ -1102,6 +1143,7 @@ class Farm:
     def _finish(self, this, result):
         this.gpu.made += 1
         this.gpu.strikes.clear()
+        this.gpu.fell = 0
         self.bad = 0
         self._end(this, "done")
         if self.job.kind == "upscale":      # a render's is gone with save_made
@@ -1175,24 +1217,42 @@ class Farm:
                 g.strikes.discard(shot)
         if len(gpu.strikes) >= 2 and gpu is not self.master:
             self._leave_out(gpu, "two shots in a row failed there: %s"
-                            % text[:300])
+                            % text[:300], COOL, had_shot=True)
         if len(shot.failed) > 1 or not self._others(shot):
             self._fail(this, error)
         else:
             self._end(this, "waiting")
 
-    def _leave_out(self, gpu, why):
+    def _leave_out(self, gpu, why, rest, had_shot=False):
+        """rest: seconds until it is asked again, None for never."""
         with self.lock:
-            if gpu.out or self.closed:
+            if self.closed:
                 return
-            gpu.out = why
-            self.left_out.append({"name": gpu.name, "why": why})
+            if had_shot:
+                gpu.fell += 1
+                if gpu.fell >= RETURNS:
+                    why, rest = "it dropped out %d times. The last time: %s" \
+                        % (gpu.fell, why), None
+            new, gpu.out, gpu.rest = gpu.out != why, why, rest
+            gpu.ready = gpu.busy = False
+            gpu.strikes.clear()
+            if not new:
+                return          # asked again, and nothing changed
+            # a new entry each time: the old one may be on its way to a panel
+            self._list_out(gpu, {"name": gpu.name, "why": why})
             log.warning("[Music Video] %s is not used: %s", gpu.name, why)
-            self.lock.notify_all()
-            if self.running:
-                first = self.running[0]
-                self._tell(first, stage=first.stage, state="live",
-                           note=first.note)
+
+    def _list_out(self, gpu, entry):
+        """This worker's line in left_out, or None, told to everybody."""
+        self.left_out = [x for x in self.left_out if x is not gpu.entry]
+        if entry:
+            self.left_out.append(entry)
+        gpu.entry = entry
+        self.lock.notify_all()
+        if self.running:
+            first = self.running[0]
+            self._tell(first, stage=first.stage, state="live",
+                       note=first.note)
 
     # ---- on this PC, in the prompt's own thread ----
     def _here(self, this):
@@ -1221,58 +1281,95 @@ class Farm:
 
     # ---- on a worker, in that worker's thread ----
     def _serve(self, gpu):
-        try:
-            self._greet(gpu)
-            while True:
+        """Greets the worker and gives it shots until it is out, and again
+        after a rest, as long as it may come back."""
+        while True:
+            try:
+                why, rest = self._greet(gpu)
+                if why:
+                    self._leave_out(gpu, why, rest)
+                else:
+                    self._work(gpu)
+            except Stopped:
+                return
+            except Lost as e:
+                self._leave_out(gpu, str(e), e.rest)
+            except NoAnswer:
+                self._leave_out(gpu, "it does not answer", BACK)
+            except Refused as e:
+                self._leave_out(gpu, str(e), COOL)
+            except Exception as e:
+                why = "it could not be used (%s)" % type(e).__name__
+                if why != gpu.out:
+                    log.exception("[Music Video] trouble with %s", gpu.name)
+                self._leave_out(gpu, why, COOL)
+            with self.lock:
+                if self.closed or gpu.rest is None:
+                    return
+            if self.stop.wait(gpu.rest):
+                return
+
+    def _work(self, gpu):
+        while True:
+            with self.lock:
+                if self.closed or gpu.out:
+                    return
+                left = gpu.ask_at - time.monotonic()
+                # a busy one is asked again also without a shot for it:
+                # _fits has to know when it is free
+                if left > 0 or self._next(gpu) is None \
+                        and not (self.quants and gpu.busy):
+                    self.lock.wait(left if left > 0 else AGAIN)
+                    continue
+            if self._free(gpu):
                 with self.lock:
-                    if self.closed or gpu.out:
-                        return
-                    left = gpu.ask_at - time.monotonic()
-                    # a busy one is asked again also without a shot for it:
-                    # _fits has to know when it is free
-                    if left > 0 or self._next(gpu) is None \
-                            and not (self.quants and gpu.busy):
-                        self.lock.wait(left if left > 0 else AGAIN)
-                        continue
-                if self._free(gpu):
-                    with self.lock:
-                        this = None if self.closed else self._take(gpu)
-                    if this is not None:
-                        self._there(this)
-        except Stopped:
-            return
-        except (Lost, NoAnswer):
-            self._leave_out(gpu, "it does not answer")
-        except Refused as e:
-            self._leave_out(gpu, str(e))
-        except Exception as e:
-            log.exception("[Music Video] the thread of %s ended", gpu.name)
-            self._leave_out(gpu, "it could not be used (%s)"
-                            % type(e).__name__)
+                    this = None if self.closed else self._take(gpu)
+                if this is not None:
+                    self._there(this)
 
     def _greet(self, gpu):
+        """Asks whether the worker can be used, and if so it is from now on.
+        -> (why not, or "", seconds until it is asked again)."""
+        gpu.length = None       # it may read the song another way by now
         why, hello = greet(gpu.client, self.seen, gpu.name)
-        why = why or taken(hello or {}, self.held)
+        if hello is None:
+            return why, BACK
+        why = why or taken(hello, self.held)
         if not why:
             got = gpu.client.ours("check", {
                 "state": gpu.want["state"], "kind": gpu.want["kind"]})
             why = differences(gpu.want, got)
         if why:
-            return self._leave_out(gpu, why)
+            return why, None if why == SELF else COOL
+        self._clear_stray(gpu)
         with self.lock:
-            gpu.ready, gpu.preview = True, bool(hello.get("preview"))
+            if self.closed:
+                return "", None
+            gpu.out, gpu.ready = "", True
+            gpu.preview = bool(hello.get("preview"))
             gpu.instance = hello["instance"]
             if gpu.model is not None and "model_file" in gpu.own:
                 size = video_model(got["weights"])[1]
                 gpu.model = (gpu.model[0], size if type(size) is int else None)
                 gpu.record = list(gpu.model)
+            if gpu.entry:
+                log.info("[Music Video] %s is used again.", gpu.name)
+                self._list_out(gpu, None)
             self.lock.notify_all()      # who waited for its model, see _fits
+        return "", None
+
+    def _clear_stray(self, gpu):
+        """Stops the shot this worker may still be making for us because it
+        could not be told. Nobody waits for that one any more."""
+        if gpu.stray and gpu.client.cancel(*gpu.stray):
+            gpu.stray = None
 
     def _free(self, gpu):
         """Whether the worker has nothing of its own to do."""
+        self._clear_stray(gpu)
         hello = gpu.client.ours("hello")
         if hello.get("instance") != gpu.instance:
-            raise Refused("it was started again")
+            raise Lost("it was started again", BACK)
         with self.lock:
             gpu.busy = bool(hello.get("queue"))
             if gpu.busy:
@@ -1286,7 +1383,9 @@ class Farm:
             if this.recalled or this.job is None:
                 return
             this.recalled = True
-        this.gpu.client.cancel(this.job, this.prompt or this.job, tries)
+        shot = this.job, this.prompt or this.job
+        if not this.gpu.client.cancel(*shot, tries):
+            this.gpu.stray = shot
 
     def _there(self, this):
         gpu, client = this.gpu, this.gpu.client
@@ -1349,7 +1448,8 @@ class Farm:
         except Lost as e:
             tries = 1
             with self.lock:
-                self._leave_out(gpu, str(e))
+                self._leave_out(gpu, str(e), e.rest, had_shot=True)
+                this.shot.lost.append(gpu)
                 self._back(this)
         except OSError as e:
             # Client turns the network's errors into its own, so this is a
@@ -1394,7 +1494,7 @@ class Farm:
         if got != want:
             raise Lost("it reads the song differently (%s samples at %s Hz, "
                        "here %s at %s)" % (tuple(got or (0, 0))[:2]
-                                           + tuple(want)))
+                                           + tuple(want)), None)
         gpu.length = want
 
     def _watch(self, this, client):
@@ -1408,7 +1508,7 @@ class Farm:
             state, now = got.get("state"), time.monotonic()
             gone = gone + 1 if state == "gone" else 0
             if gone > 1:
-                raise Lost("it lost the shot. Was it started again?")
+                raise Lost("it lost the shot. Was it started again?", BACK)
             if state == "queued":
                 if how:
                     raise mv_preview.Dropped()
@@ -1425,7 +1525,7 @@ class Farm:
                     sign, since = mark, now
                 elif now - since > STILL:
                     raise Lost("its shot stood still for %d minutes"
-                               % (STILL // 60))
+                               % (STILL // 60), COOL)
                 if got.get("preview"):
                     self._show(this, got["preview"])
                 seen = got.get("seen") or 0
