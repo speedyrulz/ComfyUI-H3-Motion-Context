@@ -54,10 +54,11 @@ So it does when not one shot could be made.
 
 A worker that does not answer, was started again, fails two shots in a row or
 whose shot stands still is left out, and its shot goes back. Nothing waits for
-it. Its thread greets it again after BACK or COOL seconds, and then it is
-checked like at the start and gets shots again, so a worker that is switched
-on late joins too. The shot it had is left to another GPU when one will come
-for it: that shot may be what stopped it. After RETURNS such ends without a
+it. Its thread greets it again after BACK or COOL seconds. Once it is free it
+is checked like at the start and gets shots again, so a worker that is switched
+on late joins too. One that is still busy, maybe for good with the shot that
+hung, stays out. The shot it had is left to another GPU when one will come for
+it: that shot may be what stopped it. After RETURNS such ends without a
 finished shot in between it is not asked any more. Nothing here starts a
 worker.
 """
@@ -1336,12 +1337,17 @@ class Farm:
             return why, BACK
         why = why or taken(hello, self.held)
         if not why:
+            self._clear_stray(gpu)
+            # One that was out comes back only when it is free. Once it is in
+            # use the others wait for it, and a shot that hangs there may
+            # never end.
+            if gpu.entry and gpu.client.ours("hello").get("queue"):
+                return "it answers, but is still busy", BACK
             got = gpu.client.ours("check", {
                 "state": gpu.want["state"], "kind": gpu.want["kind"]})
             why = differences(gpu.want, got)
         if why:
             return why, None if why == SELF else COOL
-        self._clear_stray(gpu)
         with self.lock:
             if self.closed:
                 return "", None

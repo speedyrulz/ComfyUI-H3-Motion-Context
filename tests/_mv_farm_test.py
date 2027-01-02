@@ -1192,6 +1192,69 @@ def back_checks(m, a, b):
                   "This PC": 1, "GPU A": 2} and m.spans()["s1"][2]
               == "This PC", (held, out))
 
+        # it answers again, but the shot that stood still hangs there for good
+        still, F.STILL = F.STILL, 0.3
+        calm = F.Client.once
+
+        def numb(self, path, *args, **more):
+            """ComfyUI takes the interrupt, and the shot never looks."""
+            return {} if path == "/interrupt" else calm(
+                self, path, *args, **more)
+        F.Client.once = numb
+        for text, master in (("a master that is switched off", False),
+                             ("a shot that failed on this PC", True)):
+            cuts(4)
+            a.set(hold=["*"])
+            m.use(a, master=master)
+            tried = []
+
+            def hook(kind, st, send):
+                tried.append(1)
+                if len(tried) == 1:
+                    wait(lambda: any(is_out(e) for e in m.events))
+                # by then it was asked again and answered
+                at = len(greeted)
+                wait(lambda: len(greeted) > at + 1)
+                if master and len(tried) == 2:
+                    raise RuntimeError("bad shot")
+            m.hook, m.on = hook, lambda e: None
+            # a job that hangs is ended, so that the check fails
+            late = []
+            guard = threading.Timer(30, lambda: (late.append(1),
+                                                 a.set(hold=[])))
+            guard.start()
+            out = m.job()
+            guard.cancel()
+            check("%s does not wait for a worker that still hangs" % text,
+                  not late and out["gpus"] == {"This PC": 4 - master}
+                  and len(out["failed"]) == int(master)
+                  and any(is_out(e, "still busy") for e in m.events),
+                  (late, out, m.events[-1]))
+            a.reset()
+            a.until(lambda s: s["queue"] == [0, 0])
+        F.STILL, F.Client.once = still, calm
+
+        # the same, and then it is free again
+        cuts(3)
+        busy(a)
+        deaf.add(a)
+        m.use(a)
+        on(m, is_out, lambda e: deaf.clear())
+        seen = []
+
+        def hook(kind, st, send):
+            if not seen:
+                seen.append(wait(lambda: any(
+                    is_out(e, "still busy") for e in m.events)))
+                free(a)
+                seen.append(wait(made_by_a))
+        m.hook = hook
+        with this_pc_first(m):
+            out = m.job()
+        check("one that is busy when it answers again joins once it is free",
+              seen[0] and seen[1] and out["gpus"].get("GPU A")
+              and out["notes"] == [], (seen, out))
+
         # it drops out of every shot
         cuts(5)
         a.set(hold=["*"])
