@@ -175,7 +175,7 @@ def main():
 
     # progress
     check("no progress yet", P.load_progress(pid) == {
-        "shots": {}, "last_error": None, "running": None})
+        "shots": {}, "failed": {}, "last_error": None, "running": None})
     q = P.load(pid)
     q["settings"]["width"] = 640
     s = P.save(q, q["revision"])
@@ -193,6 +193,39 @@ def main():
     got = P.load_progress(pid)
     check("they can be cleared", got["running"] is None
           and got["last_error"] is None and "a" in got["shots"])
+
+    # the shots that failed
+    def failed():
+        return {k: v["kind"] for k, v in P.load_progress(pid)[
+            "failed"].items()}
+    a, b = [x["id"] for x in P.load(pid)["shots"]][:2]
+    P.set_failed(pid, a, "render", "no memory left")
+    P.set_failed(pid, b, "upscale", "x")
+    P.set_running(pid)
+    check("a failed shot is kept with its reason", P.load_progress(pid)[
+        "failed"] == {a: {"kind": "render", "text": "no memory left"},
+                      b: {"kind": "upscale", "text": "x"}}, failed())
+    P.set_failed(pid, a, "upscale", "y")
+    check("a failed upscale does not hide that the render failed",
+          failed() == {a: "render", b: "upscale"}, failed())
+    P.clear_failed(pid, "upscale", [a, b])
+    check("a job forgets only what its own kind left", failed()
+          == {a: "render"}, failed())
+    P.set_failed(pid, b, "render", "x"), P.set_failed(pid, "gone", "render",
+                                                      "x")
+    P.clear_failed(pid, "render", [b])
+    check("only of its own shots, and of shots that are not in the list",
+          failed() == {a: "render"}, failed())
+    P.save_made(pid, a, {"clip": 1, "take": 3})
+    check("a shot that is made has not failed any more", failed() == {},
+          failed())
+    path = os.path.join(P.project_dir(pid), P.PROGRESS_FILE)
+    with open(path) as f:
+        raw = json.load(f)
+    with open(path, "w") as f:
+        json.dump(dict(raw, failed=["a"]), f)
+    check("a list of failures that cannot be read is none",
+          failed() == {} and "a" in P.load_progress(pid)["shots"])
     for key, value in (("width", 864), ("height", 640), ("context_length", 39),
                        ("geiru_drop", True)):
         q = P.load(pid)

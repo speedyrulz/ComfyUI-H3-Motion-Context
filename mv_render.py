@@ -148,6 +148,28 @@ def labels(rows, ids):
     return "Shots %s and %s" % (", ".join(nums[:-1]), nums[-1])
 
 
+def failure(name, text):
+    """"Shot 3 failed: why", from an error that may say that itself."""
+    text = text.replace("[Music Video] ", "", 1).strip()
+    return text if text.startswith(name + " failed") \
+        else "%s failed: %s" % (name, text)
+
+
+def _trouble(rows, out, more=""):
+    """What to say about the shots that failed in a job, and those that wait
+    for them."""
+    notes = [failure(label(rows, f["shot"]), f["text"])
+             for f in out["failed"]]
+    if out["after"]:
+        one = len(out["after"]) == 1
+        notes.append("%s %s on from a failed shot and %s." % (
+            labels(rows, out["after"]), *(("carries", "waits") if one
+                                          else ("carry", "wait"))))
+    if notes:
+        notes.append("Try again with the same button%s." % more)
+    return notes
+
+
 def hears(plan, shot):
     """What H3 hears under this shot: "vocals", "mix", "silence" or "free".
     auto is the vocals for a shot that shows its singer singing, silence for
@@ -460,13 +482,19 @@ def recut(old, new, progress):
 
 
 def _record_picks(plan_id, progress, now):
-    """Writes down the takes in use that were picked since the last job."""
+    """Writes down the takes in use that were picked since the last job, and
+    forgets a failed render of a shot that is finished all the same, because
+    what was changed for it was put back."""
     from . import mv_project
     saved = progress.setdefault("shots", {})
     for shot_id, (_, made) in now.items():
         if made is not None and saved.get(shot_id) != made:
             mv_project.save_made(plan_id, shot_id, made)
             saved[shot_id] = made
+    done = [k for k in progress.get("failed") or ()
+            if k in now and now[k][0] == DONE]
+    if done:
+        mv_project.clear_failed(plan_id, "render", done)
 
 
 # ---------------------------------------------------------------------------
@@ -1021,9 +1049,10 @@ def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
     shot ids. The shot list is read once, at the start, and has to be the one
     the user pressed the button on. Every finished clip is recorded before
     the one that carries on from it starts, so a stopped or failed job goes
-    on where it was. The panel can drop a shot being made: it is made again
-    with another seed, or left out until the next job. mv_farm shares the
-    shots between the GPUs there are."""
+    on where it was. A shot that fails is left out, with what carries on from
+    it, and named in the answer. The panel can drop a shot being made: it is
+    made again with another seed, or left out until the next job. mv_farm
+    shares the shots between the GPUs there are."""
     from . import mv_farm
     from . import mv_project
     plan = copy.deepcopy(mv_project.load(plan_id))
@@ -1050,6 +1079,7 @@ def render(plan_id, shots="all", revision=None, graph=None, send=_quiet,
     notes = [] if not out["skipped"] else [
         "%s skipped. Press Render to make what is still missing; a shot you "
         "gave up gets a new seed." % labels(rows, out["skipped"])]
+    notes += _trouble(rows, out, ", or with the button on the shot")
     return dict(out, kind="render", of=len(todo),
                 notes=notes + out["notes"])
 
@@ -1398,5 +1428,6 @@ def upscale(plan_id, graph=None, unique_id=None, send=_quiet, ctx=None,
                                unique_id), ctx, send)
     notes = [] if not skipped else [
         "%s not upscaled: render first." % labels(rows, skipped)]
+    notes += _trouble(rows, out)
     return dict(out, kind="upscale", of=len(todo), skipped=skipped,
                 notes=notes + out["notes"])
