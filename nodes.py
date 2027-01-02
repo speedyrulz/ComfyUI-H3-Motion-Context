@@ -29,7 +29,9 @@ Trim, which cuts the dropped frames, and to Save Latent, which records it
 for H3 Chain Upscale.
 """
 
+import asyncio
 import gc
+import itertools
 import logging
 import os
 import re
@@ -43,7 +45,7 @@ try:
 except ImportError:  # ComfyUI always ships safetensors; belt and braces
     _st_load = _st_save = None
 
-from . import clip_record
+from . import chain_bin, clip_record
 from .layout_contract import ensure as _ensure_layout_contract
 from .layout_contract import is_checked as _layout_checked
 from .safe_paths import outside, tidy
@@ -871,6 +873,20 @@ def _resolve_latent_path(path, clip_index=0, folder="output"):
 
 def _latent_folder(path, *, missing_ok=False):
     """Resolve an explicit output subfolder, never a file's parent."""
+    c = _folder_named(path)
+    try:
+        info = os.stat(c)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise ValueError("Load folder does not exist.") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Load must point to a folder, not a single file.")
+    return c
+
+
+def _folder_named(path):
+    """_latent_folder for a folder that may be gone."""
     if (not isinstance(path, str) or not path.strip()
             or path != path.strip().strip('"').strip("'")
             or ".." in re.split(r"[/\\]", path)
@@ -880,14 +896,6 @@ def _latent_folder(path, *, missing_ok=False):
     root = os.path.realpath(folder_paths.get_output_directory())
     if not c or os.path.normcase(c) == os.path.normcase(root):
         raise ValueError("Choose a subfolder inside output, not output itself.")
-    try:
-        info = os.stat(c)
-    except FileNotFoundError:
-        if missing_ok:
-            return None
-        raise ValueError("Load folder does not exist.") from None
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError("Load must point to a folder, not a single file.")
     return c
 
 
@@ -906,43 +914,72 @@ def _clip_slot_exists(latent_path, clip_index=1):
     return False
 
 
-_CHAIN_SLOT_FILE = re.compile(
-    r"(?:_\d{5}|_\d{5}_|_clip\d{3})\.safetensors(?:\.tmp)?$"
-)
-_CLEARED = {}  # folder: slots cleared since ComfyUI started, for Save's IS_CHANGED
+_CLEARED = {}  # folder: a number for what is in it, for Save's IS_CHANGED
+_CLEARS = itertools.count(1)    # never the same number for other clips
 
 
 def _cleared_key(folder):
     return os.path.normcase(os.path.realpath(folder))
 
 
-def _clear_clip_slots(latent_path, *, missing_ok=True):
-    """Delete numbered chain slots. Custom filenames are left alone."""
+def _clear_clip_slots(latent_path, *, missing_ok=True, bag=None):
+    """Put numbered chain slots away (chain_bin.py), all of them or, with an
+    error, none. How many clips. Custom filenames are left alone. bag:
+    Nexus's clear, which takes more than these."""
     # Nexus can clear takes even when no slots have been saved yet.
     folder = _latent_folder(latent_path, missing_ok=missing_ok)
     if not folder:
         return 0
-    removed = 0
-    for name in os.listdir(folder):
-        if not _CHAIN_SLOT_FILE.search(name):
-            continue
+    if bag is None:
+        with chain_bin.clearing(_output_root(), folder) as bag:
+            return _clear_clip_slots(folder, bag=bag)
+    names = chain_bin.slots(folder)
+    for name in names:
+        bag.move(name, strict=True)
+    # half written ones are of no use to anyone: deleted, and not counted,
+    # because Restore can't bring them back
+    halves = [n for n in os.listdir(folder)
+              if n.endswith(".tmp") and chain_bin.SLOT_FILE.search(n)]
+    for name in halves:
         fp = os.path.join(folder, name)
         try:
             os.remove(fp)
         except OSError:
             gc.collect()
             os.remove(fp)
-        removed += 1
+    if names or halves:
         key = _cleared_key(folder)
-        _CLEARED[key] = _CLEARED.get(key, 0) + 1
-    if removed:
+        before = _CLEARED.get(key, 0)
+        if names:
+            bag.saved(before)
+        _CLEARED[key] = next(_CLEARS)
+        bag.steps.append(lambda: _CLEARED.__setitem__(key, before))
         _LOG.info("h3_motion_context: cleared %d chain slot(s) from %s",
-                  removed, folder)
-    return removed
+                  len(names), folder)
+    return len(names)
+
+
+def _output_root():
+    return os.path.realpath(folder_paths.get_output_directory())
+
+
+def _restore_clip_slots(latent_path, which=None):
+    """Bring back the folder's last clear (chain_bin.restore)."""
+    got = chain_bin.restore(_output_root(), _folder_named(latent_path), which)
+    count = got.pop("count")
+    if got["slots"]:
+        # The number from before the clear: ComfyUI then knows these clips
+        # as saved. Saved again, unchanged, they would put their finished
+        # upscales out of date. Anything else gets a number of its own, so
+        # a clip that is not there is never taken for saved.
+        key = _cleared_key(os.path.join(_output_root(), got["folder"]))
+        _CLEARED[key] = count if isinstance(count, int) else next(_CLEARS)
+    return got
 
 
 def register_chain_routes():
-    """Register the Chain node's slot check, preview and confirmed Clear."""
+    """Register the Chain node's slot check, and Clear and Restore, which
+    both ask first."""
     try:
         from aiohttp import web
         from server import PromptServer
@@ -971,6 +1008,39 @@ def register_chain_routes():
             return web.json_response({"error": tidy(exc)}, status=400)
         return web.json_response({"exists": exists})
 
+    def while_idle(queue, work):
+        """(answer, None), or (None, why not now). ComfyUI's PromptQueue
+        uses an RLock: the idle check and the work stay together, so a worker
+        cannot start in between. The page's own requests need that lock too,
+        so only renames happen here, and Nexus is waited for only briefly."""
+        from .nexus_view import _LOCK
+        with queue.mutex:
+            if queue.get_tasks_remaining():
+                return None, "Wait until the render queue is idle."
+            if not _LOCK.acquire(timeout=2):
+                return None, "Nexus is working on its files. Try again soon."
+            try:
+                return work(), None
+            finally:
+                _LOCK.release()
+
+    async def when_confirmed(data, name, work):
+        if data.get("confirm") != name:
+            raise ValueError("Confirm the exact Load folder first.")
+        queue = getattr(server, "prompt_queue", None)
+        if queue is None:
+            return web.json_response({"error": "Queue unavailable."}, status=503)
+
+        def run():
+            got, busy = while_idle(queue, work)
+            if not busy:
+                chain_bin.settle(_output_root())
+            return got, busy
+        got, busy = await asyncio.get_running_loop().run_in_executor(None, run)
+        if busy:
+            return web.json_response({"error": busy}, status=409)
+        return web.json_response(got)
+
     @server.routes.post("/h3_motion_context/clear_target")
     @server.routes.post("/h3_motion_context/clear_latents")
     @require_same_origin
@@ -978,26 +1048,31 @@ def register_chain_routes():
         try:
             data = await target(request)
             folder = _latent_folder(data.get("latent_path"))
-            root = os.path.realpath(folder_paths.get_output_directory())
-            name = os.path.relpath(folder, root)
+            name = os.path.relpath(folder, _output_root())
             if request.path.endswith("/clear_target"):
                 return web.json_response({"target": name})
-            if data.get("confirm") != name:
-                raise ValueError("Confirm the exact Load folder before clearing.")
-            queue = getattr(server, "prompt_queue", None)
-            if queue is None:
-                return web.json_response({"error": "Queue unavailable."}, status=503)
-            # ComfyUI's PromptQueue uses an RLock. Keep the idle check
-            # and deletion together so a worker cannot start in between.
-            with queue.mutex:
-                if queue.get_tasks_remaining():
-                    return web.json_response(
-                        {"error": "Wait until the render queue is idle."}, status=409)
-                n = _clear_clip_slots(folder, missing_ok=False)
+            return await when_confirmed(data, name, lambda: {
+                "removed": _clear_clip_slots(folder, missing_ok=False)})
         except (ValueError, TypeError, OSError) as exc:
             return web.json_response({"error": tidy(exc)}, status=400)
-        return web.json_response({"removed": n})
 
+    @server.routes.post("/h3_motion_context/restore_target")
+    @server.routes.post("/h3_motion_context/restore_latents")
+    @require_same_origin
+    async def _restore_latents_route(request):
+        try:
+            data = await target(request)
+            folder = _folder_named(data.get("latent_path"))
+            name = os.path.relpath(folder, _output_root())
+            if request.path.endswith("/restore_target"):
+                last = chain_bin.newest(_output_root(), folder)
+                return web.json_response({"target": name, "last": last})
+            return await when_confirmed(data, name, lambda:
+                _restore_clip_slots(folder, data.get("id")))
+        except (ValueError, TypeError, OSError) as exc:
+            return web.json_response({"error": tidy(exc)}, status=400)
+
+    chain_bin.tidy(_output_root(), count=True)
     register_chain_routes._done = True
 
 
@@ -1253,7 +1328,7 @@ class MiniMaxH3MotionContextLoadLatent:
     advance the pair and queue: Approve walks forward, Run/Re-roll stays
     on the current slot (use it instead of ComfyUI's Run), Chain is
     Approve on a loop (at 0/1 with no clip 1 yet it generates that
-    first), Reset sets Load 0 / Save 1, Clear latents deletes numbered
+    first), Reset sets Load 0 / Save 1, Clear latents puts away numbered
     slots. With more than one pair in the workflow, put all three nodes in
     one canvas group.
 
@@ -1393,7 +1468,8 @@ class MiniMaxH3MotionContextChain:
     with no clip 1 on disk it generates that first clip instead of
     advancing into a missing file. segments > 0 stops Chain after that
     many clips; 0 keeps going until Stop. Reset only sets 0/1. Clear
-    latents deletes numbered chain slots, not custom filenames.
+    latents puts numbered chain slots away for 7 days, not custom filenames,
+    and Restore brings the last ones back.
     Execute is a no-op; the buttons and HTTP routes do the work.
     """
 

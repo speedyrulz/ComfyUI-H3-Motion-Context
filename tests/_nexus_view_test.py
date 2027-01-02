@@ -837,9 +837,9 @@ def sound_format_checks(V, out):
 def clear_checks(V):
     calls = []
     mc = types.ModuleType("nxview_pkg.nodes")
-    mc._clear_clip_slots = lambda path: calls.append(path) or 3
+    mc._clear_clip_slots = lambda path, bag=None: calls.append(path) or 3
     with patch.dict(sys.modules, {"nxview_pkg.nodes": mc}), \
-            patch.object(V, "_clear_takes", side_effect=lambda name: (
+            patch.object(V, "_clear_takes", side_effect=lambda name, bag=None: (
                 calls.append(name) or {"removed": 2, "locked": 0})):
         for name in ("", "not confirmed", "a//b"):
             try:
@@ -858,14 +858,17 @@ def clear_checks(V):
         kept = ["chain_movie.mp4", "clip_00001_edit.mp4", "my clip_00001.mp4"]
         for name in ours + kept:
             write(os.path.join(folder, name), b"x")
-        remove = V._remove
+        replace, remove = os.replace, os.remove
 
-        def in_use(path):
-            if path.endswith("clip_00002.mp4"):
-                raise PermissionError("open in a player")
-            remove(path)
+        def in_use(do):
+            def tried(path, *to):
+                if path.endswith("clip_00002.mp4"):
+                    raise PermissionError("open in a player")
+                do(path, *to)
+            return tried
 
-        with patch.object(V, "_remove", in_use):
+        with patch.object(os, "replace", in_use(replace)), \
+                patch.object(os, "remove", in_use(remove)):
             counts = V.clear_chain("cleared")
         check("Clear leaves a clip video that is in use, and says so",
               counts["videos"] == 1 and counts["locked"] == 1

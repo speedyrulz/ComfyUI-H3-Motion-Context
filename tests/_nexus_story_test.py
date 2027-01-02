@@ -219,7 +219,7 @@ def main():
     check("a clip made since then still counts", w.next_to_write(eng.load(w.path)) == 2)
 
     # ---- a blank story file goes with the last clip, either way round ----
-    def slots(rel):
+    def slots(rel, bag=None):
         folder = os.path.join(fp.get_output_directory(), *rel.split("/"))
         names = [n for n in os.listdir(folder) if n.endswith(".safetensors")]
         for n in names:

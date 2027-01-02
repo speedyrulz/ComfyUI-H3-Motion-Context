@@ -8,6 +8,38 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.17.0 - 2027-01-02
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**Clear latents can be undone**
+
+- **Clear latents** no longer deletes your clips at once. They are put away for 7 days,
+  and **Restore** brings them back: in Nexus with all their takes, low-res videos and
+  join sounds. It works in Nexus and on the Chain node, also after a restart of ComfyUI.
+- Restored clips are exactly what they were, so their finished upscales still count. If
+  you made a clip again in between, even as a test, that clip's upscale is gone and the
+  joined clips after it need upscaling again too.
+- If you already made new clips in that chain, nothing is overwritten. The old clips come
+  back beside it as a second chain, `<name>_restored`. They need upscaling again there,
+  and Music Video does not use that copy.
+- Every clear is kept by itself. Once you restore or delete the last one, the one before
+  it is offered.
+- Nexus shows how many clips were cleared, how much space they use and until when they
+  are kept. **Delete now** deletes them early; click it twice.
+- On the Chain node, Restore asks first and then sets Load and Save to the last clip, so
+  Approve goes on from there.
+- If one of the clips is in use, Clear latents now leaves all of them in place instead of
+  clearing half.
+- The space comes free after 7 days, not at once. **Clear upscales** still deletes right
+  away.
+- If the chain's folder is on another drive that you mounted inside `output`, Clear
+  latents can't put the clips away and tells you so. Delete the files by hand there.
+- Going back to an older version: it does not know the cleared clips. They stay in
+  `output` in folders named `.h3-cleared-...`, show up in lists of videos and chains, and
+  are never cleaned up. Restore them first, or delete those folders by hand.
+
 ## 1.16.0 - 2027-01-02
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,

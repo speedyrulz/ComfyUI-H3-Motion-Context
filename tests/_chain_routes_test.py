@@ -1,5 +1,5 @@
-"""The Chain node's routes (nodes.py): the slot check, and Clear latents,
-which deletes files.
+"""The Chain node's routes (nodes.py): the slot check, Clear latents and
+Restore.
 
 The handlers are the real ones behind a real aiohttp server on this PC.
 ComfyUI's queue and torch are stand-ins. No ComfyUI, no torch.
@@ -63,7 +63,7 @@ KEPT = ["hero_take.safetensors", "notes_00001.txt", "clip_00001.mp4",
         "sub/clip_00001.safetensors"]
 
 
-async def routes(c, out, queue, server):
+async def routes(c, out, queue, server, view):
     async def post(route, body, **kw):
         r = await c.post(URL + route, json=body, headers=dict(
             {"Sec-Fetch-Site": "same-origin"}, **kw))
@@ -121,7 +121,8 @@ async def routes(c, out, queue, server):
             ("another site", {"Sec-Fetch-Site": "cross-site"}),
             ("another site, older browser", {"Sec-Fetch-Site": "", "Origin": "https://evil.example"}),
             ("no sender named", {"Sec-Fetch-Site": ""})):
-        for route in ("clear_latents", "clear_target", "slot_exists"):
+        for route in ("clear_latents", "clear_target", "slot_exists",
+                      "restore_latents", "restore_target"):
             got = await post(route, right, **headers)
             check("%s, %s: blocked" % (route, name), got[0] == 403, got)
 
@@ -139,7 +140,7 @@ async def routes(c, out, queue, server):
     # the real thing
     queue.locked.clear()
     got = await post("clear_latents", right)
-    check("the right name clears the numbered clips", got == (200, {"removed": len(SLOTS)}), got)
+    check("the right name clears the numbered clips, the half written one not counted", got == (200, {"removed": len(SLOTS) - 1}), got)
     check("the queue is held while they go", queue.locked == [True], queue.locked)
     left = set(everything) - set(files(os.path.dirname(out)))
     check("only those, in that folder", left == {"output/my film/" + s for s in SLOTS}, left)
@@ -147,6 +148,50 @@ async def routes(c, out, queue, server):
     check("cleared again: nothing left to clear", got == (200, {"removed": 0}), got)
     got = await post("slot_exists", ask())
     check("and clip 1 is to be made again", got == (200, {"exists": False}), got)
+
+    # and back
+    got = await post("restore_target", ask("other"))
+    check("nothing cleared there: nothing to restore", got == (200, {"target": "other", "last": None}), got)
+    got = await post("restore_target", ask())
+    last = got[1]["last"]
+    check("what would come back", got[0] == 200 and got[1]["target"] == "my film"
+          and last["clips"] == len(SLOTS) - 1 and last["bytes"] == len(SLOTS) - 1, got)
+    cleared = files(os.path.dirname(out))
+    for name, body in (("not confirmed", ask()), ("another folder confirmed", ask(confirm="other")),
+                       ("another clear", ask(confirm="my film", id="00000000")),
+                       ("outside output", ask("../private", confirm="../private"))):
+        got = await post("restore_latents", body)
+        check("Restore, %s: refused" % name, got[0] == 400, got)
+    right["id"] = last["id"]
+    queue.tasks = 1
+    got = await post("restore_latents", right)
+    check("Restore while rendering: wait", got[0] == 409 and "idle" in got[1]["error"], got)
+    queue.tasks = 0
+    held, go = threading.Event(), threading.Event()
+
+    def nexus():
+        with view._LOCK:
+            held.set()
+            go.wait(20)
+    busy = threading.Thread(target=nexus)
+    busy.start()
+    held.wait(20)
+    got = await post("restore_latents", right)
+    go.set()
+    busy.join()
+    check("Nexus at work on its files: not waited for with the queue held",
+          got[0] == 409 and "Nexus" in got[1]["error"], got)
+    check("none of these moved a file", files(os.path.dirname(out)) == cleared)
+    queue.locked.clear()
+    got = await post("restore_latents", right)
+    check("Restore brings them back and says the last clip",
+          got == (200, {"folder": "my film", "beside": False, "clips": 4, "slots": 4, "last": 3}), got)
+    check("with the queue held too", queue.locked == [True], queue.locked)
+    for t in threading.enumerate():     # the emptied folder goes in the background
+        if t.name == "h3-cleared":
+            t.join(20)
+    gone = set(everything) ^ set(files(os.path.dirname(out)))
+    check("every clip but the half written one is there", gone == {"output/my film/clip_00005.safetensors.tmp"}, gone)
 
 
 def main(d):
@@ -172,6 +217,7 @@ def main(d):
     stub("routes_pkg")
     sys.modules["routes_pkg"].__path__ = [HERE]
     stub("routes_pkg.layout_contract", ensure=None, is_checked=None)
+    import routes_pkg.nexus_view as view
     import routes_pkg.nodes as nodes
 
     async def run():
@@ -179,7 +225,7 @@ def main(d):
         app = web.Application()
         app.add_routes(instance.routes)
         async with TestClient(TestServer(app)) as c:
-            await routes(c, out, queue, instance)
+            await routes(c, out, queue, instance, view)
     asyncio.run(run())
 
 

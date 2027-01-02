@@ -635,7 +635,7 @@ def main():
                 raise AssertionError("Clear accepted a non-folder target: %r" % invalid)
         from unittest.mock import patch
         for operation, call in (("listdir", nodes._clip_slot_exists),
-                                ("remove", nodes._clear_clip_slots)):
+                                ("replace", nodes._clear_clip_slots)):
             with patch.object(os, operation, side_effect=PermissionError("locked")):
                 try:
                     call(td)
@@ -643,6 +643,7 @@ def main():
                     pass
                 else:
                     raise AssertionError("Chain ignored failed " + operation)
+        assert nodes._clip_slot_exists(td, 1) and nodes._clip_slot_exists(td, 2)
         # Save's answer for ComfyUI's cache: the same until slots are gone,
         # so only then does an unchanged graph write its file again
         def saved_as(prefix=os.path.relpath(td, outdir) + "/clip"):

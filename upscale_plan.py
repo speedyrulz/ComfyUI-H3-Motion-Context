@@ -140,6 +140,7 @@ def _kind_from_names(folder, files, dirs):
 
 # "_worker" holds the shots made here for another ComfyUI (mv_worker.py)
 SKIP_DIRS = ("frames", "_worker")
+CLEARED = ".h3-cleared-"        # clips put away by Clear latents (chain_bin.py)
 LIST_DEPTH = 4
 
 
@@ -162,7 +163,8 @@ def list_chains(output_dir, depth=LIST_DEPTH):
                 out.append({"path": rel.replace(os.sep, "/"), "kind": kind,
                             "clips": n})
         dirs[:] = sorted(d for d in dirs
-                         if d not in SKIP_DIRS and not CLIP_DIR.match(d))
+                         if d not in SKIP_DIRS and not CLIP_DIR.match(d)
+                         and not d.startswith(CLEARED))
         if level >= depth:
             dirs[:] = []
     return sorted(out, key=lambda c: c["path"].lower())
