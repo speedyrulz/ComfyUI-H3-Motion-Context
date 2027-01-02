@@ -40,6 +40,13 @@ def sound(seed, seconds=20):
     return 0.2 * np.convolve(noise, np.ones(8) / 8, "same")
 
 
+def rumble(seed):
+    """Low sound like an engine or wind, where any 20 ms looks like most."""
+    wave = np.cumsum(np.random.default_rng(seed).standard_normal(SR * 20))
+    wave -= np.convolve(wave, np.ones(1600) / 1600, "same")
+    return 0.2 * wave / wave.std()
+
+
 SONG, OTHER = sound(0), sound(1)
 SOUNDS = [SONG, OTHER]      # what a clip's latent can stand for
 
@@ -371,6 +378,9 @@ def limit_checks(P):
         got = P.verdict(*args)
         check("verdict of %s is %s" % (args, want),
               got[0] == want and got[1].endswith("."), got)
+    check("a caller can ask for a closer match",
+          P.verdict(.84, None, 0, 0, same=P.END_SAME)[0] == "Check"
+          and P.verdict(.85, None, 0, 0, same=P.END_SAME)[0] == "Good")
     check("the worst reason comes first",
           P.verdict(.5, None, .9, .5)[1].startswith("The background"))
 
@@ -411,6 +421,19 @@ def nexus_checks(P, V, temp):
           older_take(got)
           and got["rows"][1]["why"] == "Clip 3 was probably made from a "
           "different take of clip 2. Make clip 3 again.", got["rows"])
+    low = rumble(0)
+    SOUNDS.extend([low, np.concatenate([low[:cut], rumble(1)[cut:]])])
+    film(V, "rumble", 4, c1={"which": 3}, c2={"which": 4}, c3={"which": 3},
+         c4={"which": 3})
+    got = V.check_joins("rumble")
+    rows = got["rows"]
+    check("Nexus: low sound that carries on matches all the way",
+          [verdicts(got)[i] for i in (0, 2)] == ["Good"] * 2
+          and min(rows[0]["match"], rows[2]["match"]) > .98, rows)
+    check("Nexus: low sound of another take is not Good though it is alike",
+          .6 < rows[1]["match"] < .85 and verdicts(got)[1] == "Check"
+          and "may have been made from a different take of clip 2"
+          in rows[1]["why"], rows[1])
     film(V, "apart", 2, c2={"which": 1})
     got = V.check_joins("apart")
     check("Nexus: a clip of another sound is Bad",
@@ -464,12 +487,34 @@ def nexus_checks(P, V, temp):
               "be checked.", "not a continued join",
               "Clip 6 could not be read."]
           and got["rows"][2]["volume"] is not None, got["rows"])
-    film(V, "quiet", 4, c3={"which": -1})
-    got = V.check_joins("quiet")
-    check("Nexus: a silent clip is not measured",
-          verdicts(got) == ["Good", "Not measured", "Not measured"]
-          and got["rows"][1]["why"] == "Clip 3 is silent at the cut.",
-          got["rows"])
+    # clip 3 carries on through what it holds, then goes dead
+    after = int(round(2 * (FRAMES - 39) / FPS * SR)) + int(22 / FPS * SR)
+    SOUNDS.append(np.concatenate([SONG[:after], 0 * SONG[after:]]))
+    film(V, "drop_out", 3, c3={"which": 5})
+    got = V.check_joins("drop_out")
+    check("Nexus: sound that drops out at the cut is Bad and named",
+          verdicts(got) == ["Good", "Bad"] and got["rows"][1]["match"] > .9
+          and got["rows"][1]["background"] > .9 and got["rows"][1]["why"]
+          .startswith("Clip 3 goes silent at the cut."), got["rows"])
+    film(V, "dead", 5, c3={"which": -1}, c4={"which": -1})
+    os.remove(V.join_path(V.clip_video("dead", 5)))
+    got = V.check_joins("dead")
+    check("Nexus: silence on both sides is not measured, on one it is",
+          verdicts(got) == ["Good", "Bad", "Not measured", "Bad"]
+          and got["rows"][2]["why"]
+          == "It is silent on both sides of the cut."
+          and got["rows"][3]["match"] is None and got["rows"][3]["why"]
+          .startswith("Clip 4 is silent just before the cut."), got["rows"])
+    film(V, "first", 3, c1={"drop": 0})
+    got = V.check_joins("first")
+    check("Nexus: clip 1's Geiru drop counts",
+          verdicts(got) == ["Bad", "Good"]
+          and "off for clip 1" in got["warnings"][0], got)
+    with patch.object(P, "end_match", lambda *args: 1.0):
+        got = V.check_joins("first")
+    check("Nexus: nor is it Good when the short match is, by chance",
+          verdicts(got) == ["Check", "Good"] and "so they don't meet"
+          in got["rows"][0]["why"], got["rows"])
     film(V, "gap", 5)
     os.remove(os.path.join(V.output_dir(), "Nexus", "gap",
                            "clip_00003.safetensors"))
@@ -575,13 +620,36 @@ def node_checks(P, V):
     check("the node: mixed clips are warned about above the table",
           text.index("(22, 39)") < text.index("verdict")
           and "off for clip 3" in text
-          and all("  Good  " in r for r in got), text)
+          and ["  Check  " in r and "they don't meet" in r for r in got]
+          == [False, True, True], text)
+    text, got = rows("Nexus/first")
+    check("the node: clip 1's Geiru drop counts",
+          "off for clip 1" in text and "  Check  " in got[0]
+          and "Clip 2 was made with Geiru drop on and clip 1 with it off"
+          in got[0] and "  Good  " in got[1], text)
+    film(V, "stale", 4, c3={"labels": False}, c4={"held": 39})
+    text, got = rows("Nexus/stale")
+    check("the node: a clip that doesn't say what it holds costs its own "
+          "join only", "Not measured" in got[1] and "Clip 3 does not record"
+          in got[1] and "  Good  " in got[0] and "  Good  " in got[2], text)
+    with open(os.path.join(V.output_dir(), "Nexus", "stale",
+                           "clip_00003.safetensors"), "wb") as f:
+        f.write(b"damaged")
+    text, got = rows("Nexus/stale")
+    check("the node: nor is the next clip blamed for a damaged one",
+          all("Not measured" in r and "Clip 3 could not be read." in r
+              for r in got[1:]), text)
     text, got = rows("Nexus/old")
     check("the node: no labels, so the chain's held length and no drop",
           "  22  " in got[1] and "not recorded" in got[1], text)
-    text, got = rows("Nexus/quiet")
-    check("the node: a silent clip is not measured",
-          "Clip 3 is silent" in got[1] and "  Good  " in got[0], text)
+    text, got = rows("Nexus/drop_out")
+    check("the node: sound that drops out at the cut is Bad and named",
+          "  Good  " in got[0] and "  Bad  " in got[1]
+          and "Clip 3 goes silent at the cut." in got[1], text)
+    text, got = rows("Nexus/dead")
+    check("the node: silence on both sides is not measured, on one it is",
+          ["  Bad  " in r for r in got] == [False, True, False, True]
+          and "Not measured" in got[2] and "both sides" in got[2], text)
     text, got = rows("Nexus/gap")
     check("the node: a gap is named",
           len(got) == 1 and "Clip 3 is missing" in text, text)

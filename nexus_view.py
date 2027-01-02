@@ -1734,7 +1734,7 @@ def check_joins(chain):
             last = k, _cut_sound(k, videos[k], rate)
             _score_join(row, before, last[1], joins[k], labels, rate)
     return {"chain": name, "clips": len(clips), "rows": rows,
-            "warnings": seam.mixed(labels, every_drop=True),
+            "warnings": seam.mixed(labels),
             "notes": seam.chain_notes(found, len(clips))}
 
 
@@ -1778,11 +1778,11 @@ def _score_join(row, before, this, join, labels, rate):
             row["why"] = got
             return
     head, tail = this[0], before[1]
-    for clip, wave in ((k - 1, tail), (k, head)):
-        if seam.silent(wave):
-            row["why"] = "Clip %d is silent at the cut." % clip
-            return
-    match, why, apart = None, "", seam.other_take(k)
+    hush = seam.silent_sides(k, tail, head)
+    if len(hush) == 2:
+        row["why"] = "It is silent on both sides of the cut."
+        return
+    match, why = None, ""
     if join is None:
         why = ("Clip %d has no saved join sound, so how it carries on can't "
                "be checked." % k)
@@ -1795,16 +1795,15 @@ def _score_join(row, before, this, join, labels, rate):
         else:
             match = seam.end_match(join, tail, rate)
             why = "Clip %d is too short to compare." % (k - 1)
-    drop, was = labels[k][1], labels[k - 1][1]
-    if None not in (drop, was) and drop != was:
-        apart = ("Clip %d was made with Geiru drop %s and clip %d with it "
-                 "%s, so they don't meet. Use the same for both."
-                 % (k, "on" if drop else "off", k - 1,
-                    "on" if was else "off"))
-    # so short a sound can match another by chance to some degree, and the
-    # same one matches far better: a doubtful match says the same as a low one
-    seam.score(row, match, None, seam.level(tail, head, rate), why,
-               apart=apart, partly=apart)
+    apart = partly = seam.drops_apart(k, labels) or seam.other_take(k)
+    # near the limit it may still be the same sound, so don't say probably
+    if apart == seam.other_take(k) and (match or 0) >= seam.CORR_CREDIBLE:
+        partly = ("Clip %d may have been made from a different take of clip "
+                  "%d. Play the join, and make clip %d again if it sounds "
+                  "wrong." % (k, k - 1, k))
+    seam.score(row, match, None, seam.level(tail, head, rate), why, hush,
+               apart=apart, partly=partly, same=seam.END_SAME)
+    seam.mark_drops(row, labels)
 
 
 # ---------------------------------------------------------------------------

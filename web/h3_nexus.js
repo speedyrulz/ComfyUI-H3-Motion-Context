@@ -3220,7 +3220,7 @@ app.registerExtension({
           ${(joins.warnings || []).map((t) => `<span class="nx-warn">${esc(t)}</span>`).join("")}
           ${(joins.notes || []).map((t) => `<span class="nx-note">${esc(t)}</span>`).join("")}
           ${(joins.rows || []).length ? `<table><thead><tr><th>Join</th><th>Verdict</th>
-            <th title="How well the clip's own sound just before the cut matches the end of the clip before it. 1 is the same sound.">Carries on</th>
+            <th title="How well the clip's own sound just before the cut matches the end of the clip before it. 1 is the same sound. Low is a strong sign of another take; high is no proof.">Carries on</th>
             <th title="How much the volume changes at the cut. 0 is not at all.">Volume</th>
             <th title="How much the quiet sound under everything changes at the cut. 0 is not at all.">Background</th>
             <th title="Frames held from the clip before">Held</th><th title="Frames of Geiru drop">Geiru drop</th></tr></thead>

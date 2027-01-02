@@ -2838,7 +2838,7 @@ what to do. It works on chains you already have and renders nothing.
 
 | Column | What it means |
 |---|---|
-| Carries on | How alike the clip's held sound and the end of the clip before it are. 1 is the same sound. Below 0.6 is Check, below 0.3 is Bad. |
+| Carries on | How alike the clip's held sound and the end of the clip before it are. 1 is the same sound. Below 0.6 is Check (below 0.85 in Nexus), below 0.3 is Bad. |
 | Timing (node only) | How late (+) or early (-) the sound carries on. Over 12 ms is Check. |
 | Volume | How much the volume changes at the cut. 0 is not at all. Over 0.40 is Check. |
 | Background | How much the quiet sound under everything changes. 0.25 and over is Check, 0.50 and over is Bad. |
@@ -2850,14 +2850,18 @@ what to do. It works on chains you already have and renders nothing.
   usually read well. The background is then the most useful number.
 - In Nexus a low **Carries on** usually means the clip before it was made again,
   or switched to another take. Nexus compares only the 20 ms before the cut,
-  and so short a piece can look alike by chance: low is a strong sign, high is
-  no proof.
+  and so short a piece can look alike by chance, music and low rumbles most of
+  all: low is a strong sign, high is no proof.
 - Music with a steady beat can show a timing offset that is not there. Trust a
   small one, listen to a large one.
 - Music can also get louder right at a cut on purpose. Play the join before you
   make a clip again.
-- **Not measured** is not bad. The clip is silent there, too short, or misses
-  something the check needs, and the row says which.
+- **Not measured** is not bad. It is silent on both sides of the cut, or a clip
+  is too short or misses something the check needs, and the row says which.
+- When only one side of the cut is silent, the row says which clip it is, and
+  the drop or jump is scored. If the quiet is meant, leave it.
+- The node measures the saved latents, before Trim. When two neighbours were
+  made with different Geiru drop it can't say Good: their videos don't meet.
 - Clips on an audio track have no sound join, and a clip made on its own is not
   a continued join. Both are listed as that.
 

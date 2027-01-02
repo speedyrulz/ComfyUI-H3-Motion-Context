@@ -236,6 +236,9 @@ def level(a, b, sr, span=0):
 GOOD, CHECK, BAD, UNMEASURED = "Good", "Check", "Bad", "Not measured"
 SILENT = 1e-3           # -60 dB: nothing to hear, so nothing to compare
 MATCH_MS = 10.0         # a saved join sits within a third of an audio step
+# end_match reads 20 ms, and music or a low rumble from another take can match
+# so little by chance: up to 0.85 in trials, where the same sound gave 0.99.
+END_SAME = 0.85
 BEAT_NOTE = ("Music with a steady beat can show a timing offset that is not "
              "there. Trust a small offset, listen to a large one.")
 UNREAD = "Clip %d could not be read."
@@ -243,13 +246,16 @@ UNREAD = "Clip %d could not be read."
 
 def verdict(match, lag, volume, background,
             apart="The sound does not carry on from the clip before.",
-            partly="The sound carries on only partly."):
-    """(Good, Check or Bad, why in plain words). lag may be None. apart and
-    partly: what to say of a low match and of a doubtful one."""
+            partly="The sound carries on only partly.", same=CORR_CREDIBLE):
+    """(Good, Check or Bad, why in plain words). match and lag may be None.
+    apart and partly: what to say of a low match and of a doubtful one. same:
+    the match from which it counts as the same sound."""
     found = []
-    if match < MATCH_BAD:
+    if match is None:
+        pass
+    elif match < MATCH_BAD:
         found.append((2, apart))
-    elif match < CORR_CREDIBLE:
+    elif match < same:
         found.append((1, partly))
     if background >= FLOOR_MARGINAL:
         found.append((2, "The background sound jumps at the cut."))
@@ -271,6 +277,15 @@ def silent(wave):
     return _rms(wave) < SILENT
 
 
+def silent_sides(clip, before, after):
+    """A sentence for each side of the cut into `clip` with nothing to hear.
+    Two mean there is nothing to compare; one is a step to score."""
+    return [said % k for said, k, wave in (
+        ("Clip %d is silent just before the cut.", clip - 1, before),
+        ("Clip %d goes silent at the cut.", clip, after))
+        if len(wave) and silent(wave)]
+
+
 def end_match(join, tail, sr):
     """How well a clip's own sound of the moment before its cut matches the
     end of the clip before it, up to MATCH_MS either way: 1 is the same
@@ -279,15 +294,21 @@ def end_match(join, tail, sr):
     n = len(join)
     if n < 2 * search or len(tail) < n + search:
         return None
-    join = join - join.mean()
-    ref = tail[-(n + search):]
-    ref = np.concatenate([ref - ref.mean(), np.zeros(search)])
-    corr = np.correlate(ref, join, mode="valid")
-    energy = np.concatenate(([0.0], np.cumsum(ref ** 2)))
-    ours = np.concatenate(([0.0], np.cumsum(join ** 2)))
+    ref = np.concatenate([tail[-(n + search):], np.zeros(search)])
     # past the clip's end there is nothing to match: count only the overlap
-    shared = np.minimum(n, n + search - np.arange(len(corr)))
-    norm = np.sqrt(ours[shared] * (energy[n:] - energy[:-n]))
+    shared = np.minimum(n, n + search - np.arange(2 * search + 1))
+
+    def sums(x):
+        return np.concatenate(([0.0], np.cumsum(x)))
+    # each overlap by its own mean: a low rumble's drifts within 20 ms, and
+    # one mean for all of it scored the same sound as low as 0.67
+    ours, theirs = sums(join)[shared], sums(ref)
+    theirs = theirs[n:] - theirs[:-n]
+    ours2, theirs2 = sums(join ** 2)[shared], sums(ref ** 2)
+    theirs2 = theirs2[n:] - theirs2[:-n]
+    corr = np.correlate(ref, join, mode="valid") - ours * theirs / shared
+    norm = np.sqrt(np.maximum(ours2 - ours ** 2 / shared, 0)
+                   * np.maximum(theirs2 - theirs ** 2 / shared, 0))
     return float(np.max(corr / np.maximum(norm, 1e-12)))
 
 
@@ -311,9 +332,9 @@ def recorded(found, n):
     return got
 
 
-def mixed(labels, every_drop=False):
-    """What a chain mixes that it should not. every_drop also counts clips
-    that hold nothing, for videos that are already cut by it."""
+def mixed(labels):
+    """What a chain mixes that it should not. Clip 1's Geiru drop counts too:
+    its video is cut by it."""
     from .upscale_plan import _clip_list
     out = []
     held = sorted({h for k, (h, _) in labels.items() if k > 1 and h})
@@ -321,8 +342,7 @@ def mixed(labels, every_drop=False):
         out.append("The clips hold different numbers of frames (%s). Keep it "
                    "the same for every clip of a chain."
                    % ", ".join(map(str, held)))
-    drops = {k: d for k, (h, d) in labels.items()
-             if d is not None and (every_drop or (k > 1 and h))}
+    drops = {k: d for k, (_, d) in labels.items() if d is not None}
     on = [k for k, d in drops.items() if d]
     off = [k for k, d in drops.items() if not d]
     if on and off:
@@ -364,9 +384,33 @@ def other_take(clip):
             "Make clip %d again." % (clip, clip - 1, clip))
 
 
-def score(row, match, lag, step, why="", **said):
+def drops_apart(clip, labels):
+    """Why two neighbours' videos don't meet when their Geiru drop differs."""
+    drop, was = labels[clip][1], labels[clip - 1][1]
+    if None in (drop, was) or drop == was:
+        return None
+    return ("Clip %d was made with Geiru drop %s and clip %d with it %s, so "
+            "they don't meet. Use the same for both."
+            % (clip, "on" if drop else "off", clip - 1,
+               "on" if was else "off"))
+
+
+def mark_drops(row, labels):
+    """A scored join whose videos don't meet can't be Good, even when the
+    whole latents do, or a short match is good by chance."""
+    apart = drops_apart(row["clip"], labels)
+    if not apart or row["verdict"] == UNMEASURED or apart in row["why"]:
+        return
+    if row["verdict"] == GOOD:
+        row.update(verdict=CHECK, why=apart)
+    else:
+        row["why"] += " " + apart
+
+
+def score(row, match, lag, step, why="", hush=(), **said):
     """Fill a row in with what was measured. why: what kept match from being
-    measured. said: verdict's own words for a low match."""
+    measured. hush: silent_sides, when one side is: the step is scored then,
+    whatever the match. said: verdict's own words and limit for a match."""
     got = {"match": match, "lag": lag}
     if step:
         got.update(volume=step["volume"], background=step["background"])
@@ -377,11 +421,13 @@ def score(row, match, lag, step, why="", **said):
     row.update(got)
     if step is None:
         row["why"] = "There is too little sound beside the cut."
-    elif match is None:
+    elif match is None and not hush:
         row["why"] = why
     else:
         row["verdict"], row["why"] = verdict(
             match, lag, row["volume"], row["background"], **said)
+        if row["verdict"] != GOOD:
+            row["why"] = " ".join([*hush, row["why"]])
 
 
 def table(rows):
@@ -736,6 +782,7 @@ class MiniMaxH3ChainSeamProbe:
 
     @staticmethod
     def _rows(found, n, labels, audio_vae, fps):
+        from . import upscale_plan as plan
         rows, before = [], None
         for k in range(2, n + 1):
             row = new_row(k, labels)
@@ -745,14 +792,20 @@ class MiniMaxH3ChainSeamProbe:
                 before = None
                 continue
             if held is None:
-                row["why"] = ("No clip records how many frames it holds. "
-                              "Wire trim_frames into Save Latent's "
-                              "pin_frames.")
+                before = None
+                try:
+                    plan.latent_pin(found[k])
+                    row["why"] = ("Clip %d does not record how many frames "
+                                  "it holds. Wire trim_frames into Save "
+                                  "Latent's pin_frames." % k)
+                except (OSError, ValueError):
+                    row["why"] = UNREAD % k
                 continue
             if before is None:
                 before = _clip_audio(found[k - 1], audio_vae)
             this = _clip_audio(found[k], audio_vae)
             _score_wired(row, before, this, held, drop or 0, fps)
+            mark_drops(row, labels)
             before = this
         return rows
 
@@ -796,14 +849,14 @@ def _score_wired(row, before, this, held, drop, fps):
                           % (clip, held, " and the Geiru drop" if drop
                              and clip < k else ""))
             return
-    for clip, wave in ((k - 1, a[-int(0.5 * sr):]),
-                       (k, b[span:span + int(0.5 * sr)])):
-        if len(wave) and silent(wave):
-            row["why"] = "Clip %d is silent at the cut." % clip
-            return
+    half = int(0.5 * sr)
+    hush = silent_sides(k, a[-half:], b[span:span + half])
+    if len(hush) == 2:
+        row["why"] = "It is silent on both sides of the cut."
+        return
     got = continuation(a, b, sr, span)
     score(row, got and got["match"], got and got["lag"],
-          level(a, b, sr, span), "The held sound is silent.",
+          level(a, b, sr, span), "The held sound is silent.", hush,
           apart=other_take(k))
 
 
