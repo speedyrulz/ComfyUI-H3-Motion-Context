@@ -751,7 +751,8 @@ Keep `clip_index` on Load and Save as a number box, not a wire.
 | **Approve** | Keeps the clip and makes the next one. |
 | **Chain** | Approve on a loop, for as many clips as **segments** says. |
 | **Reset** | Back to clip 1. Deletes nothing. |
-| **Clear latents** | Deletes the chain's saved clips, after you confirm. |
+| **Clear latents** | Clears the chain's saved clips, after you confirm. They are kept for 7 days. |
+| **Restore** | Brings back the clips you cleared last, after you confirm. |
 
 Resolution has to match between clips, since a latent can't be resized; if it
 doesn't, the node refuses and names both resolutions.
@@ -777,10 +778,19 @@ doesn't, the node refuses and names both resolutions.
 - **Reset** sets Load 0 / Save 1. It does not queue and does not delete
   files.
 - **Clear latents** shows the Load folder first. Click **Confirm Clear**
-  within eight seconds to delete numbered chain slots
+  within eight seconds to clear the numbered chain slots
   (`clip_00001.safetensors` and so on) in that folder. The queue must
   be idle. Select a folder under output, not a single file, the output
   root or an input file. Non-slot names and the indices stay put.
+  The cleared clips are put away in the output folder for 7 days.
+- **Restore** says which clips it would bring back. Click **Confirm
+  Restore** within eight seconds. Load and Save are then set to the last
+  clip, so **Approve** goes on from there. Each clear is kept by itself:
+  restore the last one and the one before it is offered next.
+  - If you made new clips in that folder since, nothing is overwritten. The
+    old clips come back beside it, in a folder named `<name>_restored`. The
+    node says which folder to put in Load and Save. Upscales stay with the
+    old folder, so clips in the new one need upscaling again.
 
 </details>
 
@@ -1844,9 +1854,18 @@ The story is kept in `output/Nexus/<chain>/clip_story.json`.
 - With an **audio track** loaded, the film is a music video: the dialogue box
   takes the lyrics, and [mm:ss] times are times in the track. See
   [Timing the lyrics](#timing-the-lyrics).
-- **Clear latents** deletes the chain's clips (latents, low-res videos and
-  takes) and keeps the story, the chain movie and upscales. **Start over**
-  wipes the story and goes back
+- **Clear latents** clears the chain's clips (latents, low-res videos and
+  takes) and keeps the story, the chain movie and upscales. The clips are kept
+  for 7 days, and a line under the buttons says how much space they use.
+  - **Restore** brings back the last clear: every clip with its takes, low-res
+    video and upscales of takes not in use. Finished upscales still count,
+    unless you made that clip again in between: then its upscale is gone.
+  - If the chain has new clips, the old ones come back beside it as
+    `<name>_restored`, and need upscaling again there. Music Video only looks
+    at its own shots, so there such a copy is not used.
+  - **Delete now** deletes the clear the line shows, for good. Every clear is
+    kept by itself, and the one before it is offered next.
+- **Start over** wipes the story and goes back
   to clip 1. The old film's clips stay in the folder until you clear
   them, but the new story doesn't carry on from them.
 - **Clear upscales** deletes every clip's upscale in the chain's upscale
@@ -2760,7 +2779,8 @@ python tests/_frame_smooth_test.py   # 48 fps: frames stitched around ComfyUI's 
 python tests/_frame_rate_node_test.py # chain upscale at 48 fps end to end with fakes
 python tests/_separate_test.py       # 1x, clips made on their own, copies saved to output/video
 python tests/_csrf_test.py           # the panel's requests pass over https and proxies, other sites refused
-python tests/_chain_routes_test.py   # the Chain node: its slot check and Clear latents, over HTTP
+python tests/_chain_routes_test.py   # the Chain node: its slot check, Clear latents and Restore, over HTTP
+python tests/_chain_bin_test.py      # Clear latents and Restore: nothing lost, nothing overwritten, also after a power cut
 python tests/_story_routes_test.py   # Story: the routes its panel calls
 python tests/_safety_test.py         # what a browser or a shared workflow must not be able to do
 python tests/_work_dirs_test.py      # working folders get normal permissions and are cleaned up
@@ -3019,6 +3039,7 @@ What each file in the pack does.
 | `video_out.py` | Writes clip and movie videos (H.264, H.265, ProRes) at 24 or 48 fps, on the GPU when it can with a CPU fallback, joins clips into the movie by copying their video, and makes the player's browser copies and dragged frames. No torch. |
 | `safe_paths.py` | Keeps paths and media from a browser or workflow in bounds, and this computer's folders out of messages. |
 | `work_dirs.py` | Working folders with the output folder's normal permissions, so finished clips aren't locked to one user. |
+| `chain_bin.py` | Clear latents: puts the clips away for 7 days, and Restore brings them back. No torch. |
 | `nexus_files.py`, `web/h3_file_menu.js` | The panels' own menu for picking files from the input and output folders. |
 | `thumbs.py` | Small copies of the reference pictures and videos, for the panels to show. |
 | `clip_record.py` | What each clip carries for Chain Upscale: its conditioning, stored as tensors plus JSON, and its LoRAs, read from the workflow. Also swaps the wired model's LoRAs for the clip's, on a copy. |
@@ -3085,6 +3106,7 @@ What each file in the pack does.
 | `tests/*.mjs` | The panels and the Chain node's buttons, with Node. |
 | `tests/_*_routes_test.py` | The routes the panels call, the ones that delete included. |
 | `tests/_files_test.py`, `tests/_thumbs_test.py` | The panels' file menu, and the small copies they show. |
+| `tests/_chain_bin_test.py` | Clear latents and Restore: nothing lost or overwritten, also after an error or a power cut halfway. |
 | `tests/_safety_test.py` | What a browser or a shared workflow must not be able to do. |
 | `tests/_work_dirs_test.py` | Working folders: normal permissions, and cleaned up. |
 | `tests/_live_preview_test.py` | The live preview in Nexus. |
