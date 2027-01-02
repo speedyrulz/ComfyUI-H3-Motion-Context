@@ -268,6 +268,7 @@ function disarm() {
   armed = null;
   clearTimeout(timer);
   ctrl._h3mc.clearBtn.textContent = "Clear latents";
+  ctrl._h3mc.restoreBtn.textContent = "Restore";
   paint(ctrl);
 }
 
@@ -425,25 +426,72 @@ for (const type of ["status", "reconnected"]) {
   });
 }
 
-async function clearSlots(run, confirmation) {
+const clips = (n) => `${n} clip${n === 1 ? "" : "s"}`;
+
+// what: the button pressed. Only a second press of the same one confirms.
+function confirmed(run, what, c) {
+  return c?.what === what && c.ctrl === run.ctrl && c.load === run.load && c.save === run.save
+    && c.path === run.path && Date.now() < c.expires;
+}
+
+function arm(run, what, target, more) {
   const { ctrl, load, save } = run;
+  armed = { what, ctrl, load, save, path: run.path, target, ...more, expires: Date.now() + 8000,
+    timer: setTimeout(disarm, 8000) };
+}
+
+async function clearSlots(run, confirmation) {
+  const { ctrl } = run;
   const body = loadTarget(run);
-  if (confirmation?.ctrl === ctrl && confirmation.load === load && confirmation.save === save
-      && confirmation.path === run.path && Date.now() < confirmation.expires) {
+  if (confirmed(run, "clear", confirmation)) {
     const { removed } = await post("clear_latents", { ...body, confirm: confirmation.target });
     if (!Number.isSafeInteger(removed) || removed < 0) throw Error("Invalid Clear response.");
-    finish(run, removed ? `Removed ${removed} numbered slot${removed === 1 ? "" : "s"}.`
-      : "No numbered chain slots to remove.");
+    finish(run, removed ? `Cleared ${clips(removed)}. Restore brings them back for 7 days.`
+      : "No numbered clips to clear.");
     return;
   }
   const { target } = await post("clear_target", body);
   checkPair(run);
   loadTarget(run);
   if (typeof target !== "string" || !target) throw Error("Invalid Load folder.");
-  armed = { ctrl, load, save, path: run.path, target, expires: Date.now() + 8000,
-    timer: setTimeout(disarm, 8000) };
+  arm(run, "clear", target);
   ctrl._h3mc.clearBtn.textContent = "Confirm Clear";
-  finish(run, `Delete numbered slots in output/${target}?`);
+  finish(run, `Clear the numbered clips in output/${target}? Restore brings them back for 7 days.`);
+}
+
+async function restoreSlots(run, confirmation) {
+  const { ctrl } = run;
+  const body = loadTarget(run);
+  if (confirmed(run, "restore", confirmation)) {
+    const got = await post("restore_latents", { ...body, confirm: confirmation.target, id: confirmation.id });
+    if (typeof got.folder !== "string" || !Number.isSafeInteger(got.last)) throw Error("Invalid Restore response.");
+    if (got.beside) {
+      finish(run, `Restored ${clips(got.clips)} to output/${got.folder}, because this folder has new clips. `
+        + "Put that folder in Load and Save to go on from them. They need upscaling again there.");
+      return;
+    }
+    // At Load 0 / Save 1 the next Re-roll would save over restored clip 1.
+    let where = "";
+    if (got.last > 0) {
+      const a = got.last - 1, b = got.last;
+      checkPair(run);
+      if (canSetSlots(run)) setSlots(run, a, b);
+      where = canSetSlots(run) ? ` Load ${a} / Save ${b}.` : ` Set Load to ${a} and Save to ${b}.`;
+    }
+    finish(run, `Restored ${clips(got.clips)}.${where} Approve makes the next one.`);
+    return;
+  }
+  const { target, last } = await post("restore_target", body);
+  checkPair(run);
+  loadTarget(run);
+  if (typeof target !== "string" || !target) throw Error("Invalid Load folder.");
+  if (!last) return finish(run, `Nothing was cleared from output/${target} in the last 7 days.`);
+  arm(run, "restore", target, { id: last.id });
+  ctrl._h3mc.restoreBtn.textContent = "Confirm Restore";
+  const day = new Date(last.when * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const music = target.replace(/\\/g, "/").startsWith("Nexus/MusicVideo/")
+    ? " If a shot was made again since, they come back beside it, where Music Video doesn't look." : "";
+  finish(run, `Restore ${clips(last.clips)} cleared from output/${target} on ${day}?${music}`);
 }
 
 async function action(ctrl, mode) {
@@ -470,6 +518,7 @@ async function action(ctrl, mode) {
     checkPair(run);
     paint(ctrl);
     if (mode === "clear") return await clearSlots(run, confirmation);
+    if (mode === "restore") return await restoreSlots(run, confirmation);
     if (mode === "reset") {
       setSlots(run, 0, 1);
       return finish(run);
@@ -483,7 +532,7 @@ async function action(ctrl, mode) {
     }
     await queueOnce(run, advance);
   } catch (e) {
-    finish(run, `${mode === "clear" ? "Clear" : "Chain"} failed: ${e.message || e}`);
+    finish(run, `${{ clear: "Clear", restore: "Restore" }[mode] || "Chain"} failed: ${e.message || e}`);
   }
 }
 
@@ -523,18 +572,22 @@ app.registerExtension({
       resetBtn.title = "Go back to the first clip. Nothing is deleted or run.";
       const clearBtn = document.createElement("button");
       clearBtn.textContent = "Clear latents";
-      clearBtn.title = "Click twice to delete numbered saves in the displayed Load folder.";
+      clearBtn.title = "Click twice to clear the numbered saves in the displayed Load folder. They are kept for 7 days.";
+      const restoreBtn = document.createElement("button");
+      restoreBtn.textContent = "Restore";
+      restoreBtn.title = "Click twice to bring back the clips you cleared last. Nothing is overwritten.";
       row.append(approve, reroll);
       row2.append(chainBtn, resetBtn);
-      row3.append(clearBtn);
+      row3.append(clearBtn, restoreBtn);
       const meta = document.createElement("div");
       meta.className = "h3mc-chain-meta";
       root.append(row, row2, row3, meta);
       swallow(root);
       this.addDOMWidget("h3mc_chain", "CHAIN", root, { serialize: false });
-      this._h3mc = { meta, chainBtn, clearBtn };
+      this._h3mc = { meta, chainBtn, clearBtn, restoreBtn };
       for (const [button, mode] of [[approve, "approve"], [reroll, "reroll"],
-        [chainBtn, "chain"], [resetBtn, "reset"], [clearBtn, "clear"]]) {
+        [chainBtn, "chain"], [resetBtn, "reset"], [clearBtn, "clear"],
+        [restoreBtn, "restore"]]) {
         button.onclick = (e) => {
           e.stopPropagation();
           return action(this, mode);

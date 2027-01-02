@@ -22,6 +22,7 @@ const save = { id: 2, comfyClass: "MiniMaxH3MotionContextSaveLatent", widgets: [
 graph._nodes.push(load, save);
 const calls = [], renders = [];
 let lookup = () => ({ exists: false }), clear = () => ({ removed: 2 });
+let last = null, restore = () => ({ folder: "two", beside: false, clips: 3, slots: 3, last: 3 });
 let waiting = [], ended = {}, online = true;
 api.fetchApi = async (route, { body }) => {
   if (route === "/queue" || route.startsWith("/history/")) {
@@ -31,7 +32,9 @@ api.fetchApi = async (route, { body }) => {
   const data = JSON.parse(body);
   calls.push({ route, data });
   const result = await (route.endsWith("slot_exists") ? lookup()
-    : route.endsWith("clear_target") ? { target: data.latent_path } : clear());
+    : route.endsWith("clear_target") ? { target: data.latent_path }
+    : route.endsWith("restore_target") ? { target: data.latent_path, last }
+    : route.endsWith("restore_latents") ? restore() : clear());
   return { ok: !result.error, json: async () => result };
 };
 let early = false, seed = 0;
@@ -71,7 +74,7 @@ class Controller {
   addDOMWidget(_, __, root) {
     const [one, two, three, meta] = root.children;
     this.meta = meta;
-    [this.approve, this.reroll, this.chain, this.reset, this.clear] =
+    [this.approve, this.reroll, this.chain, this.reset, this.clear, this.restore] =
       [...one.children, ...two.children, ...three.children].map((el) =>
         () => el.onclick({ stopPropagation() {} }));
   }
@@ -218,7 +221,7 @@ assert.match(two.meta.textContent, /output\/two/);
 await two.clear();
 assert.ok(calls.at(-1).route.endsWith("clear_latents"));
 assert.deepEqual(calls.at(-1).data, { folder: "output", latent_path: "two", confirm: "two" });
-assert.match(two.meta.textContent, /Removed 2/);
+assert.match(two.meta.textContent, /Cleared 2 clips.*7 days/);
 clear = () => ({ error: "queue busy" });
 await two.clear();
 await two.clear();
@@ -231,6 +234,52 @@ await one.clear();
 assert.ok(calls.slice(-2).every(({ route }) => route.endsWith("clear_target")));
 await one.reset();
 assert.deepEqual([a.value, b.value], [0, 1]);
+
+// Restore: asks first, and never confirms a Clear or the other way round
+const routes = () => calls.map(({ route }) => route.split("/").pop());
+calls.length = 0;
+await two.restore();
+assert.match(two.meta.textContent, /Nothing was cleared/);
+last = { id: "0a1b2c3d", clips: 3, when: 1_700_000_000 };
+await two.restore();
+assert.match(two.meta.textContent, /Restore 3 clips cleared from output\/two on .+\?$/);
+await two.clear();
+assert.match(two.meta.textContent, /Clear the numbered clips/);
+await two.restore();
+assert.deepEqual(routes(), ["restore_target", "restore_target", "clear_target", "restore_target"]);
+await two.reroll();                       // another button: asked again
+emit(`job-${renders.length}`);
+calls.length = 0;
+await two.restore();
+await two.restore();
+assert.deepEqual(routes(), ["restore_target", "restore_latents"]);
+assert.deepEqual(calls.at(-1).data, { folder: "output", latent_path: "two", confirm: "two", id: "0a1b2c3d" });
+// a Re-roll makes the last clip again, not clip 1 over the restored one
+assert.deepEqual([a.value, b.value], [2, 3]);
+assert.match(two.meta.textContent, /Restored 3 clips\. Load 2 \/ Save 3/);
+// new clips there: beside them, and the slots stay
+restore = () => ({ folder: "two_restored", beside: true, clips: 1, slots: 1, last: 1 });
+await two.restore();
+await two.restore();
+assert.deepEqual([a.value, b.value], [2, 3]);
+assert.match(two.meta.textContent, /Restored 1 clip to output\/two_restored.*in Load and Save.*upscaling again/);
+// a slot that is wired can't be set: said instead
+restore = () => ({ folder: "two", beside: false, clips: 1, slots: 1, last: 1 });
+save.inputs = [{ name: "clip_index", link: 9 }];
+await two.restore();
+await two.restore();
+assert.match(two.meta.textContent, /Set Load to 0 and Save to 1/);
+save.inputs = [];
+restore = () => ({ error: "gone" });
+await two.restore();
+await two.restore();
+assert.match(two.meta.textContent, /Restore failed: gone/);
+last.clips = 1;
+path.value = "Nexus/MusicVideo/song";
+await two.restore();
+assert.match(two.meta.textContent, /Music Video doesn't look/);
+path.value = "two";
+await two.reset();
 
 // segments plugged in: Chain counts the number on the node it comes from,
 // not the box underneath the link (GitHub: a linked 2 over a box of 0 ran
