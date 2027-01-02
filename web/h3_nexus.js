@@ -3256,7 +3256,7 @@ app.registerExtension({
           ? " This is a Music Video chain with new clips: the old ones would come back beside it, where Music Video doesn't look." : "";
         return `<div class="nx-row" data-clearedrow>
           <span class="nx-note" style="flex:1 1 calc(var(--fs) * 14)">${esc(`${c.clips} cleared clip${c.clips === 1 ? "" : "s"}${size(c.bytes)}, kept until ${fmtDay(c.until * 1000)}.${old ? ` ${old} older clear${old === 1 ? " is" : "s are"} kept too${size(c.older.bytes)}.` : ""}${beside}`)}</span>
-          <button class="nx-btn sm" data-cb="restore" title="Bring back the clips you cleared last: latents, takes and low-res videos. If this chain has new clips, they come back beside it as another chain. Nothing is overwritten."${busy() ? " disabled" : ""}>Restore</button>
+          <button class="nx-btn sm" data-cb="restore" title="Bring back the clips you cleared last: latents, takes and low-res videos. If this chain has new clips, they come back beside it as another chain. Nothing is overwritten. If you made a clip again in between, its upscale is gone, and the joined clips after it need upscaling again too."${busy() ? " disabled" : ""}>Restore</button>
           <button class="nx-btn sm${chain.sureDel === c.id ? " danger" : ""}" data-cb="forget" title="Delete these cleared clips for good, to free the space.${old ? " Older clears stay, and are offered next." : ""}"${busy() ? " disabled" : ""}>${chain.sureDel === c.id ? "Sure? Delete" : "Delete now"}</button></div>`;
       };
       // Check joins: reads files only, so it may run while something renders

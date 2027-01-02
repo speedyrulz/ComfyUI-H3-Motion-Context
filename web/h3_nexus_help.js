@@ -124,6 +124,7 @@ export const HELP = [
         ["**Clear upscales**", "Deletes the upscaled clips. The finished upscaled movie stays."],
       ] },
       "Every clear is kept by itself. Once you restore or delete the last one, the one before it shows up in the line.",
+      "Your upscales still count after a Restore, as long as you didn't make any of those clips again in between. If you did, that clip's upscale is gone, and the clips after it need upscaling again too. Only clips upscaled with Joins set to separate don't depend on each other.",
       "If you've made new clips since, Restore doesn't touch them. The old ones come back as a second chain, named like yours with `_restored` at the end. You'll have to upscale the clips again there. Music Video doesn't use that copy, since it only looks at its own shots.",
       { h: "How much carries over" },
       { list: [

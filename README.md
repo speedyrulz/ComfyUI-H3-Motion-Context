@@ -791,6 +791,9 @@ doesn't, the node refuses and names both resolutions.
     old clips come back beside it, in a folder named `<name>_restored`. The
     node says which folder to put in Load and Save. Upscales stay with the
     old folder, so clips in the new one need upscaling again.
+- **Clear latents** and **Restore** only work when the chain's folder is on
+  the same drive as the output folder. If you mounted another drive inside
+  it, delete the clips by hand.
 
 </details>
 
@@ -1859,7 +1862,9 @@ The story is kept in `output/Nexus/<chain>/clip_story.json`.
   for 7 days, and a line under the buttons says how much space they use.
   - **Restore** brings back the last clear: every clip with its takes, low-res
     video and upscales of takes not in use. Finished upscales still count,
-    unless you made that clip again in between: then its upscale is gone.
+    unless you made a clip again in between, even as a test. Then that clip's
+    upscale is gone, and the clips after it need upscaling again too. With
+    **Joins** set to separate it is only that clip.
   - If the chain has new clips, the old ones come back beside it as
     `<name>_restored`, and need upscaling again there. Music Video only looks
     at its own shots, so there such a copy is not used.
