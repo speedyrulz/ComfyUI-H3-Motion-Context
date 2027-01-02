@@ -231,6 +231,17 @@ def main():
     P.set_away(pid, "0", None, "j1")
     P.set_away(pid, "2", None, "j1")
     check("then it is gone", list(P.load_progress(pid)["away"]) == ["1"])
+    same = {"shot": b, "kind": "render", "key": "k"}
+    P.set_away(pid, "2", dict(same, job="j3"))
+    P.set_away(pid, "3", dict(same, job="j4", kind="upscale"))
+    P.set_away(pid, "4", dict(same, job="j5", key=None))
+    before = {k: n.get("key") for k, n in P.load_progress(pid)[
+        "away"].items()}
+    P.set_away(pid, "0", dict(same, job="j6"))
+    now = {k: n.get("key") for k, n in P.load_progress(pid)["away"].items()}
+    check("the worker that was given a shot last is the one that has it",
+          before == {"1": None, "2": "k", "3": "k", "4": None}
+          and now == dict(before, **{"2": None, "0": "k"}), (before, now))
     path = os.path.join(P.project_dir(pid), P.PROGRESS_FILE)
     with open(path) as f:
         raw = json.load(f)

@@ -372,8 +372,9 @@ class Client:
 
     def cancel(self, jid, prompt_id, tries=2):
         """Takes the job back, waiting or running. Never touches another
-        prompt. The worker clears up by itself. -> whether it took all of it
-        in; else the shot may still be made there."""
+        prompt. The worker clears up by itself, but not when it refused: then
+        it goes on, and a later job can use what it makes. -> whether it took
+        all of it in; else the shot may still be made there."""
         refused = []
 
         def ask(path, data=None):
@@ -392,7 +393,8 @@ class Client:
             if any(isinstance(i, list) and prompt_id in i[1:2]
                    for i in running):
                 ask("/interrupt", {"prompt_id": prompt_id})
-            ask(ROUTE + "forget", {"id": jid})
+            if not refused:
+                ask(ROUTE + "forget", {"id": jid})
         except (NoAnswer, AttributeError):
             return False
         return not refused
@@ -747,6 +749,7 @@ class _Gpu:
         self.id = None          # Distributed's, for a worker
         self.note = None        # NOTE: the shot of ours it may still have
         self.held = None        # the _Shot kept for it, as it has that one
+        self.told = None        # (job, when) it was told to stop that one
         self.ready = kind == "master"   # a worker says so itself first
         self.busy = False
         self.ask_at = 0.0       # not before this time
@@ -1122,8 +1125,11 @@ class Farm:
         if shot is None or note["kind"] != self.job.kind:
             return None
         run = [s for s in self.shots if s.row["chain"] == shot.row["chain"]]
+        # upscales that are current still wait when a job begins, see _next
         if not note.get("key") or shot.state != "waiting" or shot.failed \
-                or any(s.state != "done" for s in run[:run.index(shot)]) \
+                or any(s.state != "done" and (
+                    s.state != "waiting" or self._where(s) != DONE)
+                       for s in run[:run.index(shot)]) \
                 or any(g.held is shot for g in self.workers) \
                 or (shot.where or self._where(shot)) != ANY:
             return False
@@ -1409,7 +1415,7 @@ class Farm:
         if not why:
             with self.lock:
                 had = self._claim(gpu)
-            state = self._old_state(gpu) if had else None
+            state = self._old_state(gpu, gpu.note["job"]) if had else None
             if had is False or had and not state:
                 self._stop_old(gpu)
             # One that was out comes back only when it is free, or at work on
@@ -1453,11 +1459,11 @@ class Farm:
                  self.job.plan_id, gpu.id, note, job)
 
     @staticmethod
-    def _old_state(gpu):
+    def _old_state(gpu, job):
         """How the worker is doing with the shot in its note, or "" when
         nothing can come of it."""
         try:
-            state = gpu.client.ours("job", id=gpu.note["job"]).get("state")
+            state = gpu.client.ours("job", id=job).get("state")
         except Refused:
             return ""
         return state if state in ("queued", "running", "done") else ""
@@ -1466,6 +1472,8 @@ class Farm:
         """Nobody wants the shot in the worker's note any more. -> whether it
         was told so. Else it is told again later."""
         old, gpu.held = gpu.note, None
+        if not gpu.told or gpu.told[0] != old["job"]:
+            gpu.told = old["job"], time.monotonic()
         heard = gpu.client.cancel(old["job"], old["prompt"])
         if heard:
             self._note(gpu, None, old["job"])
@@ -1487,6 +1495,10 @@ class Farm:
             if gpu.busy:
                 gpu.ask_at = time.monotonic() + AGAIN
                 self.lock.notify_all()  # nobody waits for its model now
+        # The old shot hangs there. Its own work would be waited for.
+        if gpu.busy and gpu.told and time.monotonic() - gpu.told[1] \
+                > QUEUED and self._old_state(gpu, gpu.told[0]):
+            raise Lost(BUSY, BACK)
         return not gpu.busy
 
     def _recall(self, this, tries=2):
@@ -1523,14 +1535,20 @@ class Farm:
                 return
             old, row = gpu.note, this.shot.row
             if old and old["shot"] == row["id"] and old.get("key") == key \
-                    and self._old_state(gpu):
+                    and self._old_state(gpu, old["job"]):
                 log.info("[Music Video] %s: %s has it already.",
                          self.job.label(row), gpu.name)
+                with self.lock:
+                    if self.closed:
+                        raise Stopped()
+                    # again, so that no other worker's note is the newest
+                    self._note(gpu, old)
                 this.prompt, this.job = old["prompt"], old["job"]
             else:
                 if old:
                     this.instead = True
-                    if not self._stop_old(gpu) and self._old_state(gpu):
+                    if not self._stop_old(gpu) \
+                            and self._old_state(gpu, old["job"]):
                         raise Busy()
                 client.send_files(files)
                 self._same_song(gpu, parcel)

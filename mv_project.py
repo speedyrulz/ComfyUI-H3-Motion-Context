@@ -391,9 +391,14 @@ def clear_failed(pid, kind, shot_ids):
 
 def set_away(pid, worker, note, job=None):
     """Notes which shot a worker has (mv_farm.NOTE). None: it has done with
-    that job. A later note stays."""
+    that job. A later note stays. Only the worker that was given a shot last
+    keeps a key for it: one that is off must not stand in its way."""
     def change(progress):
         if note is not None:
+            for other in progress["away"].values():
+                if note.get("key") and isinstance(other, dict) and all(
+                        other.get(k) == note[k] for k in ("shot", "kind")):
+                    other["key"] = None
             progress["away"][worker] = note
         elif (progress["away"].get(worker) or {}).get("job") == job:
             progress["away"].pop(worker, None)

@@ -1402,17 +1402,22 @@ def back_checks(m, a, b):
     bad = []
 
     def answer(path, data=None, timeout=None, **query):
+        asked.append(path.split("/")[-1])
         for end, error in bad:
             if path.endswith(end):
                 raise error
         return {"queue_running": [[1, "p"]]}
-    c.once, got = answer, []
+    c.once, got, asked = answer, [], []
     for bad[:] in ([], [("/interrupt", F.NoAnswer())],
                    [("/interrupt", F.Refused("no"))],
                    [("forget", F.Refused("no"))], [("", F.NoAnswer())]):
         got.append(c.cancel("j", "p"))
     check("a shot counts as taken back only when the worker heard all of it",
           got == [True] + [False] * 4, got)
+    bad[:], asked[:] = [("/interrupt", F.Refused("no"))], []
+    c.cancel("j", "p")
+    check("one it does not stop is not thrown away there", asked
+          == ["queue", "queue", "interrupt"], asked)
 
 
 def crash(m, when, kind="render", **more):
@@ -1526,6 +1531,25 @@ def crash_checks(m, a, b):
         check("a note about a shot that is finished does no harm",
               out["gpus"] == {"GPU A": 1} and away() == {}, (out, away()))
 
+        # A takes back what B was given meanwhile, and had to leave
+        begin(three[:1], "*")
+        note = crash(m, starts("s1"))["0"]
+        real, seen = F.Farm._old_state, []
+
+        def state(gpu, job):
+            m.J.set_away(m.id, "1", dict(note, job="b"))
+            return real(gpu, job)
+        F.Farm._old_state = staticmethod(state)
+        on(m, starts("s1"), lambda e: (seen.append(away()),
+                                       a.set(hold=[])))
+        try:
+            m.job()
+        finally:
+            F.Farm._old_state = staticmethod(real)
+        check("a worker that takes its shot over is the last one again",
+              seen and seen[0]["0"] == note and seen[0]["1"]["key"] is None
+              and begun("prompt 1") == 1, seen)
+
         # something changed after the crash
         for text, change, cuts, shot in (
                 ("another prompt", lambda p: p["shots"][0].update(
@@ -1596,6 +1620,45 @@ def crash_checks(m, a, b):
         check("and keeps it when it did not: the next job uses the result",
               kept == ["0"] and begun("prompt 1") == 1 and m.right("s1")
               and away() == {}, (kept, away()))
+        begin(three[:1], "*")
+        numb.append(False)
+        on(m, starts("s1"), lambda e: base.STOP.__setitem__(0, True))
+        m.job(error=True)
+        base.STOP[0] = False
+        del numb[:]
+        on(m, starts("s1"), lambda e: a.set(hold=[]))
+        out = m.job()
+        check("so it does when the worker refused to stop",
+              begun("prompt 1") == 1 and out["gpus"] == {"GPU A": 1}
+              and m.right("s1") and away() == {}, (out, away()))
+
+        # A fell silent in the shot, and B has it when this PC crashes
+        begin(three[:2], "*")
+        b.set(hold=["*"])
+        crash(m, starts("s1"))
+        off, real = "http://127.0.0.1:9", F.greet
+        m.use(off, b, master=False)
+        got = crash(m, starts("s1", "GPU B"))
+        check("only the worker that was given a shot last can have it kept",
+              [got[k].get("key") is None for k in "01"] == [True, False],
+              got)
+        m.use(off, b)
+
+        def slow(client, seen, name):
+            # a PC that is off takes long to be found out
+            if name == "GPU A":
+                time.sleep(1.5)
+            return real(client, seen, name)
+        F.greet = slow
+        on(m, starts("s1", "GPU B"), lambda e: b.set(hold=[]))
+        try:
+            out = m.job()
+        finally:
+            F.greet = real
+        check("a worker that is off does not cost another one its shot",
+              begun("prompt 1", b) == 1 and b.set()["interrupts"] == []
+              and m.spans()["s1"][2] == "GPU B" and m.right("s1"),
+              (out, b.set()["log"]))
 
         # what the worker has hangs there, and it never lets go
         F.BACK, F.QUEUED, F.STILL = 0.1, 0.2, 0.5
@@ -1624,6 +1687,24 @@ def crash_checks(m, a, b):
                 del numb[:]
                 a.set(hold=[])
                 a.until(lambda s: s["queue"] == [0, 0])
+        # found useless before the worker is given anything
+        for heard in (True, False):
+            begin(run, "prompt 2")
+            crash(m, starts("s2"))
+            m.change(lambda p: p["shots"][0].update(prompt="x"))
+            numb[:], late = [heard], []
+            guard = threading.Timer(15, lambda: (late.append(1),
+                                                 a.set(hold=[])))
+            guard.start()
+            out = m.job(shots="changed")
+            guard.cancel()
+            check("this PC makes the shots when the only worker hangs in an "
+                  "old one (Stop %s)" % ("heard" if heard else "refused"),
+                  not late and out["gpus"] == {"This PC": 2}
+                  and F.BUSY in out["notes"][0], (late, out))
+            del numb[:]
+            a.set(hold=[])
+            a.until(lambda s: s["queue"] == [0, 0])
         F.BACK, F.QUEUED, F.STILL = keep[1:]
 
         # a file somebody wrote in
@@ -1670,7 +1751,28 @@ def crash_checks(m, a, b):
               and now["interrupts"] == [got["0"]["prompt"]]
               and away() == {}, (out, now["interrupts"]))
 
+        # one that carries on from an upscale that is current
+        begin(run)
+        m.job()
+        m.job("upscale", shots=["s1"])
+        a.reset()
+        a.set(hold=["*"])
+        crash(m, starts("s2"), "upscale")
+        m.use(a)
+        on(m, starts("s2"), lambda e: a.set(hold=[]))
+        out = m.job("upscale")
+        now = a.until(lambda s: s["queue"] == [0, 0])
+        check("so is one that is not the first of its run, also when this PC "
+              "takes part", out["gpus"] == {"GPU A": 1}
+              and now["interrupts"] == [] and away() == {} and sum(
+                  e[0] == "start" for e in now["log"]) == 1,
+              (out, now["log"]))
+
         # a job of the other kind leaves the note alone
+        begin(three[:2])
+        m.change(lambda p: p["settings"].update(crf=20))
+        m.job()
+        m.job("upscale")
         m.change(lambda p: p["shots"][0].update(prompt="words"))
         a.reset()
         a.set(hold=["*"])
@@ -2946,6 +3048,20 @@ def rule_checks(m):
     check("a worker is told to stop a shot until it has heard it",
           got == [False] * 3 and told == [("j", "p")] * 2
           and gpu.note is None, (got, told))
+    # still busy long after that: with the old shot, or with its own work
+    for state, want in (("running", F.BUSY), ("gone", False)):
+        f, every = farm(("idle",), quants=False)
+        gpu, f.job.rows = every[1], f.job.todo
+        gpu.told = "j", time.monotonic() - F.QUEUED - 1
+        gpu.client = types.SimpleNamespace(ours=lambda path, **query: {
+            "hello": {"queue": 1}, "job": {"state": state}}[path])
+        try:
+            got = f._free(gpu)
+        except F.Lost as e:
+            got = str(e)
+        check("a worker that was told to stop has %s: %s" % (
+            ("the old shot still", "it is put out") if want else
+            ("its own work", "it is waited for")), got == want, got)
     f, every = farm(("idle", "idle"), quants=False)
     every[2].note = old
     f.job.rows = []
