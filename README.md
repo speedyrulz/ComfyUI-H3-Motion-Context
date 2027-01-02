@@ -2503,8 +2503,21 @@ next shot. Delete both folders yourself on a worker you stop using.
   see "When a shot fails" under [How shots are made](#how-shots-are-made). A shot
   that failed on two cards does not count against either of them.
 - A worker that stops answering (for a minute, two for a cloud worker), or makes
-  no progress for half an hour, is out for the rest of the job, and its shot goes
-  to another card.
+  no progress for half an hour, is out for now, and its shot goes to another card.
+  The Render step lists it under **Not used right now**, with the reason.
+- **A worker can come back.** One that is off or was started again is asked every
+  30 seconds, one with other trouble every 5 minutes. Once it answers, is free
+  and its check is fine, it gets shots again. So a worker you switch on after
+  pressing Render joins too.
+  - One that answers but is still busy, for example with a shot that hangs, stays
+    out until it is free. The job does not wait for it.
+  - The shot it was making goes to another card if it can, in case that shot made
+    it stop.
+  - After dropping out of 3 shots without finishing one in between, it is out for
+    the rest of the job.
+  - This pack does not start a worker that crashed: you, or whatever starts it,
+    must do that. A cloud worker that comes back with a new address is found only
+    by the next job.
 
 </details>
 
