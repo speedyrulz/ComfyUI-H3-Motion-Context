@@ -1440,6 +1440,84 @@ async function test(app, api) {
     check(boxes().Refine === "live: step 1 of 4" && boxes().Upscale.startsWith("done"), "and the steps count on: " + JSON.stringify(boxes()));
     emit("execution_error", { prompt_id: id, node_id: String(n.id), exception_message: "x" });
   }
+  {
+    // ---- Check joins ----
+    let made = [1], send;
+    const row = (clip, more) => ({ clip, verdict: "Good", why: "The sound carries on.", match: 0.987, lag: null, volume: 0.01, background: 0.5, held: 22, drop: 17, ...more });
+    const table = { chain: "x", clips: 3, warnings: ["Geiru drop is <i data-evil>on</i> for clip 2"], notes: [], rows: [row(2),
+      row(3, { verdict: "Bad", why: "<img data-evil>", match: null, drop: null })] };
+    picked = 1;
+    const asked = [];
+    api.fetchApi = async (path, options) => {
+      const url = new URL(path, "https://example.invalid");
+      if (url.pathname.endsWith("/nexus/chain")) return { ok: true, json: async () => ({ chain: url.searchParams.get("name"), clips: made }) };
+      if (url.pathname.endsWith("/nexus/joins")) {
+        asked.push(url.searchParams.get("chain"));
+        return new Promise((resolve) => { send = (ok = true, d = table) => resolve({ ok, status: ok ? 200 : 404, json: async () => d }); });
+      }
+      return real(path, options);
+    };
+    const n = await fresh(39, { chain_folder: "Joined" });
+    const button = () => n.field("[data-joins]"), box = () => n.field("[data-joinsbox]");
+    const run = async () => { button().click(); send(); await wait(30); };
+    check(button().disabled, "Check joins is off with one clip");
+    made = [1, 2, 3];
+    n.change("[data-c=chain_folder]", "Joined2");
+    await wait(60);
+    check(!button().disabled && !box(), "and on with more");
+    button().click();
+    check(button().disabled && /Checking/.test(button().textContent) && asked.join() === "Joined2", "it says that it is checking");
+    send();
+    await wait(30);
+    const cells = [...box().querySelectorAll("[data-join='3'] td")].map((el) => el.textContent.trim());
+    check(box().textContent.includes("sound only") && cells.join("|") === "2 to 3|Bad|-|0.01|0.50|22|not recorded|<img data-evil>", "the table: " + cells.join("|"));
+    check(!n.field("[data-evil]") && box().textContent.includes("is <i data-evil>on</i> for clip 2"), "what the server says is text, never HTML");
+    box().querySelector("[data-join='3'] button").click();
+    check(n.state().clip_index === 3 && box(), "a click on a join picks its second clip and keeps the table");
+    n.change("[data-c=chain_folder]", "Joined3");
+    await wait(60);
+    n.change("[data-c=chain_folder]", "Joined2");
+    await wait(60);
+    check(!box(), "another chain clears the table");
+    // the other take of this clip is put to use
+    n.change("[data-c=clip_index]", 1);
+    await wait(60);
+    await run();
+    check(box(), "checked again");
+    n.field('[data-take="2"]').click();
+    await wait(60);
+    n.field("[data-lowcard] .nv-b.primary").click();
+    n.field("[data-lowcard] .nv-b.primary").click();     // clips after it: it asks first
+    await wait(60);
+    check(picked === 2 && !box(), "another take clears the table");
+    // a clip finishes while the joins are read: that answer is out of date
+    queue.length = 0;
+    button().click();
+    n.field("[data-cb=reroll]").click();
+    await wait(60);
+    const [, id, graph] = queue.at(-1), ui = JSON.parse(graph[n.id].inputs.nexus_ui);
+    const status = (more) => emit("h3mc-nexus/status", { io_id: ui.io_id, request_id: ui.job.request_id, prompt_id: id, ...more });
+    status({ stage: "started" });
+    status({ stage: "clip", state: "done", result: { clip: 1, chain: "Joined2", take: 3, filename: "t.mp4", subfolder: "", type: "output", frames: 5, seconds: 1, fps: 24 } });
+    emit("execution_success", { prompt_id: id });
+    send();
+    await wait(60);
+    check(!box() && !button().disabled, "a new clip clears the table, and a late answer is not shown");
+    button().click();
+    send(false, {});
+    await wait(30);
+    check(n.root.textContent.includes("Could not check the joins: restart ComfyUI"), "an older server says to restart ComfyUI");
+    await run();
+    n.field("[data-joinsclose]").click();
+    check(!box(), "Close closes it");
+    await run();
+    n.field("[data-cb=clear]").click();
+    check(box(), "Clear latents asks first");
+    n.field("[data-cb=clear]").click();
+    await wait(60);
+    check(!box(), "and then clears the table too");
+    api.fetchApi = real;
+  }
   for (const n of nodes) n.onRemoved();
 }
 
