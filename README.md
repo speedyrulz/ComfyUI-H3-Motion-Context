@@ -2518,6 +2518,16 @@ next shot. Delete both folders yourself on a worker you stop using.
   - This pack does not start a worker that crashed: you, or whatever starts it,
     must do that. A cloud worker that comes back with a new address is found only
     by the next job.
+- **After a crash** of ComfyUI on this PC, start it again and press the button
+  again. A shot that a worker finished meanwhile is fetched, and one it is still
+  making is waited for, instead of started again.
+  - This saves at most one shot for each worker, and only when the worker outlives
+    this ComfyUI: one on another PC or in the cloud, or a local one with
+    Distributed's option to stop workers together with the master switched off.
+  - It only happens when the shot would be made exactly the same today. After a
+    change to the shot, the settings, the clip before it or this pack, the worker
+    stops the old one and it is made again.
+  - A worker keeps a finished shot for a day, or until it is given other work.
 
 </details>
 
