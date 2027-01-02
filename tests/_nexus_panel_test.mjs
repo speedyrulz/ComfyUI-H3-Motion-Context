@@ -1354,7 +1354,12 @@ async function test(app, api) {
     // Export waits for a key that is being saved, then downloads the file
     let down = null;
     const click = HTMLAnchorElement.prototype.click, makeURL = URL.createObjectURL;
-    let blob = null;
+    // The browser reads a file in real time, which this page's sped-up clock
+    // does not wait for. So what is in one is taken from where it was made.
+    const RealBlob = window.Blob, readFile = File.prototype.text;
+    window.Blob = class extends RealBlob { constructor(parts, ...rest) { super(parts, ...rest); this.made = parts.join(""); } };
+    let blob = null, given = "";
+    File.prototype.text = async () => given;
     URL.createObjectURL = (b) => { blob = b; return makeURL.call(URL, b); };
     HTMLAnchorElement.prototype.click = function () { down = this.download; };
     slowKey = 200;
@@ -1365,13 +1370,14 @@ async function test(app, api) {
     await press("export");
     check(!down && says() === "Making the file...", "Export waits for the key: " + says());
     await wait(400);
-    check(/^Nexus setup \d{4}-\d\d-\d\d\.json$/.test(down) && await blob.text() === '{"kind": "h3-nexus-setup"}', "Export downloads the file: " + down);
+    check(/^Nexus setup \d{4}-\d\d-\d\d\.json$/.test(down) && blob.made === '{"kind": "h3-nexus-setup"}', "Export downloads the file: " + down);
     check(says().includes("2 system prompt files can't be read and are not in it"), "and says what is not in it: " + says());
     slowKey = 0;
-    HTMLAnchorElement.prototype.click = click; URL.createObjectURL = makeURL;
+    HTMLAnchorElement.prototype.click = click; URL.createObjectURL = makeURL; window.Blob = RealBlob;
     // Import first shows what is inside
     const give = async (text) => {
       const dt = new DataTransfer();
+      given = text;
       dt.items.add(new File([text], NAME, { type: "application/json" }));
       const box = n.field("[data-setfile]");
       box.files = dt.files;
@@ -1442,7 +1448,7 @@ async function test(app, api) {
     await wait(60);
     await press("replace");
     check(asked().at(-1).mode === "replace" && asked().at(-1).backup === "day-20270131.json" && !says().includes("API keys"), "Go back to this: " + says());
-    api.fetchApi = real;
+    api.fetchApi = real; File.prototype.text = readFile;
   }
   {
     // ---- two nodes with the same plugin open ----
