@@ -23,6 +23,10 @@
   GET  lora_hash       SHA256 of one LoRA file, for the CivitAI button
   GET  chain           which clips a chain folder holds, their lengths and
                        where each sits on its audio track
+                       and what Restore would bring back
+  POST chain/clear     put a chain's clips away for 7 days
+  POST chain/restore   bring the last ones put away back
+  POST chain/cleared/delete  or delete them now
   GET  joins           how well the sound of each join of a chain carries on
   GET  song            an audio track's length, waveform and a copy the
                        browser can jump around in exactly
@@ -364,6 +368,17 @@ def chain_rows(chain):
         return []
 
 
+def cleared_clips(chain):
+    """What Restore would bring back, or None, also when it cannot be read."""
+    try:
+        from . import nexus_view
+        return nexus_view.cleared(chain)
+    except Exception as e:
+        log.warning("[Nexus] Could not look for the cleared clips of %s: %r",
+                    chain, e)
+        return None
+
+
 def free_memory(rendering):
     """Drop the loaded model set and the cached prompts to give memory
     back. Refused while a render runs, because it is using them: returns
@@ -613,6 +628,7 @@ def register_nexus_routes():
         clips = chain_clips(name)
         return web.json_response({"chain": name, "clips": clips,
                                   "next": (clips[-1] + 1) if clips else 1,
+                                  "cleared": await _off(cleared_clips, name),
                                   "rows": await _off(chain_rows, name)})
 
     @routes.get(PREFIX + "/song")
@@ -696,6 +712,24 @@ def register_nexus_routes():
             return _bad("Wait for the render to finish before clearing a chain.", 409)
         from . import nexus_story
         return await _guard(nexus_story.clear_chain, d["chain"])
+
+    @routes.post(PREFIX + "/chain/restore")
+    @routes.post(PREFIX + "/chain/cleared/delete")
+    @require_same_origin
+    async def _chain_restore(request):
+        """Restore, or Delete now: for the last clear, which "id" names."""
+        d = await _body(request)
+        if not d or not isinstance(d.get("chain"), str) \
+                or not isinstance(d.get("id"), str):
+            return _bad("Confirm the chain folder first.")
+        from . import nexus_story
+        if _rendering():
+            return _bad("Wait for the render to finish first.", 409)
+        if nexus_story.writing(d["chain"]):
+            return _bad("Story is writing a clip of this chain. Try again when it's done.", 409)
+        work = view.restore_chain if request.path.endswith("/restore") \
+            else view.forget_cleared
+        return await _guard(work, d["chain"], d["id"])
 
     @routes.post(PREFIX + "/upscales/clear")
     @require_same_origin

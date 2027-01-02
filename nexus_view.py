@@ -42,7 +42,7 @@ import sys
 import threading
 import time
 
-from . import work_dirs
+from . import chain_bin, work_dirs
 from .safe_paths import open_media
 
 log = logging.getLogger("h3_motion_context")
@@ -578,17 +578,57 @@ def _delete_tree(folder):
 
 def clear_chain(chain):
     """Clear one confirmed chain without interleaving a pick or publication:
-    its latents, takes and low-res clip videos. The chain movie, upscales,
-    saved copies and files named by hand stay."""
-    from . import nexus_registry as reg, nodes as mc
-    if not chain or chain != reg.clean_folder(chain):
-        raise ValueError("Confirm the chain folder before clearing it.")
+    its latents, takes and low-res clip videos are put away for 7 days
+    (chain_bin.py). The chain movie, upscales, saved copies and files named
+    by hand stay."""
+    from . import nodes as mc
+    rel = _confirmed(chain)
+    folder = os.path.join(output_dir(), *rel.split("/"))
     with _LOCK:
-        slots = mc._clear_clip_slots(reg.chain_rel(chain))
-        done = _clear_takes(chain)
-        videos, locked = _clear_videos(chain)
-        return dict(done, slots=slots, videos=videos,
-                    locked=done["locked"] + locked)
+        more = [chain_bin.TAKES] + _clip_files(chain)
+        with chain_bin.clearing(output_dir(), folder, more) as bag:
+            slots = mc._clear_clip_slots(rel, bag=bag)
+            done = _clear_takes(chain, bag)
+            videos, locked = _clear_videos(chain, bag)
+    chain_bin.settle(output_dir())
+    return dict(done, slots=slots, videos=videos,
+                locked=done["locked"] + locked)
+
+
+def _confirmed(chain):
+    from . import nexus_registry as reg
+    if not chain or chain != reg.clean_folder(chain):
+        raise ValueError("Confirm the chain folder first.")
+    return reg.chain_rel(chain)
+
+
+def cleared(chain):
+    """What Restore would bring back (chain_bin.newest), or None."""
+    from . import nexus_registry as reg
+    return chain_bin.newest(output_dir(), os.path.join(
+        output_dir(), *reg.chain_rel(chain).split("/")))
+
+
+def restore_chain(chain, which=None):
+    """Bring back the chain's last clear. {"chain": where it is now,
+    "beside": whether that is another chain, because this one has new clips,
+    "clips", "slots", "last"}."""
+    from . import nodes as mc
+    rel = _confirmed(chain)
+    with _LOCK:
+        got = mc._restore_clip_slots(rel, which)
+    chain_bin.tidy(output_dir())
+    got["chain"] = got.pop("folder").partition("/")[2]
+    return got
+
+
+def forget_cleared(chain, which=None):
+    """Delete now: the chain's last clear. An older one is offered next."""
+    rel = _confirmed(chain)
+    got = chain_bin.forget(output_dir(), os.path.join(
+        output_dir(), *rel.split("/")), which)
+    chain_bin.tidy(output_dir())
+    return got
 
 
 def _upscale_folders(chain, out):
@@ -693,32 +733,28 @@ _CLIP_FILE = re.compile(r"clip_\d{5}(?:\.mp4|%s|%s)" % (
     re.escape(JOIN_EXT), re.escape(END_EXT)))
 
 
-def _clear_videos(chain):
-    """Delete the clip videos and what is kept beside them. Left behind, the
-    next film's chain movie would carry on into them. (clip videos deleted,
-    files in use and left)."""
+def _clip_files(chain):
+    """The clip videos and what is kept beside them, as paths inside the
+    chain folder."""
     folder = chain_video_dir(chain)
+    return ["%s/%s" % (chain_bin.VIDEO, name)
+            for name in (os.listdir(folder) if os.path.isdir(folder) else ())
+            if _CLIP_FILE.fullmatch(name)]
+
+
+def _clear_videos(chain, bag):
+    """Put the clip videos and what is kept beside them away. Left behind,
+    the next film's chain movie would carry on into them. (clip videos gone,
+    files in use and left)."""
     videos = locked = 0
-    for name in (os.listdir(folder) if os.path.isdir(folder) else ()):
-        if not _CLIP_FILE.fullmatch(name):
-            continue
-        path = os.path.join(folder, name)
-        try:
-            _remove(path)
-        except OSError:
-            gc.collect()
-            try:
-                _remove(path)
-            except OSError:
-                locked += 1
-                log.warning("[Nexus] Clear: %s is in use and stays until the "
-                            "next Clear", name)
-                continue
-        videos += name.endswith(".mp4")
-    try:
-        os.rmdir(folder)        # only when nothing is left in it
-    except OSError:
-        pass
+    for rel in _clip_files(chain):
+        if bag.move(rel):
+            locked += 1
+            log.warning("[Nexus] Clear: %s is in use and stays until the "
+                        "next Clear", rel)
+        else:
+            videos += rel.endswith(".mp4")
+    bag.rmdir(chain_bin.VIDEO)
     return videos, locked
 
 
@@ -731,13 +767,14 @@ def clear_takes(chain):
         return _clear_takes(chain)
 
 
-def _clear_takes(chain):
+def _clear_takes(chain, bag=None):
+    """bag: Clear latents, which puts them away. Else they are deleted."""
     folder = os.path.join(chain_video_dir(chain), TAKES_SUB)
     if not os.path.isdir(folder):
         return {"removed": 0, "locked": 0}
     n = sum(1 for d in os.listdir(folder)
             if os.path.isdir(os.path.join(folder, d)))
-    locked = _delete_tree(folder)
+    locked = bag.move(chain_bin.TAKES) if bag else _delete_tree(folder)
     if locked:
         log.warning("[Nexus] Clear: %d take file(s) were in use and stay "
                     "until the next Clear", locked)
@@ -755,7 +792,7 @@ def list_output_videos():
     # One pass of os.scandir: on Windows a file's size and time come with
     # the folder listing, so no file is opened. Takes folders and the
     # frames Chain Upscale keeps (a "frames" folder beside a manifest.json,
-    # thousands of pictures) are not walked into.
+    # thousands of pictures) are not walked into, nor cleared clips.
     found, todo = [], [root]
     while todo:
         here = todo.pop()
@@ -768,7 +805,8 @@ def list_output_videos():
             try:
                 if e.is_dir(follow_symlinks=False):
                     if e.name in (TAKES_SUB, WORKER_SUB) or (
-                            e.name == "frames" and "manifest.json" in names):
+                            e.name == "frames" and "manifest.json" in names) \
+                            or e.name.startswith(chain_bin.PREFIX):
                         continue
                     todo.append(e.path)
                     continue

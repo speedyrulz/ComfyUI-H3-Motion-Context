@@ -54,10 +54,12 @@ def folder(parent, prefix):
                         "be deleted by hand.", path, e)
 
 
-def sweep(parent, prefix, age=LEFT):
+def sweep(parent, prefix, age=LEFT,
+          why="left behind by a run that was cut off"):
     """Removes the folders of make() that a crash or a power cut left in
     `parent`: only real folders with exactly such a name, and only when
-    nothing was put in them for `age` seconds. Links are not followed."""
+    nothing was put in them for `age` seconds. Links are not followed.
+    why: for the log."""
     ours = re.compile(re.escape(prefix) + "[0-9a-f]{8}")
     try:
         names = [n for n in os.listdir(parent) if ours.fullmatch(n)]
@@ -77,5 +79,4 @@ def sweep(parent, prefix, age=LEFT):
             log.warning("Could not remove the old working folder %s (%s). It "
                         "can be deleted by hand.", path, e)
         else:
-            log.info("Removed the working folder %s, left behind by a run "
-                     "that was cut off.", path)
+            log.info("Removed the working folder %s, %s.", path, why)
