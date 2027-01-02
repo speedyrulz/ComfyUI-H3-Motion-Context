@@ -19,6 +19,7 @@ No torch.
 """
 
 import contextlib
+import errno
 import gc
 import logging
 import os
@@ -179,7 +180,12 @@ def _move(src, dst, steps, left, *, link=True, must=False):
         os.replace(src, dst)
         steps.append(lambda: _back(dst, src))
         return
-    except OSError:
+    except OSError as e:
+        if e.errno == errno.EXDEV:      # a folder mounted inside output
+            raise ValueError(
+                "This chain's folder is on another drive than the output "
+                "folder, so its clips can't be put away or restored. To "
+                "clear them, delete the files by hand.") from None
         if not link:
             raise
     try:

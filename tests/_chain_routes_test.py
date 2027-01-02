@@ -140,7 +140,7 @@ async def routes(c, out, queue, server, view):
     # the real thing
     queue.locked.clear()
     got = await post("clear_latents", right)
-    check("the right name clears the numbered clips", got == (200, {"removed": len(SLOTS)}), got)
+    check("the right name clears the numbered clips, the half written one not counted", got == (200, {"removed": len(SLOTS) - 1}), got)
     check("the queue is held while they go", queue.locked == [True], queue.locked)
     left = set(everything) - set(files(os.path.dirname(out)))
     check("only those, in that folder", left == {"output/my film/" + s for s in SLOTS}, left)
@@ -187,6 +187,9 @@ async def routes(c, out, queue, server, view):
     check("Restore brings them back and says the last clip",
           got == (200, {"folder": "my film", "beside": False, "clips": 4, "slots": 4, "last": 3}), got)
     check("with the queue held too", queue.locked == [True], queue.locked)
+    for t in threading.enumerate():     # the emptied folder goes in the background
+        if t.name == "h3-cleared":
+            t.join(20)
     gone = set(everything) ^ set(files(os.path.dirname(out)))
     check("every clip but the half written one is there", gone == {"output/my film/clip_00005.safetensors.tmp"}, gone)
 

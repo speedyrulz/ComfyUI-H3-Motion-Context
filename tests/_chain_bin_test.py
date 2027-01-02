@@ -7,6 +7,7 @@ nodes.py and nexus_view.py are the real ones. No ComfyUI, no torch.
 """
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -334,6 +335,36 @@ def locked():
     check("Restore links what it can't move", tree(DIR) == before and V.cleared(CHAIN) is None)
 
 
+def other_drive():
+    """The chain's folder is a drive mounted inside output."""
+    real = os.replace
+
+    def replace(src, dst):
+        if str(src).startswith(DIR) != str(dst).startswith(DIR):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real(src, dst)
+    before = film()
+    with patch.object(os, "replace", replace):
+        said = refused(lambda: V.clear_chain(CHAIN))
+    check("a chain on another drive: said plainly, and nothing is cleared",
+          "another drive" in said and tree(DIR) == before and bags() == [], said)
+    for k in (1, 2):
+        os.remove(os.path.join(DIR, LATENT % k))
+    before = tree(DIR)
+    with patch.object(os, "replace", replace):
+        said = refused(lambda: V.clear_chain(CHAIN))
+    check("also without latents, where nothing is in use",
+          "another drive" in said and tree(DIR) == before and bags() == [], said)
+
+
+def half_written():
+    wipe()
+    put(os.path.join(OUT, "half", LATENT % 1 + ".tmp"), b"half")
+    got = N._clear_clip_slots("half")
+    check("a half written clip goes, and is no clip Restore could bring back",
+          got == 0 and tree(OUT) == {}, (got, tree(OUT)))
+
+
 class Cut(BaseException):
     """The moment the power goes, or an error nobody expected."""
 
@@ -568,7 +599,7 @@ def over_http():
 def main():
     os.makedirs(OUT)
     try:
-        for work in (round_trip, every_clear_is_kept, new_clips, chain_node, locked, halfway, time_up, over_http):
+        for work in (round_trip, every_clear_is_kept, new_clips, chain_node, locked, other_drive, half_written, halfway, time_up, over_http):
             wipe()
             work()
     finally:

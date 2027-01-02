@@ -924,8 +924,8 @@ def _cleared_key(folder):
 
 def _clear_clip_slots(latent_path, *, missing_ok=True, bag=None):
     """Put numbered chain slots away (chain_bin.py), all of them or, with an
-    error, none. Custom filenames are left alone. bag: Nexus's clear, which
-    takes more than these."""
+    error, none. How many clips. Custom filenames are left alone. bag:
+    Nexus's clear, which takes more than these."""
     # Nexus can clear takes even when no slots have been saved yet.
     folder = _latent_folder(latent_path, missing_ok=missing_ok)
     if not folder:
@@ -936,7 +936,8 @@ def _clear_clip_slots(latent_path, *, missing_ok=True, bag=None):
     names = chain_bin.slots(folder)
     for name in names:
         bag.move(name, strict=True)
-    # half written ones are of no use to anyone
+    # half written ones are of no use to anyone: deleted, and not counted,
+    # because Restore can't bring them back
     halves = [n for n in os.listdir(folder)
               if n.endswith(".tmp") and chain_bin.SLOT_FILE.search(n)]
     for name in halves:
@@ -946,8 +947,7 @@ def _clear_clip_slots(latent_path, *, missing_ok=True, bag=None):
         except OSError:
             gc.collect()
             os.remove(fp)
-    removed = len(names) + len(halves)
-    if removed:
+    if names or halves:
         key = _cleared_key(folder)
         before = _CLEARED.get(key, 0)
         if names:
@@ -955,8 +955,8 @@ def _clear_clip_slots(latent_path, *, missing_ok=True, bag=None):
         _CLEARED[key] = next(_CLEARS)
         bag.steps.append(lambda: _CLEARED.__setitem__(key, before))
         _LOG.info("h3_motion_context: cleared %d chain slot(s) from %s",
-                  removed, folder)
-    return removed
+                  len(names), folder)
+    return len(names)
 
 
 def _output_root():
