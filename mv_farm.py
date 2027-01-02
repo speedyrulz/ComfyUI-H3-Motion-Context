@@ -61,6 +61,14 @@ hung, stays out. The shot it had is left to another GPU when one will come for
 it: that shot may be what stopped it. After RETURNS such ends without a
 finished shot in between it is not asked any more. Nothing here starts a
 worker.
+
+A worker goes on when this PC crashes, or only the network does. Which shot
+each has is therefore noted in the project's progress.json. The next job, or
+this one when the worker is back, keeps that shot for it (gpu.held), and takes
+over what is made there when it would be made the same way now (Parcel.key).
+Else the old one is stopped. A shot is kept only for a worker that is in use,
+and one taken over is watched like any other, so nothing waits for it for ever.
+A shot that stood still is never taken over.
 """
 
 import base64
@@ -122,6 +130,9 @@ FILES = ("latent.safetensors", "video.mp4", "video.mov", "join.npy",
          "manifest.json")
 NEEDS = {"render": ("latent.safetensors", "video.mp4"),
          "upscale": ("latent.safetensors", "manifest.json")}
+# which shot a worker has, in progress.json. No address, no login.
+NOTE = dict.fromkeys(("shot", "kind", "job", "prompt", "key"), str)
+BUSY = "it answers, but is still busy"
 SELF = "it is this PC's own ComfyUI"
 
 
@@ -713,6 +724,14 @@ class Parcel:
         self.job["files"] = [item for item, _ in self.items]
         return {item["hash"]: path for item, path in self.items}
 
+    def key(self, gpu):
+        """The same for the same shot, made from the same files with the same
+        models and the same code. Once it is sealed, before it has an id."""
+        from .mv_render import _hash
+        return _hash("away", self.job, gpu.want["weights"],
+                     gpu.want["patches"], gpu.record, self.length,
+                     mv_worker.VERSION)
+
 
 # ---------------------------------------------------------------------------
 # the job
@@ -725,7 +744,9 @@ class _Gpu:
         self.rest = None        # seconds until it is asked again; None: never
         self.entry = None       # its line in left_out
         self.fell = 0           # times it dropped out of a shot in a row
-        self.stray = None       # (job, prompt) it may still be making for us
+        self.id = None          # Distributed's, for a worker
+        self.note = None        # NOTE: the shot of ours it may still have
+        self.held = None        # the _Shot kept for it, as it has that one
         self.ready = kind == "master"   # a worker says so itself first
         self.busy = False
         self.ask_at = 0.0       # not before this time
@@ -766,6 +787,7 @@ class _Try:
         self.job = None         # its id on a worker, from when it is sent
         self.prompt = None      # the prompt's, once the worker has it
         self.recalled = self.stored = False
+        self.instead = False    # the worker had to stop an old shot for it
 
 
 class Farm:
@@ -867,9 +889,17 @@ class Farm:
         self.held = held(st, self.job.kind)
         want = needs(st, self.job.kind)
         self.master.model = video_model(want["weights"])
+        from . import mv_render as R
+        away = (R._aside("read which shots the workers have",
+                         self._project().load_progress, self.job.plan_id)
+                or {}).get("away") or {}
         for w, name in zip(found["workers"], _names(found["workers"])):
             gpu = _Gpu(name, w.get("type"))
             self.workers.append(gpu)
+            gpu.id = str(w.get("id"))
+            note = plain(away.get(gpu.id), NOTE)
+            # one without a key is only to be stopped
+            gpu.note = note if set(NOTE) - set(note) <= {"key"} else None
             gpu.own = own_files(self.job.plan.get("settings"), w.get("id"))
             gpu.want = needs(st, self.job.kind, gpu.own) if gpu.own else want
             gpu.model = video_model(gpu.want["weights"])
@@ -881,6 +911,8 @@ class Farm:
             except Refused as e:
                 self._leave_out(gpu, str(e), None)
                 continue
+            with self.lock:     # before this PC takes its first shot
+                self._claim(gpu)
             self.threads.append((gpu, threading.Thread(
                 target=self._serve, args=(gpu,), daemon=True,
                 name="music video: " + name)))
@@ -1051,7 +1083,10 @@ class Farm:
         if self.error is not None or self.closed:
             return None
         ready = [s for s in ready if gpu in self._others(s)
-                 and not self._risky(gpu, s)]
+                 and not self._kept(gpu, s)
+                 and (s is gpu.held or not self._risky(gpu, s))]
+        if gpu.held in ready:   # it is at work on that one already
+            return gpu.held
         if any(s.first for s in ready):
             return next(s for s in ready if s.first)
         if self._shared():
@@ -1066,6 +1101,34 @@ class Farm:
         also why such a shot passes _fits everywhere."""
         return gpu in shot.lost and any(
             g not in shot.lost and not g.busy for g in self._others(shot))
+
+    def _kept(self, gpu, shot):
+        """Whether the shot is kept for another GPU, which has it already.
+        Not for one that is out or may not make it."""
+        return any(g.held is shot and g is not gpu
+                   and g in self._others(shot) for g in self.workers)
+
+    def _claim(self, gpu):
+        """Keeps the shot this worker has a note for, when this job can still
+        use it. -> True, or False when the worker is to stop it, or None: no
+        note, or it is for another job."""
+        note, gpu.held = gpu.note, None
+        if not note:
+            return None
+        if all(r["id"] != note["shot"] for r in self.job.rows):
+            return False
+        shot = next((s for s in self.shots
+                     if s.row["id"] == note["shot"]), None)
+        if shot is None or note["kind"] != self.job.kind:
+            return None
+        run = [s for s in self.shots if s.row["chain"] == shot.row["chain"]]
+        if not note.get("key") or shot.state != "waiting" or shot.failed \
+                or any(s.state != "done" for s in run[:run.index(shot)]) \
+                or any(g.held is shot for g in self.workers) \
+                or (shot.where or self._where(shot)) != ANY:
+            return False
+        gpu.held = shot
+        return True
 
     def _fits(self, gpu, shot):
         """Whether this GPU may make the shot, as far as its video model
@@ -1115,6 +1178,7 @@ class Farm:
         this = _Try(shot, gpu, self.attempt, "h3mv-%s-%d" % (
             self.ctx.get("request_id") or self.job.plan_id, self.attempt))
         shot.state, shot.first = "running", False
+        gpu.held = None
         self.running.append(this)
         if gpu is self.master:
             gpu.preview = mv_preview.available()
@@ -1236,6 +1300,7 @@ class Farm:
                         % (gpu.fell, why), None
             new, gpu.out, gpu.rest = gpu.out != why, why, rest
             gpu.ready = gpu.busy = False
+            gpu.held = None
             gpu.strikes.clear()
             if not new:
                 return          # asked again, and nothing changed
@@ -1312,21 +1377,26 @@ class Farm:
 
     def _work(self, gpu):
         while True:
+            this = None
             with self.lock:
                 if self.closed or gpu.out:
                     return
                 left = gpu.ask_at - time.monotonic()
+                shot = self._next(gpu) if left <= 0 else None
                 # a busy one is asked again also without a shot for it:
                 # _fits has to know when it is free
-                if left > 0 or self._next(gpu) is None \
+                if left > 0 or shot is None \
                         and not (self.quants and gpu.busy):
                     self.lock.wait(left if left > 0 else AGAIN)
                     continue
-            if self._free(gpu):
+                if shot is not None and shot is gpu.held:
+                    # not asked whether it is free: it is busy with this one
+                    this = self._take(gpu)
+            if this is None and self._free(gpu):
                 with self.lock:
                     this = None if self.closed else self._take(gpu)
-                if this is not None:
-                    self._there(this)
+            if this is not None:
+                self._there(this)
 
     def _greet(self, gpu):
         """Asks whether the worker can be used, and if so it is from now on.
@@ -1337,12 +1407,18 @@ class Farm:
             return why, BACK
         why = why or taken(hello, self.held)
         if not why:
-            self._clear_stray(gpu)
-            # One that was out comes back only when it is free. Once it is in
-            # use the others wait for it, and a shot that hangs there may
-            # never end.
-            if gpu.entry and gpu.client.ours("hello").get("queue"):
-                return "it answers, but is still busy", BACK
+            with self.lock:
+                had = self._claim(gpu)
+            state = self._old_state(gpu) if had else None
+            if had is False or had and not state:
+                self._stop_old(gpu)
+            # One that was out comes back only when it is free, or at work on
+            # nothing but the shot kept for it, which _watch gives up when it
+            # hangs. Once it is in use the others wait for it, and another
+            # shot that hangs there may never end.
+            queue = gpu.client.ours("hello").get("queue") if gpu.entry else 0
+            if queue and not (queue == 1 and state in ("queued", "running")):
+                return BUSY, BACK
             got = gpu.client.ours("check", {
                 "state": gpu.want["state"], "kind": gpu.want["kind"]})
             why = differences(gpu.want, got)
@@ -1351,6 +1427,8 @@ class Farm:
         with self.lock:
             if self.closed:
                 return "", None
+            if state and not self._claim(gpu) and queue:
+                return BUSY, BACK       # another GPU took it meanwhile
             gpu.out, gpu.ready = "", True
             gpu.preview = bool(hello.get("preview"))
             gpu.instance = hello["instance"]
@@ -1364,15 +1442,43 @@ class Farm:
             self.lock.notify_all()      # who waited for its model, see _fits
         return "", None
 
-    def _clear_stray(self, gpu):
-        """Stops the shot this worker may still be making for us because it
-        could not be told. Nobody waits for that one any more."""
-        if gpu.stray and gpu.client.cancel(*gpu.stray):
-            gpu.stray = None
+    # ---- the shot a worker has, also after a crash ----
+    def _note(self, gpu, note, job=None):
+        """Writes down which shot the worker has; None: that job is over."""
+        from . import mv_render as R
+        with self.lock:
+            if note or gpu.note and gpu.note["job"] == job:
+                gpu.note = note
+        R._aside("note which shot a worker has", self._project().set_away,
+                 self.job.plan_id, gpu.id, note, job)
+
+    @staticmethod
+    def _old_state(gpu):
+        """How the worker is doing with the shot in its note, or "" when
+        nothing can come of it."""
+        try:
+            state = gpu.client.ours("job", id=gpu.note["job"]).get("state")
+        except Refused:
+            return ""
+        return state if state in ("queued", "running", "done") else ""
+
+    def _stop_old(self, gpu):
+        """Nobody wants the shot in the worker's note any more. -> whether it
+        was told so. Else it is told again later."""
+        old, gpu.held = gpu.note, None
+        heard = gpu.client.cancel(old["job"], old["prompt"])
+        if heard:
+            self._note(gpu, None, old["job"])
+        elif old.get("key"):
+            self._note(gpu, dict(old, key=None))
+        return heard
 
     def _free(self, gpu):
         """Whether the worker has nothing of its own to do."""
-        self._clear_stray(gpu)
+        with self.lock:
+            had = self._claim(gpu)
+        if had is False:
+            self._stop_old(gpu)
         hello = gpu.client.ours("hello")
         if hello.get("instance") != gpu.instance:
             raise Lost("it was started again", BACK)
@@ -1389,9 +1495,14 @@ class Farm:
             if this.recalled or this.job is None:
                 return
             this.recalled = True
-        shot = this.job, this.prompt or this.job
-        if not this.gpu.client.cancel(*shot, tries):
-            this.gpu.stray = shot
+        gpu = this.gpu
+        if gpu.client.cancel(this.job, this.prompt or this.job, tries):
+            self._note(gpu, None, this.job)
+            return
+        with self.lock:
+            # after Stop, or when it fell silent, what it makes is of use
+            if not self.closed and not gpu.out and gpu.note:
+                self._note(gpu, dict(gpu.note, key=None))
 
     def _there(self, this):
         gpu, client = this.gpu, this.gpu.client
@@ -1404,21 +1515,29 @@ class Farm:
                 staging = work_dirs.make(root, STAGING)
                 parcel = self.job.pack(this.shot.row, self.lock, staging)
                 parcel.use(gpu)
-                files = parcel.seal()
+                files, key = parcel.seal(), parcel.key(gpu)
             except Exception as e:
                 # this PC's own trouble: another GPU would not help
                 with self.lock:
                     self._fail(this, e, whole=_full(e))
                 return
-            client.send_files(files)
-            self._same_song(gpu, parcel)
-            mv_preview.check(self.job.plan_id, this.shot.row["id"])
-            jid = str(uuid.uuid4())
-            parcel.job.update(id=jid, tag=this.tag)
-            this.job = jid
-            this.prompt = client.submit(jid, parcel.job)
+            old, row = gpu.note, this.shot.row
+            if old and old["shot"] == row["id"] and old.get("key") == key \
+                    and self._old_state(gpu):
+                log.info("[Music Video] %s: %s has it already.",
+                         self.job.label(row), gpu.name)
+                this.prompt, this.job = old["prompt"], old["job"]
+            else:
+                if old:
+                    this.instead = True
+                    if not self._stop_old(gpu) and self._old_state(gpu):
+                        raise Busy()
+                client.send_files(files)
+                self._same_song(gpu, parcel)
+                mv_preview.check(self.job.plan_id, row["id"])
+                self._submit(this, parcel, key)
             got = self._watch(this, client)
-            back = self._fetch(client, jid, got, staging)
+            back = self._fetch(client, this.job, got, staging)
             with self.lock:
                 if self.closed:
                     raise Stopped()
@@ -1437,8 +1556,11 @@ class Farm:
         except Busy:
             self._recall(this)      # before anyone else gets it
             with self.lock:
-                gpu.busy = True
-                gpu.ask_at = time.monotonic() + AGAIN
+                if this.instead:        # the old shot may hang there
+                    self._leave_out(gpu, BUSY, BACK)
+                else:
+                    gpu.busy = True
+                    gpu.ask_at = time.monotonic() + AGAIN
                 self._back(this)
         except Changed:
             with self.lock:
@@ -1481,12 +1603,32 @@ class Farm:
             if staging:
                 shutil.rmtree(staging, ignore_errors=True)
             if this.stored:
+                self._note(gpu, None, this.job)
                 try:
                     client.once(ROUTE + "forget", {"id": this.job})
                 except (NoAnswer, Refused):
                     pass                # it goes by itself after a day
             else:
                 self._recall(this, tries)
+
+    def _submit(self, this, parcel, key):
+        """Queues the shot. It is noted first, as this PC may crash any
+        time."""
+        gpu, jid = this.gpu, str(uuid.uuid4())
+        parcel.job.update(id=jid, tag=this.tag)
+        note = {"shot": this.shot.row["id"], "kind": self.job.kind,
+                "job": jid, "prompt": jid, "key": key}
+        with self.lock:
+            if self.closed:
+                raise Stopped()
+            self._note(gpu, note)
+        this.job = jid
+        this.prompt = gpu.client.submit(jid, parcel.job)
+        if this.prompt != jid:          # an older ComfyUI
+            with self.lock:
+                # after Stop the next job may have a note of its own
+                if not self.closed:
+                    self._note(gpu, dict(note, prompt=this.prompt))
 
     def _same_song(self, gpu, parcel):
         """The song has to be as long there as it is here, sample for
@@ -1530,6 +1672,8 @@ class Farm:
                 if mark != sign:
                     sign, since = mark, now
                 elif now - since > STILL:
+                    # not to be taken over, by the next job either
+                    self._note(this.gpu, dict(this.gpu.note, key=None))
                     raise Lost("its shot stood still for %d minutes"
                                % (STILL // 60), COOL)
                 if got.get("preview"):
