@@ -380,10 +380,57 @@ Some options need another pack:
   join is kept at full attention without any setup. **Memory** plans for an 8,
   16, 24 or 32 GB card.
 - **Presets** keep your models and settings, not your prompt or pictures.
+  - You can export them, and restore one you deleted. See
+    [Export and backups](#export-and-backups).
 - **Files** go in `output/Nexus/<chain folder>`.
   - Copies you save from a player go in `output/Nexus/kept`.
   - Pieces you cut with **Clip** go in `output/Nexus/cuts`.
   - Movies made from the scene bar go in `output/Nexus/movies`.
+
+</details>
+
+### Export and backups
+
+At the bottom of **Presets** in Nexus:
+
+- **Export** downloads one file, such as `Nexus setup 2027-01-31.json`, with your
+  presets, looks, system prompts (Story's too) and settings. Use it to move to
+  another PC, or to keep a copy off this one.
+- **Import** first shows what is in such a file, then asks:
+  - **Add to mine** adds what is new and changes nothing you have. Where yours is
+    different under the same name, the new one arrives as `Name (2)`. Story prompts
+    and settings only come with **Replace mine**.
+  - **Replace mine** makes your setup the file's. Yours is backed up first.
+- **Restore a backup** lists the backups Nexus makes by itself.
+  - **Bring back what is missing** brings back only what is not here now, such as
+    a preset, look or system prompt you deleted. Story prompts and settings only
+    come with **Go back to this**.
+  - **Go back to this** makes everything as it was then.
+
+The API keys you type under **Enhancer** are never in these files. On a new PC, type
+them once more.
+
+<details><summary>What is in the file, and when backups are made</summary>
+
+- A backup is made before the first change of a day, and before a delete, saving
+  over a preset or system prompt, an import or a restore. The newest 14 daily ones
+  and the newest 20 others are kept, in
+  `ComfyUI/user/h3_motion_context/nexus/backups`.
+- They are on the same disk, so they undo mistakes, not a dead drive. Export is
+  for that.
+- An exported file leaves out what belongs to one PC: where llama-server is,
+  server addresses, extra flags, GPU layers and which kind of LLM is picked. From a
+  plugin's settings it leaves out folders, addresses with a password, and text in a
+  field named like a key, token or password. Set those up again on a new PC.
+- A backup is complete but for the keys under **Enhancer**. It keeps a key you typed
+  into a plugin's own field, so share an exported file, not a backup.
+- It holds the names of your models and LoRAs, not the files. A preset can show a
+  model as missing on another PC.
+- A system prompt file that can't be read as UTF-8 text is not in it, and is
+  never changed or deleted by an import.
+- After **Replace mine** or **Go back to this**, reload any other open ComfyUI tab.
+  It still has the old settings, and would save them again.
+- The file says `"format": 1`. Later versions of this pack will go on reading it.
 
 </details>
 
@@ -2739,6 +2786,7 @@ python tests/_live_preview_test.py   # Nexus: which frames the live preview show
 python tests/_nexus_song_test.py     # Nexus: which part of the audio track each clip gets
 python tests/_nexus_lyrics_test.py   # Nexus: timing lyrics, .lrc files, and Story's use of word times
 python tests/_nexus_store_test.py    # Nexus: presets and settings files
+python tests/_nexus_setup_test.py    # Nexus: export, import and backups of presets, system prompts and settings
 python tests/_nexus_view_test.py     # Nexus: takes, players, movies
 python tests/_nexus_online_test.py   # Nexus: online services and Ollama, against a stand-in
 python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM server
@@ -2956,6 +3004,7 @@ What each file in the pack does.
 | `nexus_enhance.py`, `nexus_llm.py`, `prompts/` | The enhancer, the llama.cpp server it runs, and its built in system prompts. |
 | `nexus_story.py` | Story inside Nexus: what Story reads from Nexus's panel instead of a workflow, and following takes. |
 | `nexus_plugins.py` | Finds and runs Nexus plugins. |
+| `nexus_setup.py` | One file with your presets, system prompts and settings: Export, Import, and the backups kept of them. No torch. |
 | `nexus_presets.py`, `nexus_view.py`, `nexus_bridge.py`, `routes_nexus.py` | Presets, takes and players, calling other nodes by name, and the panel's routes. |
 | `web/h3_run_watch.js` | Tells the players in Nexus and Chain Upscale when ComfyUI is working, so they show a still picture instead of an open video. |
 | `web/h3_nexus.js`, `web/h3_nexus_viewer.js`, `web/h3_nexus_help.js`, `web/fonts/` | The Nexus panel, its players, its help and its fonts. |

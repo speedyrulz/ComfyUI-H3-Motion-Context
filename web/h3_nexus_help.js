@@ -29,7 +29,7 @@ export const HELP = [
         "If you like it, press **Approve** and Nexus starts on the next clip.",
       ] },
       "The boxes along the bottom light up as the run moves through each stage, so you can always tell what it's working on.",
-      { tip: "Once your models and settings are how you like them, save them under [Presets](presets). Your prompt and pictures aren't part of a preset." },
+      { tip: "Once your models and settings are how you like them, save them under [Presets](presets). Your prompt and pictures aren't part of a preset. Export, at the bottom there, puts all your presets and settings in one file, and Restore a backup brings back one you deleted." },
     ],
   },
   {

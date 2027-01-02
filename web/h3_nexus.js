@@ -897,6 +897,8 @@ app.registerExtension({
       const loraNotes = {};         // LoRA row index -> CivitAI message
       let renaming = null;          // preset id being renamed
       let confirmDel = null;        // preset id waiting for a second click
+      // a setup file or a backup to bring in: {name, text} or {list, backup}, and what it holds (sum)
+      let setup = null, setupBusy = "", setupMsg = "", setupErr = false;
       let query = "";
       let running = false;
       let errorText = "";
@@ -2001,7 +2003,48 @@ app.registerExtension({
           </div>
           <div class="nx-note">Saves models, LoRAs and settings. Never your prompt, seed, pictures or chain. Click a preset's name to save over it.</div>
           ${presetsErr ? `<div class="nx-warn">${esc(presetsErr)}</div>` : ""}
-          ${cards || (presetsErr ? "" : `<div class="nx-empty">No presets yet.</div>`)}`;
+          ${cards || (presetsErr ? "" : `<div class="nx-empty">No presets yet.</div>`)}
+          ${setupBody()}`;
+      };
+
+      // Export, Import and Restore a backup, under the presets
+      const some = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+      // what Add and Bring back leave alone, where yours is different
+      const behind = (b, upload) => {
+        const what = [b.story && some(b.story, "Story prompt"), b.settings && "settings"].filter(Boolean).join(" and ");
+        return what ? ` Only ${upload ? "Replace mine" : "Go back to this"} brings what is different in: ${what}.` : "";
+      };
+      const setupBody = () => {
+        const btn = (act, label, title, cls = "") =>
+          `<button class="nx-btn sm${cls}" data-setup="${act}" title="${esc(title)}"${setupBusy ? " disabled" : ""}>${label}</button>`;
+        const upload = setup?.text !== undefined;
+        let box = "";
+        if (setup?.list) {
+          const row = (b) => `<option value="${esc(b.name)}"${setup.backup === b.name ? " selected" : ""}>${esc(b.day ? `Start of ${b.when}` : `${b.when}, before a change`)}</option>`;
+          box = setup.list.length
+            ? `<select class="nx-in" data-setpick aria-label="Backup"${setupBusy ? " disabled" : ""}><option value="">Pick a backup...</option>${setup.list.map(row).join("")}</select>`
+            : `<div class="nx-note">No backups yet. Nexus makes the first one when you change something.</div>`;
+        }
+        if (setup?.sum) {
+          const s = setup.sum, i = s.inside, more = s.different.length - 8;
+          const holds = [i.presets && some(i.presets, "preset"), i.prompts && some(i.prompts, "system prompt"), i.story && some(i.story, "Story prompt"),
+            i.looks && some(i.looks, "look"), i.settings && "settings"].filter(Boolean).join(", ") || "nothing";
+          box += `<div class="nx-note" data-setsum><b>${esc(upload ? setup.name : "This backup")}</b>: ${esc(holds)}.
+              ${upload ? `New: ${s.new}. Already here: ${s.here}.` : `Missing here: ${s.new}.`}
+              ${s.different.length ? `Add gives these a number, because yours are different: ${esc(s.different.slice(0, 8).join(", "))}${more > 0 ? ` and ${more} more` : ""}.` : ""}
+              ${s.full ? `No room to add ${some(s.full, "look")}: 24 is the most.` : ""}
+              ${s.skipped > s.full ? `Can't be used here: ${s.skipped - s.full}.` : ""}${esc(behind(s.behind, upload))}</div>
+            <div class="nx-row">${upload
+              ? btn("add", "Add to mine", "Adds what is new and changes nothing you have", " primary") + btn("replace", "Replace mine", "Your presets, looks, system prompts and settings become the file's. Yours are backed up first.", " danger")
+              : btn("missing", "Bring back what is missing", "Only presets, system prompts and looks whose names are not here now", " primary") + btn("replace", "Go back to this", "Everything becomes as it was in this backup. What you have now is backed up first.", " danger")}</div>`;
+        }
+        return `<div class="nx-sub-head">Export and backups</div>
+          <div class="nx-row">${btn("export", "Export", "Download your presets, looks, system prompts and settings as one file")}${btn("import", "Import", "Bring in a file made with Export")}${btn("restore", "Restore a backup", "Nexus makes a backup on days you change something, and before each delete, import or restore")}
+            <input type="file" accept=".json,application/json" data-setfile aria-label="Setup file" hidden/></div>
+          ${box}
+          ${setup ? `<div class="nx-row">${btn("cancel", "Cancel", "Change nothing")}</div>` : ""}
+          ${setupBusy || setupMsg ? `<div class="nx-msg${setupErr ? " err" : ""}" data-setmsg>${esc(setupBusy || setupMsg)}</div>` : ""}
+          <div class="nx-note">API keys you type under Enhancer are never in the file or the backups. Share an exported file, not a backup: a backup keeps what you typed into a plugin, a key too.</div>`;
       };
 
       let themeEd = null;           // your own look being made or changed
@@ -3543,7 +3586,7 @@ app.registerExtension({
         if (!topic) at.classList.add("found");
       };
       const BASE_SECTIONS = [
-        { key: "presets", label: "Presets", keys: "preset save load rename delete order setup",
+        { key: "presets", label: "Presets", keys: "preset save load rename delete order setup export import backup restore",
           sum: () => presets.length ? `${presets.length} saved` : "none saved", body: presetBody },
         { key: "model", label: "Model", keys: "model diffusion gguf text encoder clip vae audio unload free memory gpu graphics card second",
           sum: () => [shortName(st.model_file) || "no model", st.clip_file ? shortName(st.clip_file) : ""].filter(Boolean).join(" · "),
@@ -4042,6 +4085,10 @@ app.registerExtension({
           pn.addEventListener("keydown", (e) => { e.stopPropagation(); if (enter(e)) savePreset(); });
         }
         scope.querySelector("[data-psave]")?.addEventListener("click", (e) => { e.stopPropagation(); savePreset(); });
+        $$("[data-setup]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); setupDo(b.dataset.setup); });
+        const setFile = scope.querySelector("[data-setfile]"), setPick = scope.querySelector("[data-setpick]");
+        if (setFile) { stop(setFile); setFile.onchange = () => { if (setFile.files[0]) openSetup(setFile.files[0]); }; }
+        if (setPick) { stop(setPick); setPick.onchange = () => pickBackup(setPick.value); }
         $$("[data-pload]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loadPreset(b.dataset.pload); });
         $$("[data-ppick]").forEach(keyPress);
         $$("[data-ppick]").forEach((el) => el.onclick = (e) => {
@@ -5324,6 +5371,77 @@ app.registerExtension({
           errorText = "Preset order not saved: " + e.message; renderStrip();
           await loadPresets(); renderRail();
         }
+      };
+
+      // ---- export, import and backups (nexus_setup.py) ----
+      const setupWork = async (what, work) => {
+        setupBusy = what; setupMsg = ""; setupErr = false; renderRail();
+        try {
+          await flushLLM();          // a save still on its way belongs in it, and must not land after it
+          setupMsg = await work() || "";
+        } catch (e) { setupErr = true; setupMsg = String(e.message || e); }
+        setupBusy = "";
+        if (!removed) renderRail();
+      };
+      const fromSetup = async (path) => {
+        const r = await api.fetchApi(`${BASE}/setup/${path}`, { timeoutMs: null, cache: "no-store" });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+        return r;
+      };
+      const unread = (n) => ` ${some(n, "system prompt file")} can't be read`;
+      const exportSetup = async () => {
+        const r = await fromSetup("export"), file = new Blob([await r.text()], { type: "application/json" });
+        const now = new Date(), two = (n) => String(n).padStart(2, "0");
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(file);
+        a.download = `Nexus setup ${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}.json`;
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        const left = Number(r.headers.get("X-Nexus-Left-Out")) || 0;
+        return `Your browser saves it as ${a.download}.${left ? `${unread(left)} and ${left === 1 ? "is" : "are"} not in it.` : ""}`;
+      };
+      const openSetup = (file) => setupWork("Reading the file...", async () => {
+        setup = null;
+        if (file.size > 10 * 1024 * 1024) throw new Error("The file is larger than 10 MB.");
+        const text = await file.text();
+        setup = { name: file.name, text, sum: await post("/setup/import", { text, mode: "add" }) };
+      });
+      const pickBackup = (name) => setupWork("Reading the backup...", async () => {
+        setup = { list: setup?.list || [], backup: name };
+        if (name) setup.sum = await post("/setup/import", { backup: name, mode: "missing" });
+      });
+      const bringIn = (mode) => setupWork(mode === "replace" ? "Replacing your setup..." : "Adding...", async () => {
+        const { text, backup } = setup, upload = text !== undefined;
+        let d;
+        try { d = await post("/setup/import", { ...(upload ? { text } : { backup }), mode, sure: true }); }
+        catch (e) {
+          // it can have stopped after the settings: read them again, or the
+          // next change here would save the old ones over them
+          PREFS_LOADED = false;
+          await loadPrefs(); await loadPresets(); loadLLM();
+          throw e;
+        }
+        setup = null; presetName = ""; confirmDel = null; renaming = null;
+        PREFS = mergePrefs(PREFS, d.prefs);
+        tellPrefs();
+        await loadPresets(); loadLLM();
+        const rest = `${d.skipped ? ` Left out: ${d.skipped}.` : ""}${d.left_out ? `${unread(d.left_out)} and stayed as ${d.left_out === 1 ? "it was" : "they were"}.` : ""}${
+          d.backup ? ` What you had is in the backup of ${d.backup}.` : ""}`;
+        if (mode !== "replace") {
+          const not = behind(d.behind, upload);
+          return `${d.new ? `Added: ${d.new}.` : d.skipped || not ? "Nothing was added." : "Nothing to add, it is all here."}${rest}${not}`;
+        }
+        return `Done.${rest} Reload any other open ComfyUI tab${upload ? ", and type your API keys under Enhancer" : ""}.`;
+      });
+      const setupDo = (act) => {
+        if (setupBusy) return;
+        if (act === "import") scope.querySelector("[data-setfile]")?.click();
+        else if (act === "cancel") { setup = null; setupMsg = ""; renderRail(); }
+        else if (act === "export") setupWork("Making the file...", exportSetup);
+        else if (act === "restore") setupWork("Looking for backups...", async () => {
+          setup = { list: (await (await fromSetup("backups")).json()).backups };
+        });
+        else bringIn(act);
       };
 
 

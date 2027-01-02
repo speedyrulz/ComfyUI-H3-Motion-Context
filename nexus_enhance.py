@@ -115,6 +115,15 @@ def read_prompt(user_root, kind, name=""):
         return f.read().strip()
 
 
+def prompt_file(path):
+    """A prompt file's text, or None when it is empty or can't be read."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def prompt_used(user_root, kind, name=""):
     """The name of the system prompt read_prompt really reads: the saved
     one when its file is there and has text, else the built-in one."""
@@ -142,20 +151,20 @@ def save_prompt(user_root, kind, name, text, as_new=False):
         raise ValueError("The system prompt is empty.")
     if len(text) > TEXT_MAX:
         raise ValueError("The system prompt is too long.")
-    d = user_prompt_dir(user_root, kind)
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, name + ".txt")
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text + "\n")
-    os.replace(tmp, p)
+    p = os.path.join(user_prompt_dir(user_root, kind), name + ".txt")
+    store._keep(user_root)
+    if os.path.isfile(p) and prompt_file(p) != text:
+        store._keep(user_root, before=True)
+    store._write_text(p, text + "\n", "\n")
     return name
 
 
 def delete_prompt(user_root, kind, name):
     name = clean_name(name)
     p = os.path.join(user_prompt_dir(user_root, kind), name + ".txt")
+    store._keep(user_root)
     if os.path.isfile(p):
+        store._keep(user_root, before=True)
         os.remove(p)
         return True
     return False
