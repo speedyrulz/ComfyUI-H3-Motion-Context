@@ -319,8 +319,10 @@ def set_approved(pid, revision):
 
 def load_progress(pid):
     """{"shots": the clip made for each, "failed": {shot id: {"kind": "render"
-    or "upscale", "text"}}, "last_error", "running"}."""
-    out = {"shots": {}, "failed": {}, "last_error": None, "running": None}
+    or "upscale", "text"}}, "away": {worker id: {"shot", "kind", "job",
+    "prompt", "key"}}, the shot each worker has, "last_error", "running"}."""
+    out = {"shots": {}, "failed": {}, "away": {}, "last_error": None,
+           "running": None}
     path = os.path.join(project_dir(pid), PROGRESS_FILE)
     with LOCK:
         try:
@@ -332,7 +334,7 @@ def load_progress(pid):
             log.warning("[MusicVideo] %s: %s", path, e)
             return out
     out.update({k: data[k] for k in out if k in data})
-    for k in ("shots", "failed"):
+    for k in ("shots", "failed", "away"):
         if not isinstance(out[k], dict):
             out[k] = {}
     return out
@@ -385,6 +387,22 @@ def clear_failed(pid, kind, shot_ids):
                 if k in known and isinstance(v, dict)
                 and not (k in shot_ids and v.get("kind") == kind)}
         return _progress(pid, change)
+
+
+def set_away(pid, worker, note, job=None):
+    """Notes which shot a worker has (mv_farm.NOTE). None: it has done with
+    that job. A later note stays. Only the worker that was given a shot last
+    keeps a key for it: one that is off must not stand in its way."""
+    def change(progress):
+        if note is not None:
+            for other in progress["away"].values():
+                if note.get("key") and isinstance(other, dict) and all(
+                        other.get(k) == note[k] for k in ("shot", "kind")):
+                    other["key"] = None
+            progress["away"][worker] = note
+        elif (progress["away"].get(worker) or {}).get("job") == job:
+            progress["away"].pop(worker, None)
+    return _progress(pid, change)
 
 
 def set_running(pid, running=None):

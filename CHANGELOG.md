@@ -8,6 +8,27 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.18.0 - 2027-01-02
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**H3 Music Video: after a crash, a worker's shot is picked up**
+
+- If ComfyUI on this PC crashes while workers are rendering or upscaling, start it again
+  and press the button again. A shot a worker finished meanwhile is fetched, and one it
+  is still making is waited for instead of started again.
+- The same goes when a worker was only out of reach for a while: it carries on with its
+  shot if no other card has begun it.
+- This saves at most one shot for each worker, and only when the worker keeps running:
+  one on another PC or in the cloud, or a local one with Distributed's option to stop
+  workers together with the master switched off.
+- A result is only used when the shot would be made exactly the same today. If you
+  changed the shot, the settings or the clip before it, the worker stops the old shot and
+  it is made again. After an update of this pack it is made again too.
+- A worker that does not stop an old shot when told to is left out after about a minute,
+  so no job waits for it forever.
+
 ## 1.17.0 - 2027-01-02
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,

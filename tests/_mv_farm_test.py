@@ -1117,8 +1117,38 @@ def back_checks(m, a, b):
         cuts(3)
         a.set(hold=["*"])
         m.use(a)
-        # by the second greeting it was told in vain to stop its shot
-        jobs, real, hears[0] = [], F.Client.submit, 2
+        heard = []
+        hears[0] = 2
+
+        def look(e):
+            if starts("s2", "GPU A")(e):
+                heard.append(1)
+                if len(heard) == 1:
+                    deaf.add(a)
+                else:
+                    a.set(hold=[])
+        m.on = look
+        held = until(lambda: made_by_a() == 2)
+        with this_pc_first(m):
+            out = m.job()
+        hears[0], now = 0, a.set()
+        check("a worker that is silent for a while gets shots again",
+              held == [True] and out["gpus"] == {"This PC": 1, "GPU A": 2},
+              (held, out))
+        check("and goes on with the shot it is still making, when that is "
+              "free", m.spans()["s2"][2] == "GPU A" and m.right("s2")
+              and now["interrupts"] == [] and sum(
+                  e[0] == "start" for e in now["log"]) == 2, now["log"])
+        lines = [e["left_out"] for e in m.events if "left_out" in e]
+        check("the panel's line says why, and goes away",
+              any(x and "does not answer" in x[0]["why"] for x in lines)
+              and lines[-1] == [] and out["notes"] == [], lines)
+
+        # the same, and another GPU makes its shot meanwhile
+        cuts(3)
+        a.set(hold=["prompt 2"])
+        m.use(a)
+        jobs, real = [], F.Client.submit
 
         def submit(self, jid, job):
             jobs.append(jid)
@@ -1128,26 +1158,26 @@ def back_checks(m, a, b):
         def look(e):
             if starts("s2", "GPU A")(e):
                 deaf.add(a)
-            elif starts("s3", "GPU A")(e):
-                a.set(hold=[])
+            elif e.get("shot") == "s2" and e["gpu"] == "This PC":
+                deaf.clear()
         m.on = look
-        held = until(made_by_a)
+        held = []
+
+        def hook(kind, st, send):
+            held.append(wait(made_by_a if held else lambda: any(
+                is_out(e) for e in m.events)))
+        m.hook = hook
         with this_pc_first(m):
             out = m.job()
-        F.Client.submit, hears[0] = real, 0
+        F.Client.submit = real
         spans = m.spans()
-        check("a worker that is silent for a while gets shots again",
-              held == [1] and out["gpus"] == {"This PC": 2, "GPU A": 1}
-              and spans["s3"][2] == "GPU A", (held, out, spans))
-        check("the shot it dropped out of is left to another GPU",
-              spans["s2"][2] == "This PC" and m.right("s2"), spans)
-        check("the shot it was still making for nobody is stopped",
-              a.set()["interrupts"] == jobs[:1], (a.set()["interrupts"],
-                                                  jobs))
-        lines = [e["left_out"] for e in m.events if "left_out" in e]
-        check("the panel's line says why, and goes away",
-              any(x and "does not answer" in x[0]["why"] for x in lines)
-              and lines[-1] == [] and out["notes"] == [], lines)
+        check("a shot another GPU began meanwhile stays there",
+              held == [True, 1] and out["gpus"] == {"This PC": 2, "GPU A": 1}
+              and m.right("s2"), (held, out, spans))
+        check("and the worker, which still makes it for nobody, stops it",
+              a.set()["interrupts"] == jobs[:1]
+              and m.J.load_progress(m.id)["away"] == {},
+              (a.set()["interrupts"], jobs))
 
         # a new instance id
         cuts(3)
@@ -1372,17 +1402,397 @@ def back_checks(m, a, b):
     bad = []
 
     def answer(path, data=None, timeout=None, **query):
+        asked.append(path.split("/")[-1])
         for end, error in bad:
             if path.endswith(end):
                 raise error
         return {"queue_running": [[1, "p"]]}
-    c.once, got = answer, []
+    c.once, got, asked = answer, [], []
     for bad[:] in ([], [("/interrupt", F.NoAnswer())],
                    [("/interrupt", F.Refused("no"))],
                    [("forget", F.Refused("no"))], [("", F.NoAnswer())]):
         got.append(c.cancel("j", "p"))
     check("a shot counts as taken back only when the worker heard all of it",
           got == [True] + [False] * 4, got)
+    bad[:], asked[:] = [("/interrupt", F.Refused("no"))], []
+    c.cancel("j", "p")
+    check("one it does not stop is not thrown away there", asked
+          == ["queue", "queue", "interrupt"], asked)
+
+
+def crash(m, when, kind="render", **more):
+    """A job whose ComfyUI dies at the first event that fits: nobody tells
+    the workers, and nothing is cleared up."""
+    F = m.F
+    keep = F.Farm._close, F.Farm._recall
+
+    def die(self):
+        with self.lock:
+            self.closed = True
+            self.stop.set()
+            self.lock.notify_all()
+        for _, t in self.threads:
+            t.join(10)
+    F.Farm._close, F.Farm._recall = die, lambda *a: None
+    on(m, when, lambda e: base.STOP.__setitem__(0, True))
+    try:
+        m.job(kind, error=True, **more)
+    finally:
+        F.Farm._close, F.Farm._recall = keep
+        base.STOP[0] = False
+    assert type(m.error) is base.Interrupted, m.error
+    return m.J.load_progress(m.id)["away"]
+
+
+def crash_checks(m, a, b):
+    """ComfyUI on this PC ends, the worker goes on."""
+    F = m.F
+    keep = F.Client.once, F.BACK, F.QUEUED, F.STILL
+    deaf, numb = [], []
+
+    def once(self, path, *args, **more):
+        if deaf:
+            raise F.NoAnswer()
+        if numb and path == "/interrupt":
+            if numb[0]:
+                return {}           # taken, but the shot never looks
+            raise F.Refused("no")
+        return keep[0](self, path, *args, **more)
+    F.Client.once = once
+
+    def away():
+        return m.J.load_progress(m.id)["away"]
+
+    def begun(name, *workers):
+        return sum(e[0] == "start" and e[2] == name
+                   for w in workers or (a,) for e in w.set()["log"])
+
+    def begin(cuts, *hold, master=False):
+        a.reset(), b.reset()
+        a.set(hold=list(hold))
+        m.project(cuts)
+        m.use(a, master=master)
+    three = [(60 * k, CUT, {}) for k in range(3)]
+    run = [(0, CUT, {}), (60, ON, {})]
+    try:
+        begin(three, "*")
+        sent, real = [], F.Client.submit
+
+        def submit(self, jid, job):
+            sent.append(away().get("0", {}).get("job") == jid)
+            return real(self, jid, job)
+        F.Client.submit = submit
+        got = crash(m, starts("s1"))
+        F.Client.submit = real
+        note = got.get("0") or {}
+        text = json.dumps(got)
+        check("the project notes which worker has which shot, before it is "
+              "sent",
+              sent == [True] and list(got) == ["0"]
+              and set(note) == set(F.NOTE)
+              and (note["shot"], note["kind"]) == ("s1", "render")
+              and note["job"] == note["prompt"], got)
+        check("but not where the worker is", "http" not in text
+              and "127.0.0.1" not in text and str(a.port) not in text, text)
+        m.use(a)
+        on(m, starts("s1", "GPU A"), lambda e: a.set(hold=[]))
+        with this_pc_first(m):
+            out = m.job()
+        check("after a crash the shot a worker is still making is waited "
+              "for, and this PC begins another", begun("prompt 1") == 1
+              and m.made()[0] == "prompt 2" and m.right("s1")
+              and m.spans()["s1"][2] == "GPU A" and a.set()["interrupts"]
+              == [] and set(m.status().values()) == {"done"}, (out, m.made()))
+        check("and the note is gone", away() == {}, away())
+
+        begin(three, "*")
+        crash(m, starts("s1"))
+        a.set(hold=[])
+        a.until(lambda s: s["queue"] == [0, 0])
+        out = m.job()
+        check("a shot the worker finished meanwhile is only fetched",
+              begun("prompt 1") == 1 and m.right("s1")
+              and out["gpus"] == {"GPU A": 3} and away() == {}, out)
+
+        # the worker is off
+        begin(three[:2], "*")
+        crash(m, starts("s1"))
+        deaf.append(1)
+        m.use(a)
+        out = m.job()
+        del deaf[:]
+        check("nothing waits for a worker that is off", out["gpus"]
+              == {"This PC": 2} and list(away()) == ["0"], (out, away()))
+        m.change(lambda p: p["shots"][1].update(prompt="x"))
+        a.set(hold=[])
+        a.until(lambda s: s["queue"] == [0, 0])
+        m.use(a, master=False)
+        out = m.job(shots="changed")
+        check("a note about a shot that is finished does no harm",
+              out["gpus"] == {"GPU A": 1} and away() == {}, (out, away()))
+
+        # A takes back what B was given meanwhile, and had to leave
+        begin(three[:1], "*")
+        note = crash(m, starts("s1"))["0"]
+        real, seen = F.Farm._old_state, []
+
+        def state(gpu, job):
+            m.J.set_away(m.id, "1", dict(note, job="b"))
+            return real(gpu, job)
+        F.Farm._old_state = staticmethod(state)
+        on(m, starts("s1"), lambda e: (seen.append(away()),
+                                       a.set(hold=[])))
+        try:
+            m.job()
+        finally:
+            F.Farm._old_state = staticmethod(real)
+        check("a worker that takes its shot over is the last one again",
+              seen and seen[0]["0"] == note and seen[0]["1"]["key"] is None
+              and begun("prompt 1") == 1, seen)
+
+        # something changed after the crash
+        for text, change, cuts, shot in (
+                ("another prompt", lambda p: p["shots"][0].update(
+                    prompt="new words"), run, "s1"),
+                ("another seed", lambda p: p["shots"][0].update(
+                    seed=9), run, "s1"),
+                ("another clip before it", None, run, "s2")):
+            begin(cuts, "prompt " + shot[1])
+            a.set(own_ids=shot == "s1")
+            old = crash(m, starts(shot))["0"]
+            if change:
+                m.change(change)
+            else:
+                # made again here; that job leaves the worker alone
+                m.change(lambda p: p["shots"][0].update(prompt="x"))
+                m.job(shots=["s1"], gpus="this")
+            kept = away() == {"0": old} and not a.set()["interrupts"]
+            a.set(hold=["prompt " + shot[1]])
+            on(m, starts(shot, "GPU A"), lambda e: a.set(hold=[]))
+            out = m.job()
+            now = a.until(lambda s: s["queue"] == [0, 0])
+            check("%s: the old result is not used, and the shot is made "
+                  "again" % text, kept and m.right(shot) and sum(
+                      e[0] == "start" and e[2] in ("prompt " + shot[1],
+                                                   "new words")
+                      for e in now["log"]) == 2 and m.right("s2")
+                  and set(m.status().values()) == {"done"}
+                  and away() == {}, (kept, out, now["log"]))
+            if change:
+                check("%s: the note has an older ComfyUI's own prompt id"
+                      % text, old["job"] != old["prompt"] and old["prompt"]
+                      in now["interrupts"], (old, now["interrupts"]))
+
+        # the shot before the one the worker has is to be made again
+        begin(run, "prompt 2")
+        old = crash(m, starts("s2"))["0"]
+        m.change(lambda p: p["shots"][0].update(prompt="x"))
+        seen = []
+
+        def look(e):
+            if e.get("shot") == "s1" and not seen:
+                seen.append(list(a.set()["interrupts"]))
+            if starts("s2")(e):
+                a.set(hold=[])
+        m.on = look
+        out = m.job(shots="changed")
+        check("a shot whose place in the run has not come is stopped as soon "
+              "as the worker answers", seen == [[old["prompt"]]]
+              and m.right("s2"), (seen, out))
+
+        # Stop, heard and not heard
+        begin(three[:1], "*")
+        on(m, starts("s1"), lambda e: base.STOP.__setitem__(0, True))
+        m.job(error=True)
+        base.STOP[0] = False
+        check("Stop clears the note when the worker heard it", away() == {}
+              and a.until(lambda s: s["queue"] == [0, 0])["interrupts"],
+              away())
+        begin(three[:1], "*")
+        on(m, starts("s1"), lambda e: (deaf.append(1),
+                                       base.STOP.__setitem__(0, True)))
+        m.job(error=True)
+        base.STOP[0] = False
+        kept = list(away())
+        del deaf[:]
+        a.set(hold=[])
+        m.job()
+        check("and keeps it when it did not: the next job uses the result",
+              kept == ["0"] and begun("prompt 1") == 1 and m.right("s1")
+              and away() == {}, (kept, away()))
+        begin(three[:1], "*")
+        numb.append(False)
+        on(m, starts("s1"), lambda e: base.STOP.__setitem__(0, True))
+        m.job(error=True)
+        base.STOP[0] = False
+        del numb[:]
+        on(m, starts("s1"), lambda e: a.set(hold=[]))
+        out = m.job()
+        check("so it does when the worker refused to stop",
+              begun("prompt 1") == 1 and out["gpus"] == {"GPU A": 1}
+              and m.right("s1") and away() == {}, (out, away()))
+
+        # A fell silent in the shot, and B has it when this PC crashes
+        begin(three[:2], "*")
+        b.set(hold=["*"])
+        crash(m, starts("s1"))
+        off, real = "http://127.0.0.1:9", F.greet
+        m.use(off, b, master=False)
+        got = crash(m, starts("s1", "GPU B"))
+        check("only the worker that was given a shot last can have it kept",
+              [got[k].get("key") is None for k in "01"] == [True, False],
+              got)
+        m.use(off, b)
+
+        def slow(client, seen, name):
+            # a PC that is off takes long to be found out
+            if name == "GPU A":
+                time.sleep(1.5)
+            return real(client, seen, name)
+        F.greet = slow
+        on(m, starts("s1", "GPU B"), lambda e: b.set(hold=[]))
+        try:
+            out = m.job()
+        finally:
+            F.greet = real
+        check("a worker that is off does not cost another one its shot",
+              begun("prompt 1", b) == 1 and b.set()["interrupts"] == []
+              and m.spans()["s1"][2] == "GPU B" and m.right("s1"),
+              (out, b.set()["log"]))
+
+        # what the worker has hangs there, and it never lets go
+        F.BACK, F.QUEUED, F.STILL = 0.1, 0.2, 0.5
+        for text, change in (
+                ("the shot kept for it", lambda p: None),
+                ("an old shot that is not wanted", lambda p:
+                 p["shots"][0].update(prompt="new words"))):
+            for heard in (True, False):
+                begin(three, "*")
+                crash(m, starts("s1"))
+                m.change(change)
+                numb[:] = [heard]
+                late = []
+                guard = threading.Timer(30, lambda: (late.append(1),
+                                                     a.set(hold=[])))
+                guard.start()
+                out = m.job()
+                guard.cancel()
+                check("no job waits for a worker that hangs in %s (Stop %s)"
+                      % (text, "heard" if heard else "refused"),
+                      not late and out["gpus"] == {"This PC": 3}
+                      and begun("prompt 1") == 1, (late, out))
+                check("and it is never taken over after that", [
+                    n.get("key") for n in away().values()]
+                    == [None] * (not heard), away())
+                del numb[:]
+                a.set(hold=[])
+                a.until(lambda s: s["queue"] == [0, 0])
+        # found useless before the worker is given anything
+        for heard in (True, False):
+            begin(run, "prompt 2")
+            crash(m, starts("s2"))
+            m.change(lambda p: p["shots"][0].update(prompt="x"))
+            numb[:], late = [heard], []
+            guard = threading.Timer(15, lambda: (late.append(1),
+                                                 a.set(hold=[])))
+            guard.start()
+            out = m.job(shots="changed")
+            guard.cancel()
+            check("this PC makes the shots when the only worker hangs in an "
+                  "old one (Stop %s)" % ("heard" if heard else "refused"),
+                  not late and out["gpus"] == {"This PC": 2}
+                  and F.BUSY in out["notes"][0], (late, out))
+            del numb[:]
+            a.set(hold=[])
+            a.until(lambda s: s["queue"] == [0, 0])
+        F.BACK, F.QUEUED, F.STILL = keep[1:]
+
+        # a file somebody wrote in
+        begin(three[:1])
+        for bad in (5, {}, {"shot": "s1", "kind": "render", "job": 5,
+                            "prompt": "x", "key": "x"},
+                    dict.fromkeys(F.NOTE, "x"),
+                    dict.fromkeys(F.NOTE, "x") | {"shot": "s1",
+                                                 "kind": "render"}):
+            m.J.set_away(m.id, "0", bad)
+            m.change(lambda p: p["shots"][0].update(
+                prompt=p["shots"][0]["prompt"] + "x"))
+            out = m.job(shots="changed")
+            check("a note that cannot be read is none: %r" % (bad,),
+                  out["gpus"] == {"GPU A": 1} and out["notes"] == []
+                  and away() == {}, (out, away()))
+
+        # upscales
+        begin(three[:2])
+        m.job()
+        m.job("upscale")
+        m.change(lambda p: p["settings"].update(upscale_steps=7))
+        a.reset()
+        a.set(hold=["*"])
+        got = crash(m, starts("s1"), "upscale")
+        a.set(hold=[])
+        a.until(lambda s: s["queue"] == [0, 0])
+        m.job("upscale")
+        root, clip, x = manifest(m, "s1")
+        check("an upscale is taken over too", got["0"]["kind"] == "upscale"
+              and sum(e[0] == "start" for e in a.set()["log"]) == 2
+              and x["settings"]["sigmas"] == 7 and x["mv_gpu"] == "GPU A"
+              and away() == {}, (got, a.set()["log"]))
+        # afterwards only this PC may make it: its latent still fits
+        m.change(lambda p: p["settings"].update(upscale_steps=6))
+        a.reset()
+        a.set(hold=["*"])
+        got = crash(m, starts("s1"), "upscale")
+        m.change(lambda p: p["settings"].update(upscale_steps=7, crf=20))
+        out = m.job("upscale")
+        now = a.until(lambda s: s["queue"] == [0, 0])
+        check("one that only this PC may make now does not wait for the "
+              "worker, which is stopped", out["gpus"] == {"This PC": 2}
+              and now["interrupts"] == [got["0"]["prompt"]]
+              and away() == {}, (out, now["interrupts"]))
+
+        # one that carries on from an upscale that is current
+        begin(run)
+        m.job()
+        m.job("upscale", shots=["s1"])
+        a.reset()
+        a.set(hold=["*"])
+        crash(m, starts("s2"), "upscale")
+        m.use(a)
+        on(m, starts("s2"), lambda e: a.set(hold=[]))
+        out = m.job("upscale")
+        now = a.until(lambda s: s["queue"] == [0, 0])
+        check("so is one that is not the first of its run, also when this PC "
+              "takes part", out["gpus"] == {"GPU A": 1}
+              and now["interrupts"] == [] and away() == {} and sum(
+                  e[0] == "start" for e in now["log"]) == 1,
+              (out, now["log"]))
+
+        # a job of the other kind leaves the note alone
+        begin(three[:2])
+        m.change(lambda p: p["settings"].update(crf=20))
+        m.job()
+        m.job("upscale")
+        m.change(lambda p: p["shots"][0].update(prompt="words"))
+        a.reset()
+        a.set(hold=["*"])
+        got = crash(m, starts("s1"), shots="changed")
+        m.change(lambda p: p["settings"].update(crf=21))
+        out = m.job("upscale")
+        check("a job of the other kind leaves the shot alone",
+              out["gpus"] == {"This PC": 2} and away() == got
+              and a.set()["interrupts"] == [], (out, away()))
+        m.change(lambda p: p["settings"].update(crf=20))
+        a.set(hold=[])
+        m.job(shots="changed")
+        check("and the next Render has it", begun("words") == 1
+              and m.right("s1") and away() == {}, a.set()["log"])
+    finally:
+        F.Client.once, F.BACK, F.QUEUED, F.STILL = keep
+        base.STOP[0] = False
+        m.on = lambda e: None
+        a.reset(), b.reset()
+        a.until(lambda s: s["queue"] == [0, 0])
 
 
 def queue_checks(m, a):
@@ -2454,7 +2864,7 @@ def rule_checks(m):
             return self.before
 
     def farm(states, takes_part=True, before=None, where=F.ANY, failed=(),
-             first=False, quants=True, lost=()):
+             first=False, quants=True, lost=(), held=None):
         """states: one for each worker, the first of which has its own."""
         job = Job()
         job.before, job.at = before and list(before), where
@@ -2473,6 +2883,9 @@ def rule_checks(m):
         f.shots[0].failed = [every[k] for k in failed]
         f.shots[0].lost = [every[k] for k in lost]
         f.shots[0].first = first
+        # out of use ends it, as _leave_out does
+        if held and not every[held].out:
+            every[held].held = f.shots[0]
         return f, every
 
     def takers(f, every):
@@ -2485,13 +2898,14 @@ def rule_checks(m):
     stuck, risked, count = [], [], 0
     F.log.disabled = True       # a traceback for each shot that is given up
     for states in itertools.product(("new", "idle", "busy", "out"), repeat=2):
-        for part, before, where, failed, first, lost in itertools.product(
+        for (part, before, where, failed, first, lost,
+             held) in itertools.product(
                 (True, False), (None, own, theirs, ("other", 1)),
                 (F.ANY, F.HERE), ((), (0,), (1,), (2,), (1, 2)),
-                (False, True), ((), (1,), (2,), (1, 2))):
-            state = (states, part, before, where, failed, first, lost)
+                (False, True), ((), (1,), (2,), (1, 2)), (None, 1, 2)):
+            state = (states, part, before, where, failed, first, lost, held)
             f, every = farm(states, part, before, where, failed, first,
-                            lost=lost)
+                            lost=lost, held=held)
             shot = f.shots[0]
             shot.where = where
             if failed and not f._others(shot):
@@ -2502,7 +2916,9 @@ def rule_checks(m):
             # a GPU that is not ready says so soon, or is out; one that is
             # busy is asked again. Everybody else takes the shot when asked.
             come = [g for g in f._others(shot) if f._next(g) is shot]
-            idle = [g for g in come if g.ready and not g.busy]
+            # The one it is kept for is not asked whether it is free.
+            idle = [g for g in come if g.ready
+                    and (not g.busy or g.held is shot)]
             soon = [g for g in f._others(shot) if not g.ready]
             there = [g for g in f._others(shot) if g.ready and not g.busy]
             if not (idle or soon or come and not there):
@@ -2512,7 +2928,7 @@ def rule_checks(m):
                 risked.append(state)
     F.log.disabled = False
     check("in none of %d states a shot waits for nobody" % count,
-          count > 2000 and not stuck, stuck[:3])
+          count > 6000 and not stuck, stuck[:3])
     check("and a GPU that dropped out of a shot gets it only when no other "
           "will come for it", not risked, risked[:3])
     for text, more, want in (
@@ -2535,6 +2951,14 @@ def rule_checks(m):
                 takes_part=False, lost=(1, 2)), [0, 1, 1]),
             ("A did, and it failed on this PC: B", dict(
                 before=own, lost=(1,), failed=(0,)), [0, 0, 1]),
+            ("it is kept for B, whatever model it wants", dict(
+                before=own, held=2), [0, 0, 1]),
+            ("kept for A, which dropped out of it: A", dict(
+                lost=(1,), held=1), [0, 1, 0]),
+            ("kept for B, where it may not be made: this PC", dict(
+                where=F.HERE, held=2), [1, 0, 0]),
+            ("kept for B, where it failed: this PC has the last try", dict(
+                quants=False, failed=(2,), held=2), [1, 0, 0]),
             ("no model of its own in use: as before", dict(
                 before=own, quants=False), [1, 1, 1])):
         f, every = farm(("idle", "idle"), **more)
@@ -2548,6 +2972,101 @@ def rule_checks(m):
             ("everybody is out: this PC", ("out", "out"), [1])):
         got = takers(*farm(states, before=own))
         check("who may make it: " + text, got == want, got)
+    # what has to be the same for a shot to be taken over
+    parcel = F.Parcel("render", {"clip": 1, "sampled": 50}, "")
+    parcel.job.update(state={"seed": 1}, files=[{"role": "ref", "n": None,
+                                                 "ext": "png", "hash": "a"}])
+    gpu = types.SimpleNamespace(want={"weights": [["model", "m", 1]],
+                                      "patches": []}, record=None)
+    keys, version = [parcel.key(gpu)], m.W.VERSION
+    same = parcel.key(gpu) == keys[0]
+    for change in (lambda: parcel.job["state"].update(seed=2),
+                   lambda: parcel.job["files"][0].update(hash="b"),
+                   lambda: parcel.job["files"][0].update(role="slot"),
+                   lambda: gpu.want["weights"][0].__setitem__(2, 2),
+                   lambda: gpu.want["patches"].append("sparse"),
+                   lambda: setattr(gpu, "record", ["m", 3]),
+                   lambda: setattr(parcel, "length", [1, 2]),
+                   lambda: setattr(m.W, "VERSION", "0")):
+        change()
+        keys.append(parcel.key(gpu))
+    m.W.VERSION = version
+    check("another setting, file, model, patch, song length or version of "
+          "this pack is another shot", same and len(set(keys)) == 9, keys)
+    # two workers have the same shot: it is kept for one of them
+    f, every = farm(("new", "new"), quants=False)
+    f.job.rows = f.job.todo
+    for g in every[1:]:
+        g.note = {"shot": "s2", "kind": "render", "job": "j", "prompt": "p",
+                  "key": "k"}
+    got = [f._claim(g) for g in every[1:]]
+    check("a shot two workers have is kept for one", got == [True, False]
+          and takers(f, every) == [0, 1, 0], got)
+    f._leave_out(every[1], "x", 1.0)
+    check("and for nobody once that one is out", takers(f, every) == [1, 1],
+          takers(f, every))
+    check("so the other one can have it", f._claim(every[2]) is True
+          and takers(f, every) == [0, 1], takers(f, every))
+    # one that was out and answers, with something in its queue
+    for text, queue, state, taken, want in (
+            ("only the shot kept for it", 1, "running", False, ""),
+            ("other work too", 2, "running", False, F.BUSY),
+            ("that shot, which another GPU takes meanwhile", 1, "running",
+             True, F.BUSY),
+            ("other work, and the shot is made", 1, "done", False, F.BUSY),
+            ("a shot it does not know", 1, "gone", False, F.BUSY)):
+        f, every = farm(("out",), quants=False)
+        gpu, shot, f.job.rows = every[1], f.shots[0], f.job.todo
+        gpu.entry, gpu.want = {"name": "A"}, {"state": {}, "kind": "render",
+                                   "weights": [], "patches": []}
+        gpu.note = {"shot": "s2", "kind": "render", "job": "j",
+                    "prompt": "p", "key": "k"}
+        old = gpu.note
+        f._note = lambda g, note, job=None: setattr(g, "note", note)
+
+        def ours(path, data=None, **query):
+            if path == "check" and taken:
+                shot.state = "running"
+            return {"job": {"state": state}, "hello": {"queue": queue},
+                    "check": {}}[path]
+        gpu.client = types.SimpleNamespace(ours=ours, cancel=lambda *a: True)
+        greet, F.greet = F.greet, lambda *a: ("", {"instance": "x"})
+        got = f._greet(gpu)[0]
+        F.greet = greet
+        check("a worker comes back with %s: %s" % (
+            text, "it stays out" if want else "it is used"), got == want
+            and (f._next(gpu) is shot) == (not want), (got, gpu.out))
+    # told in vain to stop a shot that was given up: told again
+    f, every = farm(("idle",), quants=False)
+    gpu, f.job.rows, told = every[1], f.job.todo, []
+    gpu.note = dict(old, key=None)
+    f._note = lambda g, note, job=None: setattr(g, "note", note)
+    gpu.client = types.SimpleNamespace(
+        ours=lambda *a: {"queue": 1},
+        cancel=lambda *a: bool(told.append(a) or len(told) > 1))
+    got = [f._free(gpu) for _ in range(3)]
+    check("a worker is told to stop a shot until it has heard it",
+          got == [False] * 3 and told == [("j", "p")] * 2
+          and gpu.note is None, (got, told))
+    # still busy long after that: with the old shot, or with its own work
+    for state, want in (("running", F.BUSY), ("gone", False)):
+        f, every = farm(("idle",), quants=False)
+        gpu, f.job.rows = every[1], f.job.todo
+        gpu.told = "j", time.monotonic() - F.QUEUED - 1
+        gpu.client = types.SimpleNamespace(ours=lambda path, **query: {
+            "hello": {"queue": 1}, "job": {"state": state}}[path])
+        try:
+            got = f._free(gpu)
+        except F.Lost as e:
+            got = str(e)
+        check("a worker that was told to stop has %s: %s" % (
+            ("the old shot still", "it is put out") if want else
+            ("its own work", "it is waited for")), got == want, got)
+    f, every = farm(("idle", "idle"), quants=False)
+    every[2].note = old
+    f.job.rows = []
+    check("one that is not in the project any more is stopped",
+          f._claim(every[2]) is False)
     f, every = farm(("idle", "idle"), before=own)
     f.shots[0].row = dict(f.shots[0].row, first=True)
     check("who may make it: a shot that cuts, anyone",
@@ -2746,6 +3265,7 @@ def main():
                     (memory_checks, (a,)), (disk_checks, (a, b)),
                     (patience_checks, ()), (left_checks, (a,)),
                     (lost_checks, (a, folder)), (back_checks, (a, b)),
+                    (crash_checks, (a, b)),
                     (queue_checks, (a,)),
                     (stop_checks, (a, b)), (drop_checks, (a,)),
                     (take_checks, (a,)), (song_checks, (a,)),

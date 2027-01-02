@@ -175,7 +175,8 @@ def main():
 
     # progress
     check("no progress yet", P.load_progress(pid) == {
-        "shots": {}, "failed": {}, "last_error": None, "running": None})
+        "shots": {}, "failed": {}, "away": {}, "last_error": None,
+        "running": None})
     q = P.load(pid)
     q["settings"]["width"] = 640
     s = P.save(q, q["revision"])
@@ -219,9 +220,38 @@ def main():
     P.save_made(pid, a, {"clip": 1, "take": 3})
     check("a shot that is made has not failed any more", failed() == {},
           failed())
+    # the shots the workers have
+    for worker, jid in (("0", "j1"), ("1", "j2")):
+        P.set_away(pid, worker, {"shot": a, "job": jid})
+    P.set_running(pid)
+    P.set_away(pid, "0", None, "j0")
+    check("a worker's shot is noted until that very job is over",
+          P.load_progress(pid)["away"] == {"0": {"shot": a, "job": "j1"},
+                                           "1": {"shot": a, "job": "j2"}})
+    P.set_away(pid, "0", None, "j1")
+    P.set_away(pid, "2", None, "j1")
+    check("then it is gone", list(P.load_progress(pid)["away"]) == ["1"])
+    same = {"shot": b, "kind": "render", "key": "k"}
+    P.set_away(pid, "2", dict(same, job="j3"))
+    P.set_away(pid, "3", dict(same, job="j4", kind="upscale"))
+    P.set_away(pid, "4", dict(same, job="j5", key=None))
+    before = {k: n.get("key") for k, n in P.load_progress(pid)[
+        "away"].items()}
+    P.set_away(pid, "0", dict(same, job="j6"))
+    now = {k: n.get("key") for k, n in P.load_progress(pid)["away"].items()}
+    check("the worker that was given a shot last is the one that has it",
+          before == {"1": None, "2": "k", "3": "k", "4": None}
+          and now == dict(before, **{"2": None, "0": "k"}), (before, now))
     path = os.path.join(P.project_dir(pid), P.PROGRESS_FILE)
     with open(path) as f:
         raw = json.load(f)
+    old = {k: v for k, v in raw.items() if k != "away"}
+    for text, data in (("no such notes", old),
+                       ("notes that cannot be read", dict(raw, away=[1]))):
+        with open(path, "w") as f:
+            json.dump(data, f)
+        check("a project with %s opens" % text,
+              P.load_progress(pid) == dict(raw, away={}))
     with open(path, "w") as f:
         json.dump(dict(raw, failed=["a"]), f)
     check("a list of failures that cannot be read is none",
