@@ -2525,8 +2525,11 @@ next shot. Delete both folders yourself on a worker you stop using.
     this ComfyUI: one on another PC or in the cloud, or a local one with
     Distributed's option to stop workers together with the master switched off.
   - It only happens when the shot would be made exactly the same today. After a
-    change to the shot, the settings, the clip before it or this pack, the worker
-    stops the old one and it is made again.
+    change to the shot, the settings or the clip before it, the worker stops the
+    old one and it is made again. After an update of this pack it is made again
+    too.
+  - A worker that does not stop an old shot when told to is left out after about a
+    minute.
   - A worker keeps a finished shot for a day, or until it is given other work.
 
 </details>
