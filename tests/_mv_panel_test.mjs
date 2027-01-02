@@ -967,8 +967,8 @@ async function scenario() {
     const marked = () => $$(".rshot.now");
     check("every running shot's tile is marked with its GPU", marked().length === 2 && /on This PC/.test(marked()[0].innerText)
       && marked()[1].innerText.includes("on " + evil) && !window.XSS, marked().map((m) => m.innerText));
-    check("workers that are not used are named once", $$(".view p").filter((p) => /Not used for this job/.test(p.textContent)).length === 1
-      && inView().includes("Not used for this job: Old <PC> (another version)"), inView());
+    check("workers that are not used are named once", $$(".view p").filter((p) => /Not used right now/.test(p.textContent)).length === 1
+      && inView().includes("Not used right now: Old <PC> (another version)"), inView());
     check("the GPU row is away while a job runs", !$("[data-pick]"));
     const pic = (c, q) => c.querySelector(q);
     const [a, b] = cards();

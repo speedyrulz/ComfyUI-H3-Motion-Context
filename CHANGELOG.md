@@ -8,6 +8,30 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.15.0 - 2027-01-02
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**Several GPUs (H3 Music Video)**
+
+- A worker that drops out during a render or upscale can come back. When it answers
+  again and is free, it is checked like at the start and gets shots again. Before, it
+  was out for the whole job.
+- A worker you switch on after pressing Render joins too.
+- A worker that is off or was started again is asked every 30 seconds, one with other
+  trouble every 5 minutes. The Render step says **Not used right now** with the reason,
+  and the line goes away when the worker is back.
+- The shot it was making goes to another card if it can, in case that shot made the
+  worker stop. If the worker is still busy with that old shot when it answers again, the
+  old shot is stopped.
+- A worker that answers but is still busy, for example with a shot that hangs, stays out
+  until it is free. The job does not wait for it.
+- After dropping out of 3 shots without finishing one in between, a worker is out for
+  the rest of the job.
+- The pack does not start a worker that crashed: you, or whatever starts it, must do
+  that.
+
 ## 1.14.0 - 2027-01-01
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
