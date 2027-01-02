@@ -70,6 +70,7 @@ async function test(app, api) {
   const history = {};
   let finishTest = null, slowKey = 0, loadedNow = null;
   let progressNow = "", storyView = null, finishCaption, videos, picked = 1, finishStatus, sigmaAsk = "";
+  let cleared, restored;
   api.apiURL = (path) => path;
   api.fetchApi = async (path, options = {}) => {
     const url = new URL(path, "https://example.invalid");
@@ -88,7 +89,7 @@ async function test(app, api) {
     else if (url.pathname.endsWith("/patch_schema")) data = schemas[url.searchParams.get("node")] || { installed: false, params: [] };
     else if (path.endsWith("/presets/save")) saved.push(body.config);
     else if (url.pathname.startsWith("/history/")) data = history[url.pathname.slice(9)] ? { [url.pathname.slice(9)]: history[url.pathname.slice(9)] } : {};
-    else if (url.pathname.endsWith("/chain")) data = { chain: url.searchParams.get("name"), clips: [1] };
+    else if (url.pathname.endsWith("/chain")) data = { chain: url.searchParams.get("name"), clips: [1], cleared };
     else if (url.pathname.endsWith("/takes")) data = {
       chain: url.searchParams.get("chain"), clip: 1, picked,
       takes: [1, 2].map((take) => ({ take, filename: `take${take}.mp4` })),
@@ -99,6 +100,8 @@ async function test(app, api) {
     }
     else if (path.endsWith("/upscales/clear")) data = body.sure ? { removed: 3, locked: 0 } : { upscales: 3, bytes: 2.44e9 };
     else if (path.endsWith("/chain/clear")) data = { slots: 1, removed: 1, locked: 0 };
+    else if (path.endsWith("/chain/restore")) data = restored;
+    else if (path.endsWith("/chain/cleared/delete")) { data = { clips: cleared.clips }; cleared = { ...cleared, id: "bbbbbbbb", clips: 2, older: { count: 0, bytes: 0 } }; }
     else if (path.endsWith("/upscale_status")) data = picked === 2 && !finishStatus
       ? await new Promise((resolve) => { finishStatus = resolve; }) : videos || { clips: 0 };
     else if (path.endsWith("/upscale_delete_movie")) { data = { deleted: true }; if (videos?.videos) videos.videos.movie = null; }
@@ -286,6 +289,44 @@ async function test(app, api) {
   upButton().click(); await tick();
   upButton().click(); await tick();
   check(upCalls().at(-1).sure === true && upCalls().at(-1).chain === "Scene_B" && !/Sure/.test(upButton().textContent), "Clear upscales on the second click");
+  // what was cleared: one line, Restore at once, Delete now on the second click
+  const line = () => a.field("[data-clearedrow]"), to = (end) => calls.filter(([path]) => path.endsWith(end)).map(([, data]) => data);
+  const again = async () => { a.change("[data-c=chain_folder]", "Scene A"); a.change("[data-c=chain_folder]", "Scene B"); await tick(); };
+  check(!line(), "nothing cleared, no line");
+  cleared = { id: "aaaaaaaa", clips: 12, when: 1.7e9, until: 1.7e9 + 604800, bytes: 1.25e9, older: { count: 2, bytes: 3e6 } };
+  await again();
+  check(/12 cleared clips, 1\.3 GB, kept until .+\. 2 older clears are kept too, 3 MB\./.test(line()?.textContent), `the line: ${line()?.textContent}`);
+  a.field("[data-cb=clear]").click();
+  a.field("[data-cb=forget]").click();
+  await tick();
+  check(!to("/cleared/delete").length && /Sure/.test(a.field("[data-cb=forget]").textContent) && !/Sure/.test(a.field("[data-cb=clear]").textContent), "Delete now asks first, and takes Clear's question back");
+  a.field("[data-cb=reset]").click();
+  a.field("[data-cb=forget]").click();
+  await tick();
+  check(!to("/cleared/delete").length, "another button in between: it asks again");
+  a.field("[data-cb=forget]").click();
+  await tick();
+  check(JSON.stringify(to("/cleared/delete")) === '[{"chain":"Scene_B","id":"aaaaaaaa"}]' && /^\s*2 cleared clips/.test(line().textContent) && !/Sure/.test(line().textContent), "it deletes what the line shows, then the older one is offered");
+  restored = { chain: "Scene_B", beside: false, clips: 2, slots: 2, last: 2 };
+  a.field("[data-cb=clear]").click();
+  const clears = to("/chain/clear").length;
+  a.field("[data-cb=restore]").click();
+  await new Promise((r) => setTimeout(r, 250));
+  check(JSON.stringify(to("/chain/restore")) === '[{"chain":"Scene_B","id":"bbbbbbbb"}]' && a.root.textContent.includes("Restored 2 clips.") && a.state().chain_folder === "Scene_B", "Restore");
+  a.field("[data-cb=clear]").click();
+  await new Promise((r) => setTimeout(r, 250));
+  check(to("/chain/clear").length === clears, "a Restore in between never confirms Clear latents");
+  restored = { chain: "Scene_B_restored", beside: true, clips: 2, slots: 2, last: 2 };
+  a.field("[data-cb=restore]").click();
+  await new Promise((r) => setTimeout(r, 250));
+  check(a.state().chain_folder === "Scene_B_restored" && /new clips, so 2 clips came back beside it.*upscaling again/.test(a.root.textContent), "beside new clips: the panel shows that chain and says what to do");
+  check(!/Sure/.test(a.field("[data-cb=clear]").textContent), "and nothing is armed there");
+  a.change("[data-c=chain_folder]", "MusicVideo/song");
+  await tick();
+  check(/Music Video doesn't look/.test(line().textContent), "a Music Video chain is warned before the click");
+  cleared = undefined;
+  a.change("[data-c=chain_folder]", "Scene B");
+  await tick();
   a.field("[data-pload]").click();
   await tick();
   const qualities = calls.filter(([p]) => p.endsWith("/upscale_status")).map(([, data]) => data.mp4.crf);
@@ -1514,7 +1555,9 @@ async function test(app, api) {
     n.field("[data-cb=clear]").click();
     check(box(), "Clear latents asks first");
     n.field("[data-cb=clear]").click();
-    await wait(60);
+    await wait(30);
+    check(n.field("[data-lowcard]").textContent.includes("Moving the clips"), "the player lets go of the take before its files are moved");
+    await wait(220);
     check(!box(), "and then clears the table too");
     api.fetchApi = real;
   }

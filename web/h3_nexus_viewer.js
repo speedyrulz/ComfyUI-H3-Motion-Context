@@ -1558,6 +1558,15 @@ export function createLowViewer(opts) {
     current: cur,
     repaint: refresh,
     prune: () => prune(),
+    // Before a chain's clips are moved: Windows keeps a video that is open
+    // where it is. back() shows it again, or what is left.
+    letGo: async (chain) => {
+      const e = cur();
+      if (e?.kind !== "take" || e.chain !== chain) return;
+      player.clearTo("Moving the clips...");
+      await new Promise((r) => setTimeout(r, 150));
+    },
+    back: () => { if (cur() && !player.current()) show(active, { autoplay: false }); },
     // Clear latents: every take of that chain leaves the scene bar, whether
     // or not its file could be deleted yet. Other videos stay.
     dropTakes: (chain) => {
