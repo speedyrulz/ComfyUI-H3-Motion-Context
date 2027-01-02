@@ -106,7 +106,7 @@ export const HELP = [
   },
   {
     id: "chain", group: "Making clips", title: "Chaining clips",
-    keys: "chain approve reset carry over continue next clip join sound reach release clear latents upscales",
+    keys: "chain approve reset carry over continue next clip join sound reach release clear latents upscales check joins seam score good bad jump",
     body: [
       "Chaining is how you make a video longer than one clip. Each new clip starts from the last frames of the one before it, so the movement and sound keep going instead of starting over.",
       { steps: [
@@ -127,6 +127,16 @@ export const HELP = [
         "**Sound reaches back** is how much of the last clip's sound H3 can hear. Raise it when you need a voice from earlier in that clip.",
       ] },
       { tip: "22 frames of Carry over is a good place to start." },
+      { h: "Checking the joins" },
+      "**Check joins** scores the sound of every join in your chain as Good, Check or Bad. It works on chains you already made, also while a clip is being made, and it changes nothing. Click a row to pick its second clip.",
+      { table: [
+        ["Column", "What it means"],
+        ["**Carries on**", "How well the clip's own sound just before the cut matches the end of the clip before it. 1 is the same sound. Low usually means the clip before it was made again or switched to another take. High is no proof: only a very short piece is compared, and music or a low rumble can look alike by chance."],
+        ["**Volume**", "How much the volume changes at the cut. 0 is not at all."],
+        ["**Background**", "How much the quiet sound under everything changes, like room noise or wind. 0 is not at all. This is usually the number to look at."],
+        ["**Held**, **Geiru drop**", "What the clip was made with. Both should be the same in the whole chain."],
+      ] },
+      "It only checks the sound, so watch the picture at the cut yourself. A song can also get louder right there on purpose: play the join before you make a clip again. If only one side of the cut is silent, that is scored as a jump, so leave it if the quiet is meant. **Not measured** isn't bad, it means there was nothing to compare, and the line under it says why.",
       { warn: "If you go back and change a clip in the middle, the clips after it still follow the old version. You'll want to make those again too." },
     ],
   },

@@ -8,6 +8,29 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.16.0 - 2027-01-02
+
+Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,
+shots and upscales stay finished. Workers need this version too.
+
+**Joins**
+
+- Nexus: **Check joins**, under the clip buttons, scores the sound of every join in the
+  chain as Good, Check or Bad and says why in plain words. It works on chains you already
+  made, needs no model or graphics card, and can run while a clip is being made. Nothing
+  is rendered or changed.
+- It can show when a clip was made from a different take of the clip before it. A low
+  score is a strong sign; a high one is no proof, above all with music or low rumbles.
+- It shows how much the volume and the background sound jump at the cut, and names a clip
+  whose sound drops out there. Click a row to pick that join's second clip.
+- It warns when a chain mixes held lengths or Geiru drop, and says where a clip is
+  missing.
+- New node **H3 Chain Seam Probe**: the same table for chains made in a wired workflow,
+  with the timing offset too. Give it the H3 audio VAE and the chain folder.
+- Both check the sound only, so watch the picture at the cut yourself. The README says
+  what each number means and when not to trust it.
+- The **Seam Probe** node for one join works and reads as before.
+
 ## 1.15.0 - 2027-01-02
 
 Requires ComfyUI 0.34.0 or newer. Nothing has to be set, and finished clips,

@@ -263,7 +263,18 @@ const CSS = `
 .h3nx .nx-ctl .nx-btn{height:calc(var(--fs) * 2.7692);}
 .h3nx .nx-ctl-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
 .h3nx .nx-ctl-grid .nx-btn{width:100%;}
-.h3nx .nx-ctl-grid .nx-btn.stop{grid-column:1/-1;}
+.h3nx .nx-ctl-grid .nx-btn.stop,.h3nx .nx-ctl-grid .nx-btn.wide{grid-column:1/-1;}
+.h3nx .nx-joins{overflow-x:auto;font-size:.8em;line-height:1.45;}
+.h3nx .nx-joins table{width:100%;border-collapse:collapse;}
+.h3nx .nx-joins th{text-align:left;font-weight:600;color:var(--dim);padding:3px 6px 3px 0;}
+.h3nx .nx-joins td{padding:3px 6px 3px 0;}
+.h3nx .nx-joins tbody{border-top:1px solid var(--line);cursor:pointer;}
+.h3nx .nx-joins tbody:hover{background:var(--panel2);}
+.h3nx .nx-joins tbody button{padding:0;border:0;background:none;color:var(--text);font:inherit;white-space:nowrap;cursor:inherit;}
+.h3nx .nx-joins .why td{color:var(--dim);padding-top:0;overflow-wrap:anywhere;}
+.h3nx .nx-joins .Good b{color:var(--ok);}
+.h3nx .nx-joins .Check b{color:var(--warn);}
+.h3nx .nx-joins .Bad b{color:var(--bad,#E5484D);}
 .h3nx .nx-panel{display:flex;flex-direction:column;gap:8px;padding:12px;}
 .h3nx .nx-panel-h{display:flex;align-items:center;justify-content:space-between;gap:8px;}
 .h3nx .nx-panel-h b{font-weight:700;color:var(--accent);}
@@ -888,6 +899,7 @@ app.registerExtension({
       let job = null;               // the run in flight: {kind: clip | upscale | movie, clip}
       let submitted = false, stopRequested = false;
       let chainInfo = null;         // {chain, clips, next} from the server
+      let joins = null;             // Check joins: {chain, busy | error | rows, warnings, notes}
       const stageState = {};        // stage -> {kind, note}
       const songHooks = {};         // the audio strip's live marker, filled in below
       let ioId = "";
@@ -1527,6 +1539,7 @@ app.registerExtension({
           const d = await r.json().catch(() => ({}));
           if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
           picks.set(takeKey(e.chain, e.clip), d.picked);
+          joins = null;
           if (takes && takes.chain === e.chain && takes.clip === Number(e.clip)) takes.picked = d.picked;
           low.repaint(); loadChain(); loadTakes(true); up.refresh();
           if (storyOn()) story.reload();       // it takes on the prompt this take was made from
@@ -1655,6 +1668,7 @@ app.registerExtension({
         if (d.stage === "decode" && d.state === "live" && live.on()) live.note("Decoding");
         if (d.stage === "clip" && d.state === "done") {
           lastClip = d.result; lastUp = null; running = false; hooks.timerDone();
+          joins = null;
           for (const k of Object.keys(stageState)) if (stageState[k].kind === "live") stageState[k] = { kind: "done", note: "" };
           setModelStatus(d.status);
           if (d.result) {
@@ -3005,7 +3019,7 @@ app.registerExtension({
             for (const map of [picks, fetching]) {
               for (const k of map.keys()) if (k.startsWith(name + "|")) map.delete(k);
             }
-            takes = null;
+            takes = joins = null;
             low.dropTakes(name);
             low.prune();
             chain.msg = (slots ? `Removed ${slots} saved clip${slots === 1 ? "" : "s"}` : videos ? `Removed ${videos} low-res video${videos === 1 ? "" : "s"}` : "No saved clips to remove") +
@@ -3182,6 +3196,39 @@ app.registerExtension({
             title="Take ${esc(x.take)}${x.take === t.picked ? ", the one the chain uses" : ""}${x.seed != null ? ` · seed ${esc(x.seed)}` : ""}${x.steps ? ` · ${esc(x.steps)} steps` : ""} · ${when(x)}${x.prompt ? `\n${esc(x.prompt)}` : ""}">${esc(x.take)}${x.take === t.picked ? " ✓" : ""}${x.upscaled ? " ▲" : ""}</button>`).join("")}</div>
           <span class="nx-note">✓ is the take the chain uses; ▲ has an upscale. To use another, play it and press Use take in the low-res viewer.</span></div>`;
       };
+      // Check joins: reads files only, so it may run while something renders
+      const checkJoins = async () => {
+        const name = chainName(), mine = joins = { chain: name, busy: true };
+        renderControls();
+        let got;
+        try {
+          const r = await api.fetchApi(`${BASE}/joins?${new URLSearchParams({ chain: name })}`, { timeoutMs: null });
+          got = await r.json().catch(() => ({}));
+          if (!r.ok || got.error) throw new Error(got.error || (r.status === 404 ? "restart ComfyUI to finish the update." : `HTTP ${r.status}`));
+        } catch (err) { got = { error: err.message || String(err) }; }
+        if (joins !== mine || removed) return;      // a clip, take or chain changed meanwhile
+        joins = { ...got, chain: name };
+        renderControls();
+      };
+      const joinsTable = () => {
+        if (!joins || joins.chain !== chainName() || joins.busy) return "";
+        if (joins.error) return `<span class="nx-warn">Could not check the joins: ${esc(joins.error)}</span>`;
+        const num = (v) => (v == null ? "-" : Number(v).toFixed(2)), label = (v) => (v == null ? "not recorded" : v);
+        return `<div class="nx-field nx-joins" data-joinsbox>
+          <div class="nx-row"><b style="flex:1">Joins of ${esc(joins.chain)}: sound only</b><button class="nx-btn sm" data-joinsclose>Close</button></div>
+          <span class="nx-note">The picture at the cut is not checked. Click a join to pick its second clip.</span>
+          ${(joins.warnings || []).map((t) => `<span class="nx-warn">${esc(t)}</span>`).join("")}
+          ${(joins.notes || []).map((t) => `<span class="nx-note">${esc(t)}</span>`).join("")}
+          ${(joins.rows || []).length ? `<table><thead><tr><th>Join</th><th>Verdict</th>
+            <th title="How well the clip's own sound just before the cut matches the end of the clip before it. 1 is the same sound. Low is a strong sign of another take; high is no proof.">Carries on</th>
+            <th title="How much the volume changes at the cut. 0 is not at all.">Volume</th>
+            <th title="How much the quiet sound under everything changes at the cut. 0 is not at all.">Background</th>
+            <th title="Frames held from the clip before">Held</th><th title="Frames of Geiru drop">Geiru drop</th></tr></thead>
+            ${joins.rows.map((r) => `<tbody data-join="${esc(r.clip)}" class="${esc(r.verdict)}"><tr>
+              <td><button${busy() ? " disabled" : ""} title="Pick clip ${esc(r.clip)}">${esc(r.clip - 1)} to ${esc(r.clip)}</button></td><td><b>${esc(r.verdict)}</b></td>
+              <td>${esc(num(r.match))}</td><td>${esc(num(r.volume))}</td><td>${esc(num(r.background))}</td><td>${esc(label(r.held))}</td><td>${esc(label(r.drop))}</td></tr>
+              <tr class="why"><td colspan="7">${esc(r.why)}</td></tr></tbody>`).join("")}</table>` : ""}</div>`;
+      };
       const upMain = (status) => {
           if (chain.waiting && job && job.kind !== "clip")
             return { kind: "stop", text: job.kind === "movie" ? "Stop the movie" : "Stop upscaling", enabled: true, title: "Stop after this. Finished clips are kept." };
@@ -3241,13 +3288,15 @@ app.registerExtension({
             <button class="nx-btn" data-cb="reset" title="Go back to the first clip. Nothing is deleted or run."${busy() ? " disabled" : ""}>Reset</button>
             <button class="nx-btn${chain.sure ? " danger" : ""}" data-cb="clear" title="Delete this chain's saved clips: their latents, low-res videos and every take. Files you named yourself, saved copies, movies and upscales are kept."${busy() ? " disabled" : ""}>${chain.sure ? "Sure? Clear" : "Clear latents"}</button>
             <button class="nx-btn${chain.sureUp === upKey() ? " danger" : ""}" data-cb="clearup" title="Delete every clip's upscale in ${esc(upRel())}: latents, frames and videos, clips that have left the chain included. The upscaled movie, saved copies and low-res clips are kept."${busy() ? " disabled" : ""}>${chain.sureUp === upKey() ? "Sure? Clear" : "Clear upscales"}</button>
+            <button class="nx-btn wide" data-joins title="Score the sound of every join in this chain: does it carry on, and does it jump at the cut. Nothing is rendered or changed."${(info?.clips.length || 0) < 2 || joins?.busy ? " disabled" : ""}>${joins?.busy ? "Checking joins…" : "Check joins"}</button>
             <button class="nx-btn stop" data-stopnow title="Stop the run now. Anything waiting behind it is dropped."${busy() && !chain.clearing ? "" : " disabled"}>${ICON.stop}<span>Stop</span></button>
           </div>
           <div class="nx-row" style="align-items:flex-end">
             ${numField("Chain makes (0 = until Stop)", 'data-c="segments"', st.segments, 1, 0, 9999, "How many clips Chain makes before it stops. 0 keeps going until you click Stop.")}
             <div class="nx-field" style="flex:1.4">${sw('data-geiru', !!st.geiru_drop, "Geiru drop", st.geiru_drop ? "Last 17 frames made again by the next clip" : "Off: the next clip carries on from the very end")}</div>
           </div>
-          ${chain.msg ? `<span class="nx-note">${esc(chain.msg)}</span>` : ""}`;
+          ${chain.msg ? `<span class="nx-note">${esc(chain.msg)}</span>` : ""}
+          ${joinsTable()}`;
       };
       const chainBody = () => {
         const h = SPEC.hold || {};
@@ -3306,7 +3355,7 @@ app.registerExtension({
             if (k === "clip_index") v = Math.min(9999, Math.max(1, v));
             if (k === "chain_folder") {
               v = cleanFolder(v, "h3_context");
-              chain.sure = chain.sureUp = null; chain.msg = ""; chainInfo = null; takes = null;
+              chain.sure = chain.sureUp = null; chain.msg = ""; chainInfo = null; takes = joins = null;
             }
             st[k] = v;
             if (stepping) {
@@ -3349,6 +3398,9 @@ app.registerExtension({
           renderRail();
         });
         $$("[data-cb]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); errorText = ""; chainButton(b.dataset.cb); });
+        $$("[data-joins]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); checkJoins(); });
+        $$("[data-joinsclose]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); joins = null; renderControls(); });
+        $$("[data-join]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); pickClip(Number(b.dataset.join)); });
         $$("[data-stopnow]").forEach((b) => b.onclick = async (e) => {
           e.stopPropagation();
           try { await stopMine(); } catch (err) { console.warn("[Nexus] stop", err); }
@@ -5806,6 +5858,7 @@ app.registerExtension({
             for (const k of Object.keys(stageState)) if (stageState[k].kind === "live") stageState[k] = { kind: "done", note: "" };
             chain.gotClip = true;
             chain.msg = "The last run finished while the connection to ComfyUI was down.";
+            joins = null;
             loadChain(); loadTakes(true); up.refresh();
           }
           onSuccess({ detail });
@@ -5883,6 +5936,7 @@ app.registerExtension({
             const adopted = adoptRun();
             registerIo();
             if (adopted) checkRun(); else findRun();
+            joins = null;
             renderHead(); renderRail(); renderRefs(); renderStrip();
             loadChain(); loadTakes(); up.refresh(); paintView();
           } catch (err) { console.warn("[Nexus] restore failed:", err); }

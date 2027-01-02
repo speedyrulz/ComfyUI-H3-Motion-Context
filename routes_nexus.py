@@ -23,6 +23,7 @@
   GET  lora_hash       SHA256 of one LoRA file, for the CivitAI button
   GET  chain           which clips a chain folder holds, their lengths and
                        where each sits on its audio track
+  GET  joins           how well the sound of each join of a chain carries on
   GET  song            an audio track's length, waveform and a copy the
                        browser can jump around in exactly
   GET  thumb           a small copy of a picture in the input or output
@@ -652,6 +653,11 @@ def register_nexus_routes():
         return await _guard(view.list_takes, q.get("chain"),
                             max(1, _int(q.get("clip"), 1)),
                             str(q.get("out") or ""))
+
+    @routes.get(PREFIX + "/joins")
+    async def _joins(request):
+        # read only, so it may run beside a render
+        return await _guard(view.check_joins, request.rel_url.query.get("chain"))
 
     @routes.post(PREFIX + "/takes/pick")
     @require_same_origin

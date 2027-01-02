@@ -1,4 +1,8 @@
-"""Seam probe node: measure a join without leaving the graph.
+"""Seam probe nodes: measure a join without leaving the graph.
+
+H3 Chain Seam Probe and Nexus's Check joins, which score every join of a
+saved chain with the same measurements, are further down. What follows is
+about the node for one join.
 
 seam_probe.py and level_step.py answer the two questions that matter at a
 join, but both work on rendered files and both have to infer where the
@@ -60,12 +64,15 @@ import logging
 
 import numpy as np
 
-from .nodes import _drop_frames, _pixel_frames, _streams_from_latent
+# nodes.py, and with it torch, is imported inside the nodes: Nexus's Check
+# joins uses the measurements below, and they need numpy alone.
 
 _LOG = logging.getLogger("h3_motion_context")
 
 # from seam_probe.py: a match below this is not credible enough to track
 CORR_CREDIBLE = 0.6
+MATCH_BAD = 0.3         # and below this it is another sound
+LAG_OK = 12.0           # ms, half an audio step
 # from level_step.py
 FLOOR_CLEAN, FLOOR_MARGINAL = 0.25, 0.50
 BROADBAND_OK = 0.40
@@ -151,6 +158,297 @@ def _db(a, b):
     return abs(20.0 * np.log10(a / b))
 
 
+def continuation(a, b, sr, span, window_ms=50.0, search_ms=40.0):
+    """B's first `span` samples should reconstruct A's last `span`. None
+    when nothing could be compared. lag is None when no window matched
+    well enough to trust an alignment."""
+    win = max(1, int(round(window_ms / 1000.0 * sr)))
+    hop = max(1, int(round(0.025 * sr)))  # one audio latent step
+    search = max(1, int(round(search_ms / 1000.0 * sr)))
+    a_tail_start = len(a) - span
+
+    lags, corrs = [], []
+    t, prev_lag = 0, None
+    while t + win <= span:
+        centre = a_tail_start + t
+        lo = max(0, centre - search)
+        hi = min(len(a), centre + win + search)
+        ref = a[lo:hi]
+        if len(ref) <= win:
+            break
+        ncc = _norm_xcorr(b[t:t + win], ref)
+        if ncc is None:
+            t += hop
+            continue
+        # positive lag = B is LATE, matching an earlier part of A
+        if prev_lag is None:
+            # Nothing to track from yet, so take the global peak. Not
+            # zero: assuming the first window is aligned makes a join
+            # that is uniformly offset by a whole audio step read as
+            # the nearest cycle alias instead, which for periodic
+            # content can be a fraction of the real number. That is
+            # exactly the failure this probe exists to find.
+            pick = int(np.argmax(ncc))
+            corr = float(ncc[pick])
+        else:
+            expect = (centre - prev_lag) - lo
+            pick, corr = _tracked_peak(ncc, expect)
+        lag = centre - (lo + pick)
+        lags.append(lag / sr * 1000.0)
+        corrs.append(corr)
+        if corr > CORR_CREDIBLE:
+            prev_lag = lag
+        t += hop
+
+    if not corrs:
+        return None
+    corrs = np.array(corrs)
+    strong = np.array(lags)[corrs > CORR_CREDIBLE]
+    pegged = np.abs(strong) >= (search / sr * 1000.0 - 1.0)
+    got = {"match": float(corrs.mean()), "windows": len(corrs),
+           "strong": len(strong), "pegged": int(pegged.sum()),
+           "lag": None, "lag_min": None, "lag_max": None}
+    if len(strong):
+        got.update(lag=float(strong.mean()), lag_min=float(strong.min()),
+                   lag_max=float(strong.max()))
+    return got
+
+
+def level(a, b, sr, span=0):
+    """The delivered join: A's tail against B's first sound after the held
+    span. None when there is too little of either."""
+    b_delivered = b[span:]
+    n = min(int(0.5 * sr), len(a), len(b_delivered))
+    if n < int(0.05 * sr):
+        return None
+    left, right = a[-n:], b_delivered[:n]
+    loud = _rms(left), _rms(right)
+    bed = _floor_level(left, sr), _floor_level(right, sr)
+    return {"volume": _step_ratio(*loud), "volume_db": _db(*loud),
+            "background": _step_ratio(*bed), "background_db": _db(*bed),
+            "ms": n / sr * 1000.0}
+
+
+# ---------------------------------------------------------------------------
+# a whole chain: one row per join, for the chain node and for Nexus
+# ---------------------------------------------------------------------------
+
+GOOD, CHECK, BAD, UNMEASURED = "Good", "Check", "Bad", "Not measured"
+SILENT = 1e-3           # -60 dB: nothing to hear, so nothing to compare
+MATCH_MS = 10.0         # a saved join sits within a third of an audio step
+# end_match reads 20 ms, and music or a low rumble from another take can match
+# so little by chance: up to 0.85 in trials, where the same sound gave 0.99.
+END_SAME = 0.85
+BEAT_NOTE = ("Music with a steady beat can show a timing offset that is not "
+             "there. Trust a small offset, listen to a large one.")
+UNREAD = "Clip %d could not be read."
+
+
+def verdict(match, lag, volume, background,
+            apart="The sound does not carry on from the clip before.",
+            partly="The sound carries on only partly.", same=CORR_CREDIBLE):
+    """(Good, Check or Bad, why in plain words). match and lag may be None.
+    apart and partly: what to say of a low match and of a doubtful one. same:
+    the match from which it counts as the same sound."""
+    found = []
+    if match is None:
+        pass
+    elif match < MATCH_BAD:
+        found.append((2, apart))
+    elif match < same:
+        found.append((1, partly))
+    if background >= FLOOR_MARGINAL:
+        found.append((2, "The background sound jumps at the cut."))
+    elif background >= FLOOR_CLEAN:
+        found.append((1, "The background sound changes at the cut."))
+    if volume > BROADBAND_OK:
+        found.append((1, "The volume jumps at the cut."))
+    if lag is not None and abs(lag) > LAG_OK:
+        found.append((1, "The sound is %.0f ms too %s."
+                      % (abs(lag), "late" if lag > 0 else "early")))
+    if not found:
+        return GOOD, "The sound carries on."
+    found.sort(key=lambda f: -f[0])
+    return (BAD if found[0][0] == 2 else CHECK), " ".join(
+        why for _, why in found)
+
+
+def silent(wave):
+    return _rms(wave) < SILENT
+
+
+def silent_sides(clip, before, after):
+    """A sentence for each side of the cut into `clip` with nothing to hear.
+    Two mean there is nothing to compare; one is a step to score."""
+    return [said % k for said, k, wave in (
+        ("Clip %d is silent just before the cut.", clip - 1, before),
+        ("Clip %d goes silent at the cut.", clip, after))
+        if len(wave) and silent(wave)]
+
+
+def end_match(join, tail, sr):
+    """How well a clip's own sound of the moment before its cut matches the
+    end of the clip before it, up to MATCH_MS either way: 1 is the same
+    sound. None when it can't be compared."""
+    search = int(round(MATCH_MS * sr / 1000.0))
+    n = len(join)
+    if n < 2 * search or len(tail) < n + search:
+        return None
+    ref = np.concatenate([tail[-(n + search):], np.zeros(search)])
+    # past the clip's end there is nothing to match: count only the overlap
+    shared = np.minimum(n, n + search - np.arange(2 * search + 1))
+
+    def sums(x):
+        return np.concatenate(([0.0], np.cumsum(x)))
+    # each overlap by its own mean: a low rumble's drifts within 20 ms, and
+    # one mean for all of it scored the same sound as low as 0.67
+    ours, theirs = sums(join)[shared], sums(ref)
+    theirs = theirs[n:] - theirs[:-n]
+    ours2, theirs2 = sums(join ** 2)[shared], sums(ref ** 2)
+    theirs2 = theirs2[n:] - theirs2[:-n]
+    corr = np.correlate(ref, join, mode="valid") - ours * theirs / shared
+    norm = np.sqrt(np.maximum(ours2 - ours ** 2 / shared, 0)
+                   * np.maximum(theirs2 - theirs ** 2 / shared, 0))
+    return float(np.max(corr / np.maximum(norm, 1e-12)))
+
+
+def recorded(found, n):
+    """{clip: (held frames, Geiru drop)} as each clip's file records them,
+    None where it doesn't. A missing held length is the one the chain's
+    other clips agree on, as Chain Upscale reads it."""
+    from . import upscale_plan as plan
+    got = {}
+    for k in range(1, n + 1):
+        try:
+            got[k] = plan.latent_pin(found[k]), plan.latent_drop(found[k])
+        except (OSError, ValueError):
+            got[k] = None, None
+    known = {held for k, (held, _) in got.items() if k > 1 and held}
+    if len(known) == 1:
+        agreed = known.pop()
+        for k in range(2, n + 1):
+            if got[k][0] is None:
+                got[k] = agreed, got[k][1]
+    return got
+
+
+def mixed(labels):
+    """What a chain mixes that it should not. Clip 1's Geiru drop counts too:
+    its video is cut by it."""
+    from .upscale_plan import _clip_list
+    out = []
+    held = sorted({h for k, (h, _) in labels.items() if k > 1 and h})
+    if len(held) > 1:
+        out.append("The clips hold different numbers of frames (%s). Keep it "
+                   "the same for every clip of a chain."
+                   % ", ".join(map(str, held)))
+    drops = {k: d for k, (_, d) in labels.items() if d is not None}
+    on = [k for k, d in drops.items() if d]
+    off = [k for k, d in drops.items() if not d]
+    if on and off:
+        out.append("Geiru drop is on for %s and off for %s, so the joins "
+                   "between them don't line up. Keep it the same for every "
+                   "clip of a chain." % (_clip_list(on), _clip_list(off)))
+    return out
+
+
+def chain_notes(found, n):
+    """Why some or all of the chain has no joins to show."""
+    out = []
+    if any(k > n for k in found):
+        out.append("Clip %d %s, so %s checked."
+                   % (n + 1, "could not be read" if n + 1 in found
+                      else "is missing",
+                      "no join is" if n < 2
+                      else "the joins after clip %d are not" % n))
+    elif n < 2:
+        out.append("There are no joins yet: %s."
+                   % ("only clip 1 is made" if n else "no clips are made"))
+    return out
+
+
+def new_row(clip, labels):
+    """The join into `clip`, not measured yet. Clips made on their own are
+    answered here."""
+    held, drop = labels[clip]
+    row = {"clip": clip, "verdict": UNMEASURED, "why": "", "match": None,
+           "lag": None, "volume": None, "background": None, "held": held,
+           "drop": drop}
+    if held == 0:
+        row.update(verdict="Separate", why="not a continued join")
+    return row
+
+
+def other_take(clip):
+    return ("Clip %d was probably made from a different take of clip %d. "
+            "Make clip %d again." % (clip, clip - 1, clip))
+
+
+def drops_apart(clip, labels):
+    """Why two neighbours' videos don't meet when their Geiru drop differs."""
+    drop, was = labels[clip][1], labels[clip - 1][1]
+    if None in (drop, was) or drop == was:
+        return None
+    return ("Clip %d was made with Geiru drop %s and clip %d with it %s, so "
+            "they don't meet. Use the same for both."
+            % (clip, "on" if drop else "off", clip - 1,
+               "on" if was else "off"))
+
+
+def mark_drops(row, labels):
+    """A scored join whose videos don't meet can't be Good, even when the
+    whole latents do, or a short match is good by chance."""
+    apart = drops_apart(row["clip"], labels)
+    if not apart or row["verdict"] == UNMEASURED or apart in row["why"]:
+        return
+    if row["verdict"] == GOOD:
+        row.update(verdict=CHECK, why=apart)
+    else:
+        row["why"] += " " + apart
+
+
+def score(row, match, lag, step, why="", hush=(), **said):
+    """Fill a row in with what was measured. why: what kept match from being
+    measured. hush: silent_sides, when one side is: the step is scored then,
+    whatever the match. said: verdict's own words and limit for a match."""
+    got = {"match": match, "lag": lag}
+    if step:
+        got.update(volume=step["volume"], background=step["background"])
+    got = {k: v for k, v in got.items() if v is not None}
+    if not all(np.isfinite(v) for v in got.values()):
+        row["why"] = "The sound in the file is damaged."
+        return
+    row.update(got)
+    if step is None:
+        row["why"] = "There is too little sound beside the cut."
+    elif match is None and not hush:
+        row["why"] = why
+    else:
+        row["verdict"], row["why"] = verdict(
+            match, lag, row["volume"], row["background"], **said)
+        if row["verdict"] != GOOD:
+            row["why"] = " ".join([*hush, row["why"]])
+
+
+def table(rows):
+    """The rows as plain text in columns."""
+    def num(value, how="%.2f"):
+        return "-" if value is None else how % value
+
+    def label(value):
+        return "not recorded" if value is None else str(value)
+    lines = [("join", "verdict", "timing", "carries on", "volume",
+              "background", "held", "Geiru drop", "why")]
+    for r in rows:
+        lines.append(("%d to %d" % (r["clip"] - 1, r["clip"]), r["verdict"],
+                      num(r["lag"], "%+.1f ms"), num(r["match"]),
+                      num(r["volume"]), num(r["background"]),
+                      label(r["held"]), label(r["drop"]), r["why"]))
+    wide = [max(map(len, column)) for column in zip(*lines)]
+    return ["  ".join(c.ljust(w) for c, w in zip(line, wide)).rstrip()
+            for line in lines]
+
+
 class MiniMaxH3MotionContextSeamProbe:
     """Measure a chain join: continuation quality and level step."""
 
@@ -216,6 +514,7 @@ class MiniMaxH3MotionContextSeamProbe:
     def probe(self, clip_b_untrimmed, trim_frames, clip_a_latent=None,
               audio_vae=None, fps=24.0, window_ms=50.0, search_ms=40.0,
               geiru_drop=None):
+        from .nodes import _drop_frames
         passthrough = clip_b_untrimmed
         sr = int(clip_b_untrimmed["sample_rate"])
         b = _mono(clip_b_untrimmed["waveform"])
@@ -306,6 +605,8 @@ class MiniMaxH3MotionContextSeamProbe:
         drop is the Geiru drop: B was made from the frames before clip A's
         last `drop`, and the delivered clip A is cut there.
         """
+        from .mv_audio import fit
+        from .nodes import _pixel_frames, _streams_from_latent
         parts = _streams_from_latent(latent)
         if len(parts) < 2:
             raise ValueError(
@@ -327,87 +628,38 @@ class MiniMaxH3MotionContextSeamProbe:
             raise ValueError(
                 "clip A decodes at %d Hz but clip B is %d Hz. Not "
                 "comparable." % (vae_sr, sr))
-        want = int(round(frames / float(fps) * sr))
-        have = len(a)
-        raw = a
-        if have > want:
-            a = a[:want]
-        elif have < want:
-            a = np.concatenate([a, np.zeros(want - have)])
-        return a, raw, frames
+        return fit(a, int(round(frames / float(fps) * sr))), a, frames
 
     def _continuation(self, a, b, sr, span, window_ms, search_ms):
-        """B's first `span` samples should reconstruct A's last `span`."""
-        win = max(1, int(round(window_ms / 1000.0 * sr)))
-        hop = max(1, int(round(0.025 * sr)))  # one audio latent step
-        search = max(1, int(round(search_ms / 1000.0 * sr)))
-        a_tail_start = len(a) - span
-
-        lags, corrs = [], []
-        t, prev_lag = 0, None
-        while t + win <= span:
-            centre = a_tail_start + t
-            lo = max(0, centre - search)
-            hi = min(len(a), centre + win + search)
-            ref = a[lo:hi]
-            if len(ref) <= win:
-                break
-            ncc = _norm_xcorr(b[t:t + win], ref)
-            if ncc is None:
-                t += hop
-                continue
-            # positive lag = B is LATE, matching an earlier part of A
-            if prev_lag is None:
-                # Nothing to track from yet, so take the global peak. Not
-                # zero: assuming the first window is aligned makes a join
-                # that is uniformly offset by a whole audio step read as
-                # the nearest cycle alias instead, which for periodic
-                # content can be a fraction of the real number. That is
-                # exactly the failure this probe exists to find.
-                pick = int(np.argmax(ncc))
-                corr = float(ncc[pick])
-            else:
-                expect = (centre - prev_lag) - lo
-                pick, corr = _tracked_peak(ncc, expect)
-            lag = centre - (lo + pick)
-            lags.append(lag / sr * 1000.0)
-            corrs.append(corr)
-            if corr > CORR_CREDIBLE:
-                prev_lag = lag
-            t += hop
-
+        """continuation() in words."""
+        got = continuation(a, b, sr, span, window_ms, search_ms)
         out = ["continuation over the pinned span"]
-        if not corrs:
+        if got is None:
             out.append("  window longer than the span; nothing analysed")
             return out
-        corrs = np.array(corrs)
-        lags = np.array(lags)
-        strong = corrs > CORR_CREDIBLE
         out.append("  mean corr   %.3f   (%d/%d windows above %.1f)"
-                   % (corrs.mean(), int(strong.sum()), len(corrs),
+                   % (got["match"], got["strong"], got["windows"],
                       CORR_CREDIBLE))
-        if strong.any():
-            sl = lags[strong]
+        if got["strong"]:
             out.append("  lag         %+.2f ms mean, %+.2f to %+.2f "
                        "(credible windows only)"
-                       % (sl.mean(), sl.min(), sl.max()))
-            at_edge = np.abs(sl) >= (search / sr * 1000.0 - 1.0)
-            if at_edge.any():
+                       % (got["lag"], got["lag_min"], got["lag_max"]))
+            if got["pegged"]:
                 out.append("  %d window(s) pegged at the search limit; the "
                            "real lag is outside it. Raise search_ms."
-                           % int(at_edge.sum()))
+                           % got["pegged"])
         else:
             out.append("  lag         not reported: no window correlated "
                        "well enough to trust an alignment")
-        if corrs.mean() < 0.3:
+        if got["match"] < MATCH_BAD:
             out.append("  reading: the pinned audio is not being continued "
                        "at all. Check that context_latent is wired on "
                        "Motion Context, and its latent output into the "
                        "sampler.")
-        elif corrs.mean() < CORR_CREDIBLE:
+        elif got["match"] < CORR_CREDIBLE:
             out.append("  reading: weak. The model is imitating the tail "
                        "rather than continuing it.")
-        elif strong.any() and abs(lags[strong].mean()) > 12.0:
+        elif got["strong"] and abs(got["lag"]) > LAG_OK:
             out.append("  reading: locked but offset by more than half an "
                        "audio step. Placement, not continuation.")
         else:
@@ -415,27 +667,23 @@ class MiniMaxH3MotionContextSeamProbe:
         return out
 
     def _level(self, a, b, sr, span):
-        """The delivered join: A's tail against B's first post-trim audio."""
-        b_delivered = b[span:]
-        n = min(int(0.5 * sr), len(a), len(b_delivered))
+        """level() in words."""
+        got = level(a, b, sr, span)
         out = ["level step across the delivered cut"]
-        if n < int(0.05 * sr):
+        if got is None:
             out.append("  too little audio either side of the cut to "
                        "measure")
             return out
-        left, right = a[-n:], b_delivered[:n]
-        bb = _step_ratio(_rms(left), _rms(right))
-        fl = _step_ratio(_floor_level(left, sr), _floor_level(right, sr))
+        bb, fl = got["volume"], got["background"]
         out.append("  broadband   %.3f  (%.1f dB)   %s"
-                   % (bb, _db(_rms(left), _rms(right)),
+                   % (bb, got["volume_db"],
                       "ok" if bb < BROADBAND_OK else "high"))
         out.append("  floor       %.3f  (%.1f dB)   %s"
-                   % (fl, _db(_floor_level(left, sr),
-                              _floor_level(right, sr)),
+                   % (fl, got["background_db"],
                       "clean" if fl < FLOOR_CLEAN
                       else "marginal" if fl < FLOOR_MARGINAL
                       else "audible step"))
-        out.append("  measured over %.0f ms either side" % (n / sr * 1000.0,))
+        out.append("  measured over %.0f ms either side" % got["ms"])
         if fl >= FLOOR_MARGINAL and bb < BROADBAND_OK:
             out.append("  reading: the music matches but the bed underneath "
                        "restarts at the cut. Check that clip A is the clip "
@@ -455,9 +703,168 @@ class MiniMaxH3MotionContextSeamProbe:
                 "result": (passthrough, report)}
 
 
+class MiniMaxH3ChainSeamProbe:
+    """Every join of a saved chain in one table.
+
+    Reads the clips Save Latent wrote, so it works on chains made long ago.
+    Each join is measured the way the Seam Probe measures one: the next
+    clip's sound over its held frames against the same moment of the clip
+    before, and the step at the cut. Only the sound is read and decoded, one
+    clip at a time.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio_vae": ("VAE", {
+                    "tooltip": "The H3 audio VAE, to decode the clips' "
+                               "sound."}),
+                "chain_folder": ("STRING", {
+                    "default": "h3_context",
+                    "tooltip": "The chain's folder under ComfyUI's output "
+                               "folder, the same one Save Latent writes to. "
+                               "For a Nexus chain: Nexus/ and its name."}),
+            },
+            "optional": {
+                "fps": ("FLOAT", {
+                    "default": 24.0, "min": 1.0, "max": 240.0,
+                    "step": 0.001,
+                    "tooltip": "Must match Create Video: it decides where "
+                               "the cut is."}),
+                "latent_path": ("STRING", {
+                    "forceInput": True,
+                    "tooltip": "Wire from Save Latent, so the check waits "
+                               "until the new clip is saved. It changes "
+                               "nothing else."}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("report",)
+    OUTPUT_TOOLTIPS = ("The table, for a Preview Text node.",)
+    FUNCTION = "check"
+    CATEGORY = "conditioning/minimax"
+    OUTPUT_NODE = True
+    DESCRIPTION = ("Scores the sound of every join in a saved chain: Good, "
+                   "Check or Bad, with the numbers. Renders nothing and "
+                   "changes nothing. It does not look at the picture.")
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")     # the clips behind the folder name change
+
+    def check(self, audio_vae, chain_folder, fps=24.0, latent_path=None):
+        from . import upscale_plan as plan
+        from .nodes import _under_output
+        folder = _under_output(chain_folder)
+        kind, found = plan.chain_kind(folder)
+        if kind == "upscale":
+            raise ValueError(
+                "h3_motion_context: %s holds upscaled clips. Choose the "
+                "low-res chain's folder." % chain_folder)
+        if not found:
+            raise FileNotFoundError(
+                "h3_motion_context: no saved clips in %r under ComfyUI's "
+                "output folder." % chain_folder)
+        n = plan.chain_length(found)
+        labels = recorded(found, n)
+        rows = self._rows(found, n, labels, audio_vae, float(fps))
+        lines = ["H3 chain seam probe: %s, %d clip%s"
+                 % (chain_folder, n, "" if n == 1 else "s"),
+                 "This checks the sound only, not the picture at the cut."]
+        lines += chain_notes(found, n) + mixed(labels)
+        if rows:
+            lines += [""] + table(rows) + ["", BEAT_NOTE]
+        report = "\n".join(lines)
+        _LOG.info("h3_motion_context: %s", report)
+        return {"ui": {"text": [report]}, "result": (report,)}
+
+    @staticmethod
+    def _rows(found, n, labels, audio_vae, fps):
+        from . import upscale_plan as plan
+        rows, before = [], None
+        for k in range(2, n + 1):
+            row = new_row(k, labels)
+            rows.append(row)
+            held, drop = labels[k]
+            if held == 0:
+                before = None
+                continue
+            if held is None:
+                before = None
+                try:
+                    plan.latent_pin(found[k])
+                    row["why"] = ("Clip %d does not record how many frames "
+                                  "it holds. Wire trim_frames into Save "
+                                  "Latent's pin_frames." % k)
+                except (OSError, ValueError):
+                    row["why"] = UNREAD % k
+                continue
+            if before is None:
+                before = _clip_audio(found[k - 1], audio_vae)
+            this = _clip_audio(found[k], audio_vae)
+            _score_wired(row, before, this, held, drop or 0, fps)
+            mark_drops(row, labels)
+            before = this
+        return rows
+
+
+def _clip_audio(path, audio_vae):
+    """(mono sound, rate, frames) of a saved clip, or None when its file
+    can't be read. Its picture is never loaded."""
+    from safetensors import safe_open
+    from .nexus_bridge import first
+    from .nodes import _pixel_frames
+    try:
+        with safe_open(path, "pt") as f:
+            steps = f.get_slice("video").get_shape()[-3]
+            # a copy, so that Save Latent can replace the file on Windows
+            audio = f.get_tensor("audio").clone()
+    except Exception as e:      # safetensors has an error of its own
+        _LOG.warning("h3_motion_context: %s could not be read: %s", path, e)
+        return None
+    if audio.ndim == 3:
+        audio = audio.unsqueeze(0)
+    got = first("VAEDecodeAudio", samples={"samples": audio[:1]},
+                vae=audio_vae)
+    return (_mono(got["waveform"]), int(got["sample_rate"]),
+            _pixel_frames(int(steps)))
+
+
+def _score_wired(row, before, this, held, drop, fps):
+    """A join of a wired chain, from both clips' whole sound."""
+    from .mv_audio import fit
+    k = row["clip"]
+    for clip, got in ((k - 1, before), (k, this)):
+        if got is None:
+            row["why"] = UNREAD % clip
+            return
+    (a, sr, frames), (b, _, _) = before, this
+    span = int(round(held / fps * sr))
+    a = fit(a, int(round((frames - drop) / fps * sr)))
+    for clip, wave in ((k - 1, a), (k, b)):
+        if len(wave) < span or not len(wave):
+            row["why"] = ("Clip %d is shorter than the %d frames held%s."
+                          % (clip, held, " and the Geiru drop" if drop
+                             and clip < k else ""))
+            return
+    half = int(0.5 * sr)
+    hush = silent_sides(k, a[-half:], b[span:span + half])
+    if len(hush) == 2:
+        row["why"] = "It is silent on both sides of the cut."
+        return
+    got = continuation(a, b, sr, span)
+    score(row, got and got["match"], got and got["lag"],
+          level(a, b, sr, span), "The held sound is silent.", hush,
+          apart=other_take(k))
+
+
 NODE_CLASS_MAPPINGS = {
     "MiniMaxH3MotionContextSeamProbe": MiniMaxH3MotionContextSeamProbe,
+    "MiniMaxH3ChainSeamProbe": MiniMaxH3ChainSeamProbe,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3MotionContextSeamProbe": "H3 Motion Context Seam Probe",
+    "MiniMaxH3ChainSeamProbe": "H3 Chain Seam Probe",
 }

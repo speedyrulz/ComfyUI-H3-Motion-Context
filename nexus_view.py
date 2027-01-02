@@ -27,6 +27,9 @@ Chain movie
   Real sound from both sides, nothing reversed.
   A chain made over an audio track (nexus_song.py) gets one unbroken piece
   of that track instead, so it has no sound joins at all.
+
+Check joins
+  Scores the sound at every join, from the same videos and join sounds.
 """
 
 import gc
@@ -1680,6 +1683,127 @@ def chain_movie(chain, use_audio=True, gpu=True):
     log.info("[Nexus] Chain movie of %s: %d clips, %d frames (%s).",
              _clean(chain), info["clips"], info["frames"], info["how"])
     return info
+
+
+# ---------------------------------------------------------------------------
+# Check joins
+# ---------------------------------------------------------------------------
+
+def check_joins(chain):
+    """The chain's joins, scored by their sound: {"chain", "clips", "rows",
+    "warnings", "notes"}, a row for every clip from 2 on (probe_node's rows).
+
+    Each clip's video holds the sound as delivered, so the step at a cut is
+    read from the two videos. The sound a clip carried on from was saved
+    beside it for the movie (its .join.npy): matched against the end of the
+    clip before, it says whether that clip is still the one it was made
+    from. No model and no picture is read, and nothing is changed."""
+    import folder_paths
+    from . import nexus_registry as reg
+    from . import nexus_song as tracks
+    from . import probe_node as seam
+    from . import upscale_plan as plan
+    name = _clean(chain)
+    with work_dirs.folder(folder_paths.get_temp_directory(),
+                          "nexus_joins_") as work:
+        # the same copies the chain movie takes, so a take made meanwhile
+        # neither waits for this nor mixes into it
+        with _LOCK:
+            clips = tracks.report(name)
+            found = plan.chain_clips(os.path.join(
+                output_dir(), *reg.chain_rel(name).split("/")))
+            labels = seam.recorded(found, len(clips))
+            rows = [seam.new_row(r["clip"], labels) for r in clips[1:]]
+            for row in rows:
+                before, this = clips[row["clip"] - 2:row["clip"]]
+                if this["song"] and this["song"] == before["song"]:
+                    row.update(verdict="Audio track",
+                               why="audio track, no sound join")
+            todo = [r for r in rows if r["verdict"] == seam.UNMEASURED]
+            need = {k for r in todo for k in (r["clip"] - 1, r["clip"])}
+            videos = {k: _copy_in(work, clip_video(name, k)) for k in need}
+            joins = {r["clip"]: load_join(join_path(
+                clip_video(name, r["clip"]))) for r in todo}
+        rate = next((int(round(j.shape[1] * 1000 / FADE_MS))
+                     for j in joins.values() if j is not None), 32000)
+        last = None, None       # clip, its sound: only one is ever kept
+        for row in todo:
+            k = row["clip"]
+            before = last[1] if last[0] == k - 1 else _cut_sound(
+                k - 1, videos[k - 1], rate)
+            last = k, _cut_sound(k, videos[k], rate)
+            _score_join(row, before, last[1], joins[k], labels, rate)
+    return {"chain": name, "clips": len(clips), "rows": rows,
+            "warnings": seam.mixed(labels),
+            "notes": seam.chain_notes(found, len(clips))}
+
+
+def _copy_in(work, path):
+    dst = os.path.join(work, os.path.basename(path))
+    try:
+        _link_or_copy(path, dst)
+    except OSError:
+        return None
+    return dst
+
+
+def _cut_sound(clip, path, rate):
+    """(its first half second, its last) in mono, or why there is none."""
+    from . import probe_node as seam
+    if path is None:
+        return "Clip %d has no video." % clip
+    try:
+        info = probe(path)
+        wave = _decode_audio(path, "stereo", rate) \
+            if info["has_audio"] else None
+    except ImportError:
+        raise
+    except Exception as e:
+        log.warning("[Nexus] Check joins: clip %d: %s", clip, e)
+        return seam.UNREAD % clip
+    if wave is None:
+        return "Clip %d has no sound." % clip
+    wave = seam._mono(_fit(wave, int(round(
+        info["frames"] / info["fps"] * rate))))
+    half = rate // 2
+    return wave[:half].copy(), wave[-half:].copy()
+
+
+def _score_join(row, before, this, join, labels, rate):
+    from . import probe_node as seam
+    from .mv_audio import resample
+    k = row["clip"]
+    for got in (before, this):
+        if isinstance(got, str):
+            row["why"] = got
+            return
+    head, tail = this[0], before[1]
+    hush = seam.silent_sides(k, tail, head)
+    if len(hush) == 2:
+        row["why"] = "It is silent on both sides of the cut."
+        return
+    match, why = None, ""
+    if join is None:
+        why = ("Clip %d has no saved join sound, so how it carries on can't "
+               "be checked." % k)
+    else:
+        size = int(round(FADE_MS * rate / 1000.0))
+        join = seam._mono(resample(join, join.shape[1], size, size))
+        if seam.silent(join) and seam.silent(tail[-size:]):
+            why = ("It is silent just before the cut, so how the sound "
+                   "carries on can't be checked.")
+        else:
+            match = seam.end_match(join, tail, rate)
+            why = "Clip %d is too short to compare." % (k - 1)
+    apart = partly = seam.drops_apart(k, labels) or seam.other_take(k)
+    # near the limit it may still be the same sound, so don't say probably
+    if apart == seam.other_take(k) and (match or 0) >= seam.CORR_CREDIBLE:
+        partly = ("Clip %d may have been made from a different take of clip "
+                  "%d. Play the join, and make clip %d again if it sounds "
+                  "wrong." % (k, k - 1, k))
+    seam.score(row, match, None, seam.level(tail, head, rate), why, hush,
+               apart=apart, partly=partly, same=seam.END_SAME)
+    seam.mark_drops(row, labels)
 
 
 # ---------------------------------------------------------------------------

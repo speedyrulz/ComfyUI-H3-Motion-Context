@@ -342,6 +342,8 @@ Some options need another pack:
 - **Players:** low-res and upscaled, side by side or one at a time. **Link
   players** makes them play, pause and seek together, and the magnifier shows
   the pixels up close.
+- **Check joins** scores the sound of every join in the chain. See
+  [Checking every join of a chain](#checking-every-join-of-a-chain).
 - **Making room:** drag the bar above the audio track up for a taller waveform
   and lyrics, down for taller players, and double-click it to put it back.
   - **Hide buttons**, at the bar's right end, leaves only the waveform and the
@@ -2788,6 +2790,7 @@ python tests/_nexus_lyrics_test.py   # Nexus: timing lyrics, .lrc files, and Sto
 python tests/_nexus_store_test.py    # Nexus: presets and settings files
 python tests/_nexus_setup_test.py    # Nexus: export, import and backups of presets, system prompts and settings
 python tests/_nexus_view_test.py     # Nexus: takes, players, movies
+python tests/_seam_chain_test.py     # Check joins and the Chain Seam Probe, and the Seam Probe's text (needs torch, PyAV, safetensors)
 python tests/_nexus_online_test.py   # Nexus: online services and Ollama, against a stand-in
 python tests/_nexus_enhance_test.py  # Nexus: the enhancer, against a fake LLM server
 python tests/_nexus_llm_test.py      # Nexus: the LLM's Test button, and API keys kept out of messages
@@ -2855,6 +2858,50 @@ The audio output is the input unchanged, so it drops into an existing
 chain without changing the render. The report goes to a Preview Text
 node: lag and correlation (is it the same recording), and any jump in
 level or room tone at the cut.
+
+### Checking every join of a chain
+
+One table with a row per join: Good, Check or Bad, the numbers behind it, and
+what to do. It works on chains you already have and renders nothing.
+
+- **In Nexus:** press **Check joins** under the clip buttons. It needs no model
+  and no graphics card, so you can press it while a clip is being made. Click
+  a row to pick that join's second clip.
+- **In a wired workflow:** add the **H3 Chain Seam Probe** node, wire the H3
+  audio VAE, and give it the chain folder. Wire Save Latent's `latent_path`
+  into it if it should wait for the new clip, and the report into a Preview
+  Text node. Set `fps` if yours is not 24. For a Nexus chain the folder is
+  `Nexus/` and the chain's name. An upscale folder is refused: give it the
+  low-res chain.
+
+| Column | What it means |
+|---|---|
+| Carries on | How alike the clip's held sound and the end of the clip before it are. 1 is the same sound. Below 0.6 is Check (below 0.85 in Nexus), below 0.3 is Bad. |
+| Timing (node only) | How late (+) or early (-) the sound carries on. Over 12 ms is Check. |
+| Volume | How much the volume changes at the cut. 0 is not at all. Over 0.40 is Check. |
+| Background | How much the quiet sound under everything changes. 0.25 and over is Check, 0.50 and over is Bad. |
+| Held, Geiru drop | What the clip's file records. They should be the same in the whole chain. |
+
+- **It checks the sound only.** The picture at the cut is not scored, so watch
+  it yourself.
+- The held sound is a copy of the clip before it, so Carries on and Timing
+  usually read well. The background is then the most useful number.
+- In Nexus a low **Carries on** usually means the clip before it was made again,
+  or switched to another take. Nexus compares only the 20 ms before the cut,
+  and so short a piece can look alike by chance, music and low rumbles most of
+  all: low is a strong sign, high is no proof.
+- Music with a steady beat can show a timing offset that is not there. Trust a
+  small one, listen to a large one.
+- Music can also get louder right at a cut on purpose. Play the join before you
+  make a clip again.
+- **Not measured** is not bad. It is silent on both sides of the cut, or a clip
+  is too short or misses something the check needs, and the row says which.
+- When only one side of the cut is silent, the row says which clip it is, and
+  the drop or jump is scored. If the quiet is meant, leave it.
+- The node measures the saved latents, before Trim. When two neighbours were
+  made with different Geiru drop it can't say Good: their videos don't meet.
+- Clips on an audio track have no sound join, and a clip made on its own is not
+  a continued join. Both are listed as that.
 
 ## Upgrading
 
@@ -2974,7 +3021,7 @@ What each file in the pack does.
 | `layout_contract.py` | Proves ComfyUI still places anchors and the sound reference where this pack needs them, once, before the first render. Modifies nothing. |
 | `nodes.py` | The core nodes: Motion Context (the hold, Geiru drop), Trim, the latent Save/Load pair, and Chain. |
 | `csrf_guard.py` | Makes sure requests to the Chain node's and the Chain Upscale panel's routes come from ComfyUI's own page, however it is reached: locally, over https or through a proxy. |
-| `probe_node.py` | The Seam Probe node: measures a join in-graph, with the seam at a known sample instead of inferred from file ends. |
+| `probe_node.py` | The Seam Probe node: measures a join in-graph, with the seam at a known sample instead of inferred from file ends. Also the Chain Seam Probe node, and the scores Nexus's Check joins uses. |
 | `sigma_tools.py` | H3 Start Noise: the sigmas for a refine pass. |
 | `sparse_hold.py` | H3 Sparse Hold: runs the join dense under ComfyUI's sparse attention. |
 | `badge_node.py`, `web/h3_badge.js` | H3 Motion Context Badge: the pack's badge, on the canvas. |
@@ -3034,6 +3081,7 @@ What each file in the pack does.
 | `tests/_story_*_test.py`, `tests/_story_panel_test.mjs` | The Story engine, node and panel. |
 | `tests/_mv_*_test.py`, `tests/_mv_panel_test.mjs` | Music Video, part by part and from start to end. |
 | `tests/seam_probe.py` | Is a join's audio a real continuation, a sound-alike, or drifting. |
+| `tests/_seam_chain_test.py` | Every join of a chain scored, in Nexus and in the Chain Seam Probe node, and the one-join Seam Probe's text. Needs torch, PyAV and safetensors. |
 | `tests/cut_probe.py` | How alike each pair of frames is, and which ones 48 fps holds as scene cuts. |
 | `tests/_mock_harness.py`, `tests/_node_smoke_test.py` | Layout checks, and the core nodes end to end, numpy only. |
 | `tests/_disk_plan_test.py` | Upscale and disk decode math, plain Python. |
