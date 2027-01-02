@@ -106,7 +106,7 @@ export const HELP = [
   },
   {
     id: "chain", group: "Making clips", title: "Chaining clips",
-    keys: "chain approve reset carry over continue next clip join sound reach release clear latents upscales check joins seam score good bad jump",
+    keys: "chain approve reset carry over continue next clip join sound reach release clear latents restore undo deleted bring back upscales check joins seam score good bad jump",
     body: [
       "Chaining is how you make a video longer than one clip. Each new clip starts from the last frames of the one before it, so the movement and sound keep going instead of starting over.",
       { steps: [
@@ -118,9 +118,14 @@ export const HELP = [
       { table: [
         ["Button", "What it does"],
         ["**Reset**", "Takes you back to clip 1. Nothing gets deleted."],
-        ["**Clear latents**", "Deletes the clips and all their takes. Your chain movie and upscales stay."],
+        ["**Clear latents**", "Clears the clips and all their takes. They are kept for 7 days. Your chain movie and upscales stay."],
+        ["**Restore**", "Brings back what you cleared last, takes and low-res videos too. It is in the line that shows up under the buttons after a clear."],
+        ["**Delete now**", "Deletes those cleared clips for good, if you need the space."],
         ["**Clear upscales**", "Deletes the upscaled clips. The finished upscaled movie stays."],
       ] },
+      "Every clear is kept by itself. Once you restore or delete the last one, the one before it shows up in the line.",
+      "Your upscales still count after a Restore, as long as you didn't make any of those clips again in between. If you did, that clip's upscale is gone, and the clips after it need upscaling again too. Only clips upscaled with Joins set to separate don't depend on each other.",
+      "If you've made new clips since, Restore doesn't touch them. The old ones come back as a second chain, named like yours with `_restored` at the end. You'll have to upscale the clips again there. Music Video doesn't use that copy, since it only looks at its own shots.",
       { h: "How much carries over" },
       { list: [
         "**Carry over** is how many frames of the last clip get held at the start of the next one. More frames give H3 more motion to follow, but each clip adds a little less new video.",
@@ -281,7 +286,7 @@ export const HELP = [
       "Type each line as `Name: words`, and those words are spoken exactly as you wrote them. Leave an empty line to move on to the next clip. If you want a clip where nobody talks, put a single dash there.",
       "With an audio track loaded, that box takes your lyrics instead. See [Timing your lyrics](help:lyrics).",
       { h: "Starting over" },
-      "**Start over** wipes the story and takes you back to clip 1. **Clear latents** only deletes the clips, and your story stays.",
+      "**Start over** wipes the story and takes you back to clip 1. **Clear latents** only clears the clips, and your story stays.",
     ],
   },
   {

@@ -2168,8 +2168,8 @@ app.registerExtension({
       // Chain buttons, the same as the H3 Motion Context Chain node:
       // Approve moves on one clip and runs, Run/Re-roll runs the same clip
       // again, Chain keeps approving until its count is reached or Stop,
-      // Reset goes back to clip 1, Clear latents deletes the saved clips.
-      const chain = { on: false, waiting: false, gotClip: false, left: 0, sure: null, clearing: false, msg: "" };
+      // Reset goes back to clip 1, Clear latents puts the saved clips away.
+      const chain = { on: false, waiting: false, gotClip: false, left: 0, sure: null, sureDel: null, clearing: false, msg: "" };
       const busy = () => running || chain.waiting || chain.clearing;
       const whereNote = (info) => {
         const n = Number(st.clip_index);
@@ -2950,7 +2950,15 @@ app.registerExtension({
       // the track is still being read (a workflow just opened)
       const songWait = async () => { if (st.song && !songInfo) await loadSong(); };
       const chainFailed = () => { chain.waiting = false; jobs = []; job = null; stopChain(); renderHead(); renderRail(); up.repaint(); };
+      const sizeOf = (bytes) => bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + " GB" : Math.max(1, Math.round(bytes / 1e6)) + " MB";
+      const forgetChain = (name) => {
+        for (const map of [picks, fetching]) {
+          for (const k of map.keys()) if (k.startsWith(name + "|")) map.delete(k);
+        }
+        takes = joins = null;
+      };
       const chainButton = async (what) => {
+        if (what !== "forget") chain.sureDel = null;
         if (what === "chain" && chain.on) { stopChain(); renderHead(); return; }
         if (busy()) return;
         if (what !== "clear") chain.sure = null;
@@ -3007,7 +3015,7 @@ app.registerExtension({
           const name = chainName();
           if (chain.sure !== name) {
             chain.sure = name;
-            chain.msg = `Click again to delete the saved clips in ${name}: latents, low-res videos and takes. The chain movie and upscales are kept.`;
+            chain.msg = `Click again to clear the saved clips in ${name}: latents, low-res videos and takes. Restore brings them back for 7 days. The chain movie and upscales stay.`;
             renderRail(); return;
           }
           chain.sure = null;
@@ -3015,19 +3023,62 @@ app.registerExtension({
           chain.msg = `Clearing ${name}…`;
           renderRail();
           try {
+            await low.letGo(name);
             const { slots, removed: tk, videos, locked } = await post("/chain/clear", { chain: name });
-            for (const map of [picks, fetching]) {
-              for (const k of map.keys()) if (k.startsWith(name + "|")) map.delete(k);
-            }
-            takes = joins = null;
+            forgetChain(name);
             low.dropTakes(name);
             low.prune();
-            chain.msg = (slots ? `Removed ${slots} saved clip${slots === 1 ? "" : "s"}` : videos ? `Removed ${videos} low-res video${videos === 1 ? "" : "s"}` : "No saved clips to remove") +
-              (tk ? ` and the takes of ${tk} clip${tk === 1 ? "" : "s"}` : "") + ". Files you named yourself, saved copies, movies and upscales are kept." + (storyOn() ? " So is the story: Start over in the Story panel wipes it." : "") +
-              (locked ? ` ${locked} file${locked === 1 ? " was" : "s were"} in use and will be removed the next time you clear.` : "");
+            chain.msg = (slots ? `Cleared ${slots} saved clip${slots === 1 ? "" : "s"}` : videos ? `Cleared ${videos} low-res video${videos === 1 ? "" : "s"}` : "No saved clips to clear") +
+              (tk ? ` and the takes of ${tk} clip${tk === 1 ? "" : "s"}` : "") + "." + (slots || tk || videos ? " Restore brings them back for 7 days." : "") + " Files you named yourself, saved copies, movies and upscales stay." + (storyOn() ? " So does the story: Start over in the Story panel wipes it." : "") +
+              (locked ? ` ${locked} file${locked === 1 ? " was" : "s were"} in use and will go the next time you clear.` : "");
             up.refresh();
             if (storyOn()) story.reload();
           } catch (err) { chain.msg = "Could not clear: " + err.message; }
+          finally { chain.clearing = false; low.back(); }
+          await loadChain();
+          renderRail();
+        } else if (what === "restore") {
+          // for the clear the line shows: the server refuses another
+          const name = chainName(), last = chainInfo?.cleared;
+          if (!last) return;
+          chain.sure = chain.sureUp = null;
+          chain.clearing = true;
+          chain.msg = `Restoring ${name}…`;
+          renderRail();
+          let moved = false;
+          try {
+            await low.letGo(name);
+            const got = await post("/chain/restore", { chain: name, id: last.id });
+            if (removed) return;
+            forgetChain(name);
+            const n = `${got.clips} clip${got.clips === 1 ? "" : "s"}`;
+            moved = got.beside && chainName() === name;
+            if (moved) st.chain_folder = got.chain;
+            chain.msg = got.beside
+              ? `${name} has new clips, so ${n} came back beside it, as ${got.chain}.${moved ? " That is the chain shown now." : ""} There the clips need upscaling again.${ofMusicVideo(name) ? " Music Video only looks at its own shots, so it does not use them." : ""}`
+              : `Restored ${n}.`;
+          } catch (err) { chain.msg = "Could not restore: " + err.message; }
+          finally { chain.clearing = false; low.back(); }
+          if (moved) { chainInfo = null; paintLink(); }
+          up.refresh();
+          if (storyOn()) story.reload();
+          await Promise.all([loadChain(), loadTakes(true)]);
+          renderRail(); renderStrip();
+        } else if (what === "forget") {
+          const name = chainName(), last = chainInfo?.cleared;
+          if (!last) return;
+          if (chain.sureDel !== last.id) {
+            chain.sureDel = last.id; chain.sure = null;
+            chain.msg = `Click again to delete the ${last.clips} cleared clip${last.clips === 1 ? "" : "s"} of ${name} for good${last.bytes ? ` and free up to ${sizeOf(last.bytes)}` : ""}.${last.older?.count ? " Older clears stay." : ""}`;
+            renderRail(); return;
+          }
+          chain.sureDel = null;
+          chain.clearing = true;
+          renderRail();
+          try {
+            const got = await post("/chain/cleared/delete", { chain: name, id: last.id });
+            chain.msg = `Deleted ${got.clips} cleared clip${got.clips === 1 ? "" : "s"}.`;
+          } catch (err) { chain.msg = "Could not delete them: " + err.message; }
           finally { chain.clearing = false; }
           await loadChain();
           renderRail();
@@ -3047,8 +3098,7 @@ app.registerExtension({
             } else if (!d.upscales && !d.rest) chain.msg = `No upscales to clear in ${upRel()}.`;
             else {
               if (upKey() === key) chain.sureUp = key;
-              const gb = d.bytes / 1e9;
-              chain.msg = !d.upscales ? `Click again to delete the leftover previews and records in ${upRel()}.` : `Click again to delete ${d.upscales} upscale${d.upscales === 1 ? "" : "s"} in ${upRel()} and free ${gb >= 1 ? gb.toFixed(1) + " GB" : Math.max(1, Math.round(d.bytes / 1e6)) + " MB"}: latents, frames and videos. The upscaled movie and low-res clips are kept.`;
+              chain.msg = !d.upscales ? `Click again to delete the leftover previews and records in ${upRel()}.` : `Click again to delete ${d.upscales} upscale${d.upscales === 1 ? "" : "s"} in ${upRel()} and free ${sizeOf(d.bytes)}: latents, frames and videos. The upscaled movie and low-res clips are kept.`;
             }
           } catch (err) { chain.msg = "Could not clear the upscales: " + err.message; }
           finally { chain.clearing = false; }
@@ -3196,6 +3246,19 @@ app.registerExtension({
             title="Take ${esc(x.take)}${x.take === t.picked ? ", the one the chain uses" : ""}${x.seed != null ? ` · seed ${esc(x.seed)}` : ""}${x.steps ? ` · ${esc(x.steps)} steps` : ""} · ${when(x)}${x.prompt ? `\n${esc(x.prompt)}` : ""}">${esc(x.take)}${x.take === t.picked ? " ✓" : ""}${x.upscaled ? " ▲" : ""}</button>`).join("")}</div>
           <span class="nx-note">✓ is the take the chain uses; ▲ has an upscale. To use another, play it and press Use take in the low-res viewer.</span></div>`;
       };
+      // What Clear latents put away: the last clear, and that there are more
+      const ofMusicVideo = (name) => name.startsWith("MusicVideo/");
+      const clearedRow = (info) => {
+        const c = info?.cleared;
+        if (!c) return "";
+        const old = c.older?.count || 0, size = (b) => b ? `, ${sizeOf(b)}` : "";
+        const beside = ofMusicVideo(chainName()) && info.clips.length
+          ? " This is a Music Video chain with new clips: the old ones would come back beside it, where Music Video doesn't look." : "";
+        return `<div class="nx-row" data-clearedrow>
+          <span class="nx-note" style="flex:1 1 calc(var(--fs) * 14)">${esc(`${c.clips} cleared clip${c.clips === 1 ? "" : "s"}${size(c.bytes)}, kept until ${fmtDay(c.until * 1000)}.${old ? ` ${old} older clear${old === 1 ? " is" : "s are"} kept too${size(c.older.bytes)}.` : ""}${beside}`)}</span>
+          <button class="nx-btn sm" data-cb="restore" title="Bring back the clips you cleared last: latents, takes and low-res videos. If this chain has new clips, they come back beside it as another chain. Nothing is overwritten. If you made a clip again in between, its upscale is gone, and the joined clips after it need upscaling again too."${busy() ? " disabled" : ""}>Restore</button>
+          <button class="nx-btn sm${chain.sureDel === c.id ? " danger" : ""}" data-cb="forget" title="Delete these cleared clips for good, to free the space.${old ? " Older clears stay, and are offered next." : ""}"${busy() ? " disabled" : ""}>${chain.sureDel === c.id ? "Sure? Delete" : "Delete now"}</button></div>`;
+      };
       // Check joins: reads files only, so it may run while something renders
       const checkJoins = async () => {
         const name = chainName(), mine = joins = { chain: name, busy: true };
@@ -3286,7 +3349,7 @@ app.registerExtension({
             <button class="nx-btn primary" data-cb="reroll" title="${made ? `Make clip ${n} again. The last one is kept as a take.` : `Make clip ${n}.`}"${busy() ? " disabled" : ""}>Run/Re-roll</button>
             <button class="nx-btn${chain.on ? " primary" : ""}" data-cb="chain" title="Keep making clips one after another, until Chain makes is reached or you click Stop."${!chain.on && busy() ? " disabled" : ""}>${chain.on ? "Stop" : "Chain"}</button>
             <button class="nx-btn" data-cb="reset" title="Go back to the first clip. Nothing is deleted or run."${busy() ? " disabled" : ""}>Reset</button>
-            <button class="nx-btn${chain.sure ? " danger" : ""}" data-cb="clear" title="Delete this chain's saved clips: their latents, low-res videos and every take. Files you named yourself, saved copies, movies and upscales are kept."${busy() ? " disabled" : ""}>${chain.sure ? "Sure? Clear" : "Clear latents"}</button>
+            <button class="nx-btn${chain.sure ? " danger" : ""}" data-cb="clear" title="Clear this chain's saved clips: their latents, low-res videos and every take. They are kept for 7 days, and Restore brings them back. Files you named yourself, saved copies, movies and upscales stay."${busy() ? " disabled" : ""}>${chain.sure ? "Sure? Clear" : "Clear latents"}</button>
             <button class="nx-btn${chain.sureUp === upKey() ? " danger" : ""}" data-cb="clearup" title="Delete every clip's upscale in ${esc(upRel())}: latents, frames and videos, clips that have left the chain included. The upscaled movie, saved copies and low-res clips are kept."${busy() ? " disabled" : ""}>${chain.sureUp === upKey() ? "Sure? Clear" : "Clear upscales"}</button>
             <button class="nx-btn wide" data-joins title="Score the sound of every join in this chain: does it carry on, and does it jump at the cut. Nothing is rendered or changed."${(info?.clips.length || 0) < 2 || joins?.busy ? " disabled" : ""}>${joins?.busy ? "Checking joins…" : "Check joins"}</button>
             <button class="nx-btn stop" data-stopnow title="Stop the run now. Anything waiting behind it is dropped."${busy() && !chain.clearing ? "" : " disabled"}>${ICON.stop}<span>Stop</span></button>
@@ -3295,6 +3358,7 @@ app.registerExtension({
             ${numField("Chain makes (0 = until Stop)", 'data-c="segments"', st.segments, 1, 0, 9999, "How many clips Chain makes before it stops. 0 keeps going until you click Stop.")}
             <div class="nx-field" style="flex:1.4">${sw('data-geiru', !!st.geiru_drop, "Geiru drop", st.geiru_drop ? "Last 17 frames made again by the next clip" : "Off: the next clip carries on from the very end")}</div>
           </div>
+          ${clearedRow(info)}
           ${chain.msg ? `<span class="nx-note">${esc(chain.msg)}</span>` : ""}
           ${joinsTable()}`;
       };
@@ -3355,7 +3419,7 @@ app.registerExtension({
             if (k === "clip_index") v = Math.min(9999, Math.max(1, v));
             if (k === "chain_folder") {
               v = cleanFolder(v, "h3_context");
-              chain.sure = chain.sureUp = null; chain.msg = ""; chainInfo = null; takes = joins = null;
+              chain.sure = chain.sureUp = chain.sureDel = null; chain.msg = ""; chainInfo = null; takes = joins = null;
             }
             st[k] = v;
             if (stepping) {
