@@ -474,9 +474,12 @@ async function restoreSlots(run, confirmation) {
     let where = "";
     if (got.last > 0) {
       const a = got.last - 1, b = got.last;
-      checkPair(run);
-      if (canSetSlots(run)) setSlots(run, a, b);
-      where = canSetSlots(run) ? ` Load ${a} / Save ${b}.` : ` Set Load to ${a} and Save to ${b}.`;
+      // The clips are back, so a workflow changed meanwhile is no failure:
+      // its slots are left alone.
+      let set = canSetSlots(run);
+      try { checkPair(run); } catch { set = false; }
+      if (set) setSlots(run, a, b);
+      where = set ? ` Load ${a} / Save ${b}.` : ` Set Load to ${a} and Save to ${b}.`;
     }
     finish(run, `Restored ${clips(got.clips)}.${where} Approve makes the next one.`);
     return;

@@ -270,6 +270,13 @@ await two.restore();
 await two.restore();
 assert.match(two.meta.textContent, /Set Load to 0 and Save to 1/);
 save.inputs = [];
+// the workflow changes while the server works: the clips are back all the
+// same, so that is what it says, and the slots stay as they are now
+restore = () => { a.value = 7; return { folder: "two", beside: false, clips: 3, slots: 3, last: 3 }; };
+await two.restore();
+await two.restore();
+assert.match(two.meta.textContent, /^Restored 3 clips\. Set Load to 2 and Save to 3\./);
+assert.equal(a.value, 7);
 restore = () => ({ error: "gone" });
 await two.restore();
 await two.restore();
